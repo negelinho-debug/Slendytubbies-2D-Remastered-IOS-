@@ -1,5 +1,5 @@
 
-name: POSTAL 2 iOS - V10 STEAM
+name: POSTAL 2 iOS - V10.1 ARM64 FIX
 
 on:
   workflow_dispatch:
@@ -15,20 +15,42 @@ jobs:
     env:
       IPHONEOS_DEPLOYMENT_TARGET: "16.0"
       CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_TERM_COLOR: never
 
     steps:
       - name: Download sources
         run: |
           mkdir -p logs
-          git clone --depth 1 https://github.com/p2HookedDev/Postal-2-Reimplemented.git engine
-          git clone --depth 1 https://github.com/landaire/steamroom.git steamroom
+
+          git clone --depth 1 \
+            https://github.com/p2HookedDev/Postal-2-Reimplemented.git \
+            engine
+
+          git clone --depth 1 \
+            https://github.com/landaire/steamroom.git \
+            steamroom
 
           git -C engine rev-parse HEAD > logs/engine.txt
           git -C steamroom rev-parse HEAD > logs/steamroom.txt
 
-      - name: Prepare iOS
+      - name: Prepare iOS ARM64 FIX
+        working-directory: engine
         run: |
+          rustup show
           rustup target add aarch64-apple-ios
+          rustup target list --installed
+          rustc --version
+          cargo --version
+
+          LIBDIR="$(rustc --target aarch64-apple-ios --print target-libdir)"
+
+          echo "$LIBDIR"
+
+          test -d "$LIBDIR"
+          find "$LIBDIR" -name 'libcore-*.rlib' | grep .
+
+          xcrun --sdk iphoneos --show-sdk-path
+
           brew install protobuf
 
       - name: Apply native fixes
@@ -40,31 +62,40 @@ jobs:
 
           p = Path("crates/p2-game/src/main.rs")
           s = p.read_text()
-          s = s.replace("Backends::VULKAN",
-                        "Backends::METAL")
+          s = s.replace(
+              "Backends::VULKAN",
+              "Backends::METAL"
+          )
           p.write_text("mod steam_install;\n" + s)
 
-          p = Path("crates/p2-engine/src/game_dir_form.rs")
+          p = Path(
+              "crates/p2-engine/src/game_dir_form.rs"
+          )
           s = p.read_text()
+
           s, n = re.subn(
-              r'(?m)^(\s*)(if ui\.button\("Browse"\))',
+              r'(?m)^([ \t]*)(if ui\.button\("Browse"\))',
               r'\1#[cfg(not(target_os = "ios"))]\n\1\2',
               s
           )
+
           assert n == 1
           p.write_text(s)
 
           p = Path("crates/p2-engine/Cargo.toml")
           s = p.read_text()
           s = s.replace("rfd.workspace = true", "")
+
           s += """
           [target.'cfg(not(target_os = "ios"))'.dependencies]
           rfd.workspace = true
           """
+
           p.write_text(s)
 
           p = Path("crates/p2-game/Cargo.toml")
           s = p.read_text()
+
           s = s.replace("[dependencies]", """
           [dependencies]
           steamroom = { path = "../../../steamroom/crates/steamroom" }
@@ -73,18 +104,26 @@ jobs:
           qrcode = { version = "0.14", default-features = false }
           zip = { version = "8", default-features = false, features = ["deflate"] }
           """)
+
           p.write_text(s)
 
           p = Path("crates/p2-game/src/launcher.rs")
           s = p.read_text()
+
           assert "form.show(ui);" in s
+
           s = s.replace(
               "form.show(ui);",
               "form.show(ui);\n"
               "crate::steam_install::show(ui, &mut form);"
           )
+
           p.write_text(s)
+
+          print("Native fixes applied")
           PY
+
+          git diff > ../logs/ios.patch
 
       - name: Add Steam installer
         working-directory: engine
@@ -100,6 +139,7 @@ jobs:
           use steamroom::depot::*;
           use steamroom::depot::manifest::DepotManifest;
           use steamroom::cdn::{CdnClient, CdnServerPool};
+
           use steamroom_client::login::LoginBuilder;
           use steamroom_client::download::{
               DepotJob, CdnChunkFetcher
@@ -147,6 +187,7 @@ jobs:
 
           async fn install() -> anyhow::Result<PathBuf> {
               let root = game_dir()?;
+
               std::fs::create_dir_all(&root)?;
 
               message("Connecting to Steam...".into());
@@ -161,9 +202,11 @@ jobs:
 
               {
                   let mut s = state().lock().unwrap();
+
                   s.qr = Some(
                       login.challenge_url().to_owned()
                   );
+
                   s.message =
                       "Scan using Steam Guard".into();
               }
@@ -187,8 +230,6 @@ jobs:
                   "Game metadata unavailable"
               );
 
-              // Original base game and Windows resources.
-              // Windows executable is not executed.
               for id in [223478u32, 223474u32] {
                   let depot = DepotId(id);
 
@@ -229,18 +270,21 @@ jobs:
 
                   let pool = CdnServerPool::new(servers);
 
-                  let code = checked!(
-                      client.get_manifest_request_code(
-                          app, depot, manifest_id,
-                          Some("public"), None
-                      ).await,
-                      "Manifest access denied"
-                  ).unwrap_or(0);
-
                   let cdn = checked!(
                       CdnClient::new(),
                       "CDN initialization failed"
                   );
+
+                  let code = checked!(
+                      client.get_manifest_request_code(
+                          app,
+                          depot,
+                          manifest_id,
+                          Some("public"),
+                          None
+                      ).await,
+                      "Manifest access denied"
+                  ).unwrap_or(0);
 
                   let raw = checked!(
                       cdn.download_manifest_pooled(
@@ -257,8 +301,12 @@ jobs:
                       let mut z = zip::ZipArchive::new(
                           std::io::Cursor::new(&raw)
                       )?;
+
                       let mut out = Vec::new();
-                      z.by_index(0)?.read_to_end(&mut out)?;
+
+                      z.by_index(0)?
+                          .read_to_end(&mut out)?;
+
                       out
                   } else {
                       raw.to_vec()
@@ -335,6 +383,7 @@ jobs:
 
               if let Some(path) = snapshot.ready {
                   form.set(&path);
+
                   state().lock().unwrap().ready = None;
               }
 
@@ -344,11 +393,14 @@ jobs:
                       "Install POSTAL 2 from Steam"
                   )
               ).clicked() {
+
                   {
                       let mut s = state().lock().unwrap();
+
                       s.busy = true;
                       s.ready = None;
                       s.qr = None;
+                      s.message = "Starting...".into();
                   }
 
                   std::thread::spawn(|| {
@@ -362,6 +414,7 @@ jobs:
                       })();
 
                       let mut s = state().lock().unwrap();
+
                       s.busy = false;
                       s.qr = None;
 
@@ -372,6 +425,7 @@ jobs:
                                   "Installed. Press Play."
                                       .into();
                           }
+
                           Err(e) => {
                               s.message = e.to_string();
                           }
@@ -391,11 +445,16 @@ jobs:
                       );
 
                       let n = code.width();
-                      let unit = 200.0 / (n + 8) as f32;
+
+                      let unit =
+                          200.0 / (n + 8) as f32;
+
                       let painter = ui.painter();
 
                       painter.rect_filled(
-                          rect, 0.0, egui::Color32::WHITE
+                          rect,
+                          0.0,
+                          egui::Color32::WHITE
                       );
 
                       for y in 0..n {
@@ -434,6 +493,10 @@ jobs:
         working-directory: engine
         run: |
           set -o pipefail
+
+          rustup show
+          rustup target add aarch64-apple-ios
+
           cargo build \
             -p p2-game \
             --target aarch64-apple-ios \
@@ -444,10 +507,18 @@ jobs:
         run: |
           mkdir -p Payload/Postal2.app
 
-          cp engine/target/aarch64-apple-ios/debug/p2-game \
-            Payload/Postal2.app/Postal2
+          BIN="engine/target/aarch64-apple-ios/debug/p2-game"
+
+          test -f "$BIN"
+
+          cp "$BIN" Payload/Postal2.app/Postal2
 
           chmod +x Payload/Postal2.app/Postal2
+
+          file Payload/Postal2.app/Postal2
+
+          xcrun lipo -archs \
+            Payload/Postal2.app/Postal2
 
           python3 <<'PY'
           import plistlib
@@ -459,8 +530,8 @@ jobs:
                   "com.projectparadise.postal2",
               "CFBundleExecutable": "Postal2",
               "CFBundlePackageType": "APPL",
-              "CFBundleShortVersionString": "10.0",
-              "CFBundleVersion": "100",
+              "CFBundleShortVersionString": "10.1",
+              "CFBundleVersion": "101",
               "MinimumOSVersion": "16.0",
               "CFBundleSupportedPlatforms": [
                   "iPhoneOS"
@@ -485,17 +556,22 @@ jobs:
           cp engine/LICENSE \
             Payload/Postal2.app/Engine-LICENSE.txt
 
-          zip -qry POSTAL2-V10.ipa Payload
+          plutil -lint Payload/Postal2.app/Info.plist
+
+          zip -qry POSTAL2-V10.1.ipa Payload
+
+          ls -lh POSTAL2-V10.1.ipa
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: POSTAL2-V10-IPA
-          path: POSTAL2-V10.ipa
+          name: POSTAL2-V10.1-IPA
+          path: POSTAL2-V10.1.ipa
+          compression-level: 0
 
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: POSTAL2-V10-LOGSb 
+          name: POSTAL2-V10.1-LOGS
           path: logs/
