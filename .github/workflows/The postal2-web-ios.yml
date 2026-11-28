@@ -1,5 +1,5 @@
 
-name: POSTAL 2 iOS - V9.1 NATIVE FIX
+name: POSTAL 2 iOS - V10 STEAM
 
 on:
   workflow_dispatch:
@@ -8,168 +8,447 @@ permissions:
   contents: read
 
 jobs:
-  native-build:
+  build:
     runs-on: macos-15
     timeout-minutes: 90
 
     env:
       IPHONEOS_DEPLOYMENT_TARGET: "16.0"
-      CARGO_TERM_COLOR: never
       CARGO_PROFILE_DEV_DEBUG: "0"
 
     steps:
-      - name: Download engine
+      - name: Download sources
         run: |
           mkdir -p logs
+          git clone --depth 1 https://github.com/p2HookedDev/Postal-2-Reimplemented.git engine
+          git clone --depth 1 https://github.com/landaire/steamroom.git steamroom
 
-          git clone --depth 1 \
-            https://github.com/p2HookedDev/Postal-2-Reimplemented.git \
-            engine
+          git -C engine rev-parse HEAD > logs/engine.txt
+          git -C steamroom rev-parse HEAD > logs/steamroom.txt
 
-          cd engine
-          git rev-parse HEAD > ../logs/commit.txt
-
-      - name: Prepare ARM64
-        working-directory: engine
+      - name: Prepare iOS
         run: |
           rustup target add aarch64-apple-ios
-          rustc --version
-          xcodebuild -version
+          brew install protobuf
 
-      - name: Fix RFD and Metal
+      - name: Apply native fixes
         working-directory: engine
         run: |
           python3 <<'PY'
           from pathlib import Path
           import re
 
-          main = Path("crates/p2-game/src/main.rs")
-          text = main.read_text()
+          p = Path("crates/p2-game/src/main.rs")
+          s = p.read_text()
+          s = s.replace("Backends::VULKAN",
+                        "Backends::METAL")
+          p.write_text("mod steam_install;\n" + s)
 
-          assert "Backends::VULKAN" in text
-
-          main.write_text(
-              text.replace(
-                  "Backends::VULKAN",
-                  "Backends::METAL"
-              )
-          )
-
-          form = Path(
-              "crates/p2-engine/src/game_dir_form.rs"
-          )
-
-          text = form.read_text()
-
-          text, count = re.subn(
-              r'(?m)^([ \t]*)(if ui\.button\("Browse"\))',
+          p = Path("crates/p2-engine/src/game_dir_form.rs")
+          s = p.read_text()
+          s, n = re.subn(
+              r'(?m)^(\s*)(if ui\.button\("Browse"\))',
               r'\1#[cfg(not(target_os = "ios"))]\n\1\2',
-              text
+              s
           )
+          assert n == 1
+          p.write_text(s)
 
-          assert count == 1
-          form.write_text(text)
-
-          cargo = Path(
-              "crates/p2-engine/Cargo.toml"
-          )
-
-          text = cargo.read_text()
-
-          text, count = re.subn(
-              r'(?m)^rfd\.workspace\s*=\s*true[ \t]*$',
-              "",
-              text
-          )
-
-          assert count == 1
-
-          text += """
+          p = Path("crates/p2-engine/Cargo.toml")
+          s = p.read_text()
+          s = s.replace("rfd.workspace = true", "")
+          s += """
           [target.'cfg(not(target_os = "ios"))'.dependencies]
           rfd.workspace = true
           """
+          p.write_text(s)
 
-          cargo.write_text(text)
+          p = Path("crates/p2-game/Cargo.toml")
+          s = p.read_text()
+          s = s.replace("[dependencies]", """
+          [dependencies]
+          steamroom = { path = "../../../steamroom/crates/steamroom" }
+          steamroom-client = { path = "../../../steamroom/crates/steamroom-client" }
+          tokio = { version = "1", features = ["full"] }
+          qrcode = { version = "0.14", default-features = false }
+          zip = { version = "8", default-features = false, features = ["deflate"] }
+          """)
+          p.write_text(s)
 
-          game = Path(
-              "crates/p2-engine/src/game_dir.rs"
+          p = Path("crates/p2-game/src/launcher.rs")
+          s = p.read_text()
+          assert "form.show(ui);" in s
+          s = s.replace(
+              "form.show(ui);",
+              "form.show(ui);\n"
+              "crate::steam_install::show(ui, &mut form);"
           )
+          p.write_text(s)
+          PY
 
-          text = game.read_text()
+      - name: Add Steam installer
+        working-directory: engine
+        run: |
+          cat > crates/p2-game/src/steam_install.rs <<'EOF'
+          use std::path::PathBuf;
+          use std::sync::{Arc, Mutex, OnceLock};
+          use std::io::Read;
 
-          needle = (
-              "pub fn known_game_dir() -> Option<PathBuf> {"
-          )
+          use bevy_egui::egui;
+          use p2_engine::game_dir_form::GameDirForm;
 
-          assert needle in text
+          use steamroom::depot::*;
+          use steamroom::depot::manifest::DepotManifest;
+          use steamroom::cdn::{CdnClient, CdnServerPool};
+          use steamroom_client::login::LoginBuilder;
+          use steamroom_client::download::{
+              DepotJob, CdnChunkFetcher
+          };
 
-          text = text.replace(
-              needle,
-              needle + """
-              #[cfg(target_os = "ios")]
+          #[derive(Default, Clone)]
+          struct Status {
+              busy: bool,
+              message: String,
+              qr: Option<String>,
+              ready: Option<PathBuf>,
+          }
+
+          static STATUS: OnceLock<Mutex<Status>> =
+              OnceLock::new();
+
+          fn state() -> &'static Mutex<Status> {
+              STATUS.get_or_init(|| {
+                  Mutex::new(Status::default())
+              })
+          }
+
+          fn message(text: String) {
+              state().lock().unwrap().message = text;
+          }
+
+          fn game_dir() -> anyhow::Result<PathBuf> {
+              let home = std::env::var_os("HOME")
+                  .ok_or_else(|| anyhow::anyhow!(
+                      "Missing app storage"
+                  ))?;
+
+              Ok(PathBuf::from(home)
+                  .join("Documents")
+                  .join("GameData"))
+          }
+
+          macro_rules! checked {
+              ($e:expr, $msg:expr) => {
+                  $e.map_err(|_| {
+                      anyhow::anyhow!("{}", $msg)
+                  })?
+              };
+          }
+
+          async fn install() -> anyhow::Result<PathBuf> {
+              let root = game_dir()?;
+              std::fs::create_dir_all(&root)?;
+
+              message("Connecting to Steam...".into());
+
+              let login = checked!(
+                  LoginBuilder::new()
+                      .device_name("Postal2 iOS")
+                      .with_qr()
+                      .begin().await,
+                  "Steam connection failed"
+              );
+
               {
-                  if let Some(home) = std::env::var_os("HOME") {
-                      let path = PathBuf::from(home)
-                          .join("Documents")
-                          .join("GameData");
+                  let mut s = state().lock().unwrap();
+                  s.qr = Some(
+                      login.challenge_url().to_owned()
+                  );
+                  s.message =
+                      "Scan using Steam Guard".into();
+              }
 
-                      if is_game_dir(&path) {
-                          return Some(path);
-                      }
+              let approved = checked!(
+                  login.wait_for_scan().await,
+                  "Steam approval failed"
+              );
+
+              state().lock().unwrap().qr = None;
+
+              let client = checked!(
+                  approved.finish().await,
+                  "Steam login failed"
+              );
+
+              let app = AppId(223470);
+
+              let details = checked!(
+                  client.app_details(app).await,
+                  "Game metadata unavailable"
+              );
+
+              // Original base game and Windows resources.
+              // Windows executable is not executed.
+              for id in [223478u32, 223474u32] {
+                  let depot = DepotId(id);
+
+                  message(format!(
+                      "Downloading game depot {}...", id
+                  ));
+
+                  let manifest_id = details
+                      .depot(depot)
+                      .and_then(|d| d.manifest("public"))
+                      .map(|m| m.manifest_id)
+                      .ok_or_else(|| anyhow::anyhow!(
+                          "Manifest unavailable"
+                      ))?;
+
+                  let key = checked!(
+                      client.get_depot_decryption_key(
+                          depot, app
+                      ).await,
+                      "Steam did not grant depot access"
+                  );
+
+                  let servers = checked!(
+                      client.get_cdn_servers(
+                          CellId(0), Some(5)
+                      ).await,
+                      "CDN unavailable"
+                  );
+
+                  anyhow::ensure!(
+                      !servers.is_empty(),
+                      "No download servers"
+                  );
+
+                  let token = client.get_cdn_auth_token(
+                      app, depot, &servers[0].host
+                  ).await.ok().and_then(|t| t.token);
+
+                  let pool = CdnServerPool::new(servers);
+
+                  let code = checked!(
+                      client.get_manifest_request_code(
+                          app, depot, manifest_id,
+                          Some("public"), None
+                      ).await,
+                      "Manifest access denied"
+                  ).unwrap_or(0);
+
+                  let cdn = checked!(
+                      CdnClient::new(),
+                      "CDN initialization failed"
+                  );
+
+                  let raw = checked!(
+                      cdn.download_manifest_pooled(
+                          &pool,
+                          depot,
+                          manifest_id,
+                          code,
+                          token.as_deref()
+                      ).await,
+                      "Manifest download failed"
+                  );
+
+                  let data = if raw.starts_with(b"PK") {
+                      let mut z = zip::ZipArchive::new(
+                          std::io::Cursor::new(&raw)
+                      )?;
+                      let mut out = Vec::new();
+                      z.by_index(0)?.read_to_end(&mut out)?;
+                      out
+                  } else {
+                      raw.to_vec()
+                  };
+
+                  let mut manifest = checked!(
+                      DepotManifest::parse(&data),
+                      "Invalid manifest"
+                  );
+
+                  if manifest.filenames_encrypted {
+                      checked!(
+                          manifest.decrypt_filenames(&key),
+                          "Cannot read manifest filenames"
+                      );
                   }
 
-                  if let Ok(exe) = std::env::current_exe() {
-                      if let Some(parent) = exe.parent() {
-                          let path = parent.join("GameData");
+                  let fetcher = CdnChunkFetcher::new(
+                      cdn, pool, token
+                  );
 
-                          if is_game_dir(&path) {
-                              return Some(path);
+                  let job = checked!(
+                      DepotJob::builder()
+                          .depot_id(depot)
+                          .depot_key(key)
+                          .install_dir(root.clone())
+                          .verify(true)
+                          .build(),
+                      "Cannot prepare download"
+                  );
+
+                  checked!(
+                      job.download(
+                          &manifest,
+                          Arc::new(fetcher)
+                      ).await,
+                      "Resource download failed"
+                  );
+              }
+
+              let system = root.join("System");
+
+              if !system.join("Postal2.ini").exists() {
+                  std::fs::copy(
+                      system.join("Default.ini"),
+                      system.join("Postal2.ini")
+                  )?;
+              }
+
+              anyhow::ensure!(
+                  system.join("Core.u").is_file(),
+                  "Core.u missing"
+              );
+
+              anyhow::ensure!(
+                  system.join("Engine.u").is_file(),
+                  "Engine.u missing"
+              );
+
+              anyhow::ensure!(
+                  root.join("Maps").is_dir(),
+                  "Maps missing"
+              );
+
+              Ok(root)
+          }
+
+          pub fn show(
+              ui: &mut egui::Ui,
+              form: &mut GameDirForm
+          ) {
+              let snapshot = state()
+                  .lock().unwrap().clone();
+
+              if let Some(path) = snapshot.ready {
+                  form.set(&path);
+                  state().lock().unwrap().ready = None;
+              }
+
+              if ui.add_enabled(
+                  !snapshot.busy,
+                  egui::Button::new(
+                      "Install POSTAL 2 from Steam"
+                  )
+              ).clicked() {
+                  {
+                      let mut s = state().lock().unwrap();
+                      s.busy = true;
+                      s.ready = None;
+                      s.qr = None;
+                  }
+
+                  std::thread::spawn(|| {
+                      let result = (|| {
+                          let rt = tokio::runtime::Builder
+                              ::new_multi_thread()
+                              .enable_all()
+                              .build()?;
+
+                          rt.block_on(install())
+                      })();
+
+                      let mut s = state().lock().unwrap();
+                      s.busy = false;
+                      s.qr = None;
+
+                      match result {
+                          Ok(path) => {
+                              s.ready = Some(path);
+                              s.message =
+                                  "Installed. Press Play."
+                                      .into();
+                          }
+                          Err(e) => {
+                              s.message = e.to_string();
+                          }
+                      }
+                  });
+              }
+
+              ui.label(&snapshot.message);
+
+              if let Some(url) = snapshot.qr {
+                  if let Ok(code) =
+                      qrcode::QrCode::new(url.as_bytes())
+                  {
+                      let (rect, _) = ui.allocate_exact_size(
+                          egui::vec2(200.0, 200.0),
+                          egui::Sense::hover()
+                      );
+
+                      let n = code.width();
+                      let unit = 200.0 / (n + 8) as f32;
+                      let painter = ui.painter();
+
+                      painter.rect_filled(
+                          rect, 0.0, egui::Color32::WHITE
+                      );
+
+                      for y in 0..n {
+                          for x in 0..n {
+                              if code[(x,y)] ==
+                                  qrcode::Color::Dark
+                              {
+                                  let pos = rect.min +
+                                      egui::vec2(
+                                          (x+4) as f32 * unit,
+                                          (y+4) as f32 * unit
+                                      );
+
+                                  painter.rect_filled(
+                                      egui::Rect::from_min_size(
+                                          pos,
+                                          egui::vec2(unit,unit)
+                                      ),
+                                      0.0,
+                                      egui::Color32::BLACK
+                                  );
+                              }
                           }
                       }
                   }
               }
-              """
-          )
 
-          game.write_text(text)
+              if snapshot.busy {
+                  ui.spinner();
+                  ui.ctx().request_repaint();
+              }
+          }
+          EOF
 
-          print("iOS patches applied")
-          PY
-
-          git diff > ../logs/ios.patch
-
-      - name: Build ARM64 native engine
+      - name: Compile ARM64
         working-directory: engine
         run: |
           set -o pipefail
-
           cargo build \
             -p p2-game \
             --target aarch64-apple-ios \
             --jobs 3 \
             2>&1 | tee ../logs/build.log
 
-      - name: Prepare iOS application
+      - name: Create iOS application
         run: |
           mkdir -p Payload/Postal2.app
 
-          BIN="engine/target/aarch64-apple-ios/debug/p2-game"
-
-          test -f "$BIN"
-
-          cp "$BIN" Payload/Postal2.app/Postal2
-          chmod +x Payload/Postal2.app/Postal2
-
-          cp engine/LICENSE \
-            Payload/Postal2.app/Engine-LICENSE.txt
-
-          file Payload/Postal2.app/Postal2
-
-          xcrun lipo -archs \
+          cp engine/target/aarch64-apple-ios/debug/p2-game \
             Payload/Postal2.app/Postal2
 
-      - name: Create iOS Info.plist
-        run: |
+          chmod +x Payload/Postal2.app/Postal2
+
           python3 <<'PY'
           import plistlib
 
@@ -180,16 +459,16 @@ jobs:
                   "com.projectparadise.postal2",
               "CFBundleExecutable": "Postal2",
               "CFBundlePackageType": "APPL",
-              "CFBundleShortVersionString": "9.1",
-              "CFBundleVersion": "91",
+              "CFBundleShortVersionString": "10.0",
+              "CFBundleVersion": "100",
               "MinimumOSVersion": "16.0",
               "CFBundleSupportedPlatforms": [
                   "iPhoneOS"
               ],
               "UIDeviceFamily": [1],
-              "UIRequiresFullScreen": True,
               "UIFileSharingEnabled": True,
               "LSSupportsOpeningDocumentsInPlace": True,
+              "UIRequiresFullScreen": True,
               "UILaunchScreen": {},
               "UISupportedInterfaceOrientations": [
                   "UIInterfaceOrientationLandscapeLeft",
@@ -201,26 +480,22 @@ jobs:
               "Payload/Postal2.app/Info.plist", "wb"
           ) as f:
               plistlib.dump(info, f)
-
           PY
 
-          plutil -lint Payload/Postal2.app/Info.plist
+          cp engine/LICENSE \
+            Payload/Postal2.app/Engine-LICENSE.txt
 
-      - name: Package native IPA
-        run: |
-          zip -qry POSTAL2-V9.1-ENGINE.ipa Payload
-          ls -lh POSTAL2-V9.1-ENGINE.ipa
+          zip -qry POSTAL2-V10.ipa Payload
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: POSTAL2-V9.1-IPA
-          path: POSTAL2-V9.1-ENGINE.ipa
-          compression-level: 0
+          name: POSTAL2-V10-IPA
+          path: POSTAL2-V10.ipa
 
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: POSTAL2-V9.1-LOGS
+          name: POSTAL2-V10-LOGSb 
           path: logs/
