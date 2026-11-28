@@ -1,0 +1,603 @@
+
+name: Records - V3 Original DLL Recovery
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_url:
+        description: "Alternative original ZIP URL"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  recovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_URL: ${{ inputs.source_url }}
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Prepare private project
+        run: |
+          set -euo pipefail
+
+          PRIVATE=$(gh api \
+            "repos/$GITHUB_REPOSITORY" \
+            --jq '.private')
+
+          if [ "$PRIVATE" != "true" ]; then
+            echo "Repository must be PRIVATE"
+            exit 1
+          fi
+
+          mkdir -p incoming original tools export output reports
+
+          df -h
+
+      - name: Download original Records
+        run: |
+          set -euo pipefail
+
+          if [ -n "$SOURCE_URL" ]; then
+
+            curl -fLsS --retry 3 \
+              "$SOURCE_URL" \
+              -o incoming/Records.zip
+
+          else
+
+            gh release download 0.0.1 \
+              --repo "$GITHUB_REPOSITORY" \
+              --pattern 'Slendytubbies.0.Records.zip' \
+              --dir incoming
+
+            mv incoming/Slendytubbies.0.Records.zip \
+              incoming/Records.zip
+
+          fi
+
+          test -s incoming/Records.zip
+
+          unzip -tq incoming/Records.zip
+
+          ls -lh incoming/Records.zip
+
+          echo "Original Records downloaded"
+
+      - name: Extract original game
+        run: |
+          set -euo pipefail
+
+          unzip -q incoming/Records.zip \
+            -d original
+
+          DLL=$(find "$PWD/original" \
+            -type f \
+            -name Assembly-CSharp.dll \
+            -print -quit)
+
+          test -s "$DLL"
+
+          DATA=$(dirname "$(dirname "$DLL")")
+
+          ROOT=$(dirname "$DATA")
+
+          echo "GAME_DATA=$DATA" >> "$GITHUB_ENV"
+
+          echo "GAME_ROOT=$ROOT" >> "$GITHUB_ENV"
+
+          cp "$DLL" \
+            output/Assembly-CSharp-original.dll
+
+          echo "Original Mono DLL found"
+
+      - name: Verify original Unity version
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY' | tee reports/original.txt
+          import os
+          import re
+          from pathlib import Path
+
+          root = Path(os.environ["GAME_ROOT"])
+          data = Path(os.environ["GAME_DATA"])
+
+          dll = data / "Managed/Assembly-CSharp.dll"
+
+          assert dll.is_file()
+
+          print("SLENDYTUBBIES 0 RECORDS")
+
+          print("Backend: Mono")
+
+          print(
+              "Original DLL bytes:",
+              dll.stat().st_size
+          )
+
+          if any(root.rglob("GameAssembly.dll")):
+              raise RuntimeError(
+                  "Unexpected IL2CPP build"
+              )
+
+          pattern = re.compile(
+              rb"(?:6000|20\d{2}|[3-6])"
+              rb"\.\d+\.\d+[abfp]\d+\b"
+          )
+
+          versions = set()
+
+          for path in data.rglob("*"):
+
+              if not path.is_file():
+                  continue
+
+              if path.name not in {
+                  "globalgamemanagers",
+                  "globalgamemanagers.assets",
+                  "resources.assets",
+                  "data.unity3d"
+              }:
+                  continue
+
+              with path.open("rb") as f:
+
+                  for version in pattern.findall(
+                      f.read(4194304)
+                  ):
+
+                      versions.add(version.decode())
+
+          print("Unity versions:", sorted(versions))
+
+          if "6000.3.10f1" not in versions:
+              raise RuntimeError(
+                  "Expected Unity version not confirmed"
+              )
+
+          print("Unity 6000.3.10f1 verified")
+
+          scenes = [
+              p for p in data.rglob("*")
+              if p.is_file()
+              and re.fullmatch(r"level\d+", p.name)
+          ]
+
+          print("Original scene files:", len(scenes))
+
+          print("\nMANAGED LIBRARIES")
+
+          for p in sorted(
+              (data / "Managed").glob("*.dll")
+          ):
+
+              print(p.name, p.stat().st_size)
+
+          print("\nFMOD AUDIO FILES")
+
+          for p in root.rglob("*"):
+
+              if p.is_file() and (
+                  "fmod" in p.name.lower()
+                  or p.suffix.lower() == ".bank"
+              ):
+
+                  print(p.relative_to(root))
+
+          print("\nNATIVE PLUGINS")
+
+          for p in root.rglob("*"):
+
+              if (
+                  p.is_file()
+                  and "Plugins" in p.parts
+                  and p.suffix.lower() in {
+                      ".dll", ".so", ".dylib", ".a"
+                  }
+              ):
+
+                  print(p.relative_to(root))
+
+          print("\nOriginal game verified")
+          PY
+
+      - name: Download AssetRipper 2
+        run: |
+          set -euo pipefail
+
+          curl -fLsS --retry 3 \
+            https://github.com/AssetRipper/AssetRipper/releases/download/2.0.0/AssetRipper_linux_x64.tar.xz \
+            -o tools/ripper.tar.xz
+
+          mkdir -p tools/ripper
+
+          tar -xJf tools/ripper.tar.xz \
+            -C tools/ripper
+
+          rm tools/ripper.tar.xz
+
+      - name: Recover original project with DLLs
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+
+          RIPPER=$(find "$PWD/tools/ripper" \
+            -type f \
+            -name AssetRipper.GUI.Free \
+            -print -quit)
+
+          test -x "$RIPPER"
+
+          "$RIPPER" \
+            --headless \
+            --port 18926 \
+            > reports/assetripper.log 2>&1 &
+
+          PID=$!
+
+          trap 'kill "$PID" 2>/dev/null || true' EXIT
+
+          API=http://127.0.0.1:18926
+
+          curl -fsS \
+            --retry 30 \
+            --retry-connrefused \
+            --retry-delay 2 \
+            "$API/Settings/Edit" \
+            -o /dev/null
+
+          curl -fsS \
+            -d 'ScriptExportMode=DllExportWithRenaming&ScriptContentLevel=Level2' \
+            "$API/Settings/Update" \
+            -o /dev/null
+
+          curl -fsS \
+            --max-time 600 \
+            --data-urlencode "Path=$GAME_ROOT" \
+            "$API/LoadFolder" \
+            -o /dev/null
+
+          curl -fsS \
+            --max-time 1200 \
+            --data-urlencode "Path=$PWD/export" \
+            "$API/Export/UnityProject" \
+            -o /dev/null
+
+          test -d export/ExportedProject/Assets
+
+          test -d export/ExportedProject/ProjectSettings
+
+          echo "Original Records project recovered"
+
+      - name: Verify recovered scenes and animations
+        run: |
+          set -euo pipefail
+
+          PROJECT=export/ExportedProject
+
+          find "$PROJECT/Assets" \
+            -type f \
+            -name '*.unity' \
+            | sort | tee reports/scenes.txt
+
+          find "$PROJECT/Assets" \
+            -type f \
+            -name '*.anim' \
+            | sort > reports/animations.txt
+
+          find "$PROJECT/Assets" \
+            -type f \
+            -name '*.dll' \
+            | sort | tee reports/assemblies.txt
+
+          find "$PROJECT/Assets" \
+            -type f \
+            -name '*.mat' \
+            | sort > reports/materials.txt
+
+          find "$PROJECT/Assets" \
+            -type f \
+            -name '*.shader' \
+            | sort > reports/shaders.txt
+
+          echo "Scenes: $(wc -l < reports/scenes.txt)"
+
+          echo "Animations: $(wc -l < reports/animations.txt)"
+
+          echo "Materials: $(wc -l < reports/materials.txt)"
+
+          echo "Shaders: $(wc -l < reports/shaders.txt)"
+
+          test -s reports/scenes.txt
+
+          test -s "$PROJECT/ProjectSettings/EditorBuildSettings.asset"
+
+          cat "$PROJECT/ProjectSettings/ProjectVersion.txt"
+
+          cp "$PROJECT/ProjectSettings/EditorBuildSettings.asset" \
+            reports/
+
+      - name: Verify original gameplay DLL
+        run: |
+          set -euo pipefail
+
+          DLL=$(find export/ExportedProject/Assets \
+            -name Assembly-CSharp.dll \
+            -print -quit)
+
+          test -s "$DLL"
+
+          test -s "$DLL.meta"
+
+          sha256sum \
+            output/Assembly-CSharp-original.dll \
+            "$DLL" \
+            | tee reports/dll-hashes.txt
+
+          echo "Gameplay assembly found"
+
+          echo "Original DLL metadata found"
+
+      - name: Check scene script references
+        run: |
+          python3 - <<'PY' | tee reports/integrity.txt
+          import re
+          from pathlib import Path
+
+          assets = Path(
+              "export/ExportedProject/Assets"
+          )
+
+          scenes = sorted(
+              assets.rglob("*.unity")
+          )
+
+          total = 0
+
+          for scene in scenes:
+
+              text = scene.read_text(
+                  errors="replace"
+              )
+
+              missing = len(re.findall(
+                  r"(?m)^\s*m_Script:\s*\{fileID: 0\}",
+                  text
+              ))
+
+              total += missing
+
+              print(
+                  scene.name,
+                  "| Empty references:",
+                  missing
+              )
+
+          print("\nRecovered scenes:", len(scenes))
+
+          print("Total empty references:", total)
+
+          print("Unity validation still required")
+          PY
+
+      - name: Preserve original FMOD sound banks
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY' | tee reports/fmod.txt
+          import os
+          import shutil
+          from pathlib import Path
+
+          source = Path(
+              os.environ["GAME_DATA"]
+          ) / "StreamingAssets"
+
+          target = Path(
+              "export/ExportedProject/Assets/StreamingAssets"
+          )
+
+          target.mkdir(
+              parents=True,
+              exist_ok=True
+          )
+
+          banks = []
+
+          if source.exists():
+
+              for p in source.rglob("*.bank"):
+
+                  relative = p.relative_to(source)
+
+                  destination = target / relative
+
+                  destination.parent.mkdir(
+                      parents=True,
+                      exist_ok=True
+                  )
+
+                  shutil.copy2(
+                      p,
+                      destination
+                  )
+
+                  banks.append(str(relative))
+
+          print("Original FMOD banks:")
+
+          for name in banks:
+              print(name)
+
+          print("Banks copied:", len(banks))
+
+          assets = Path(
+              "export/ExportedProject/Assets"
+          )
+
+          candidates = []
+
+          for p in assets.rglob("*"):
+
+              if not p.is_file():
+                  continue
+
+              lower = str(p).lower()
+
+              if "fmod" not in lower:
+                  continue
+
+              if (
+                  p.suffix.lower() in {
+                      ".a", ".dylib", ".framework"
+                  }
+                  or "/ios/" in lower
+              ):
+
+                  candidates.append(str(p))
+
+          print("\nPossible iOS FMOD files:")
+
+          for name in candidates:
+              print(name)
+
+          if not candidates:
+
+              print(
+                  "WARNING: iOS FMOD native libraries not found"
+              )
+
+              print(
+                  "Compatible FMOD iOS SDK may be required"
+              )
+
+          print(
+              "FMOD runtime compatibility: NOT TESTED"
+          )
+          PY
+
+      - name: Prevent Zero shader watchdog issue
+        run: |
+          python3 - <<'PY' | tee reports/graphics.txt
+          import re
+          from pathlib import Path
+
+          path = Path(
+              "export/ExportedProject/"
+              "ProjectSettings/GraphicsSettings.asset"
+          )
+
+          if not path.exists():
+
+              print("GraphicsSettings not found")
+
+              raise SystemExit(0)
+
+          text = path.read_text()
+
+          pattern = re.compile(
+              r"(?m)^([ \t]*)"
+              r"m_PreloadShadersBatchTimeLimit:"
+              r"[ \t]*[^\r\n]*$"
+          )
+
+          text, count = pattern.subn(
+              lambda m:
+                  m.group(1) +
+                  "m_PreloadShadersBatchTimeLimit: 2",
+              text
+          )
+
+          if count:
+
+              path.write_text(text)
+
+              print(
+                  "Deferred shader prewarming configured: 2 ms"
+              )
+
+          else:
+
+              print(
+                  "Shader preload setting requires Unity inspection"
+              )
+
+          print("Original shaders retained")
+
+          print("Original materials retained")
+
+          print("Startup fix not device-tested")
+          PY
+
+      - name: Check project size
+        run: |
+          du -sh export/ExportedProject
+
+          df -h
+
+      - name: Save reusable Records V3 project
+        run: |
+          set -euo pipefail
+
+          tar -cf - \
+            -C export ExportedProject \
+            | gzip -1 \
+            > output/Records-V3-Project.tar.gz
+
+          test -s output/Records-V3-Project.tar.gz
+
+          gzip -t output/Records-V3-Project.tar.gz
+
+          ls -lh output/
+
+      - name: Upload Records V3 project
+        uses: actions/upload-artifact@v4
+        with:
+          name: Records-V3-Project
+          path: output/
+          retention-days: 30
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Upload diagnostic reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Records-V3-Diagnostics
+          path: reports/
+          retention-days: 14
+
+      - name: Final summary
+        if: always()
+        run: |
+          {
+            echo "# Slendytubbies Records V3"
+            echo ""
+            echo '```'
+
+            cat reports/original.txt 2>/dev/null || true
+
+            cat reports/integrity.txt 2>/dev/null || true
+
+            cat reports/fmod.txt 2>/dev/null || true
+
+            cat reports/graphics.txt 2>/dev/null || true
+
+            echo '```'
+
+            echo ""
+            echo "Original DLL recovery method"
+            echo "Unity compilation not tested"
+            echo "No IPA build yet"
+            echo "Device testing required"
+
+          } >> "$GITHUB_STEP_SUMMARY"
