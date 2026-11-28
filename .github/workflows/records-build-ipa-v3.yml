@@ -1,5 +1,5 @@
 
-name: Records - IPA V3 Original Game
+name: Records - IPA V4 Auto FMOD
 
 on:
   workflow_dispatch:
@@ -19,1428 +19,540 @@ jobs:
     timeout-minutes: 150
 
     env:
-      GH_TOKEN: ${{ github.token }}
       RECOVERY_RUN: ${{ inputs.recovery_run }}
       UNITY_VERSION: 6000.3.10f1
       UNITY_CHANGESET: e35f0c77bd8e
-      FMOD_URL: ${{ secrets.FMOD_IOS_URL }}
 
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
 
-      - name: Prepare folders
+      - name: Prepare build
         run: |
+          set -euo pipefail
+
           mkdir -p incoming reports output fmod
+
+          mkdir -p build-scripts
+
+          python3 -m venv "$RUNNER_TEMP/records-python"
+
+          "$RUNNER_TEMP/records-python/bin/pip" install \
+            requests pyyaml
+
+          echo "$RUNNER_TEMP/records-python/bin" \
+            >> "$GITHUB_PATH"
 
           df -h
 
           xcodebuild -version
 
+      - name: Reuse original V3 build code
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import yaml
+          from pathlib import Path
+
+          source = Path(
+              ".github/workflows/records-build-ipa-v3.yml"
+          )
+
+          if not source.is_file():
+              raise RuntimeError(
+                  "Keep the original V3 workflow"
+              )
+
+          data = yaml.load(
+              source.read_text(),
+              Loader=yaml.BaseLoader
+          )
+
+          steps = data["jobs"]["ipa"]["steps"]
+
+          scripts = {
+              "Download existing Records Recovery":
+                  "recovery",
+
+              "Verify original game":
+                  "verify",
+
+              "Detect exact FMOD version and input API":
+                  "inspect",
+
+              "Install original Unity version":
+                  "install-unity",
+
+              "Adapt original managed assemblies":
+                  "patch-dll",
+
+              "Preserve original scene connections":
+                  "references",
+
+              "Add mobile input":
+                  "controls",
+
+              "Add runtime diagnostics":
+                  "diagnostics",
+
+              "Create iOS build script":
+                  "builder",
+
+              "Export Records to Xcode":
+                  "export",
+
+              "Compile ARM64 application":
+                  "xcode",
+
+              "Create Records V3 IPA":
+                  "package"
+          }
+
+          available = {
+              s.get("name"): s
+              for s in steps
+              if "run" in s
+          }
+
+          for name, filename in scripts.items():
+
+              if name not in available:
+
+                  raise RuntimeError(
+                      "Missing V3 step: " + name
+                  )
+
+              code = available[name]["run"]
+
+              if "${{" in code:
+
+                  raise RuntimeError(
+                      "Unexpected workflow expression"
+                  )
+
+              Path(
+                  "build-scripts/" + filename + ".sh"
+              ).write_text(
+                  "set -euo pipefail\n" +
+                  code + "\n"
+              )
+
+              print("Restored:", name)
+
+          print("Original V3 build code ready")
+          PY
+
       - name: Download existing Records Recovery
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
+          bash build-scripts/recovery.sh
 
-          RUN="$RECOVERY_RUN"
-
-          if [ -z "$RUN" ]; then
-
-            RUN=$(gh api \
-              "repos/$GITHUB_REPOSITORY/actions/artifacts?name=Records-V3-Project&per_page=100" \
-              --jq '[.artifacts[] | select(.expired == false)] | sort_by(.created_at) | reverse | .[0].workflow_run.id // empty')
-
-          fi
-
-          test -n "$RUN"
-
-          gh run download "$RUN" \
-            --name Records-V3-Project \
-            --dir incoming
-
-          test -s incoming/Records-V3-Project.tar.gz
-
-          tar -xzf incoming/Records-V3-Project.tar.gz
-
-          mv ExportedProject RecordsProject
-
-          rm incoming/Records-V3-Project.tar.gz
-
-          test -d RecordsProject/Assets
-
-          test -s RecordsProject/ProjectSettings/EditorBuildSettings.asset
-
-          grep -F "$UNITY_VERSION" \
-            RecordsProject/ProjectSettings/ProjectVersion.txt
-
-          echo "Existing Recovery loaded"
-
-          echo "No new Recovery required"
-
-      - name: Verify original game
+      - name: Verify original 11 scenes
         run: |
-          set -euo pipefail
-
-          ASSETS=RecordsProject/Assets
-
-          find "$ASSETS" \
-            -name '*.unity' \
-            | sort | tee reports/scenes.txt
-
-          SCENES=$(wc -l < reports/scenes.txt | tr -d ' ')
-
-          test "$SCENES" -eq 11
-
-          DLL=$(find "$ASSETS" \
-            -name Assembly-CSharp.dll \
-            -print -quit)
-
-          test -s "$DLL"
-
-          test -s "$DLL.meta"
-
-          FMOD=$(find "$ASSETS" \
-            -name FMODUnity.dll \
-            -print -quit)
-
-          test -s "$FMOD"
-
-          test -s "$ASSETS/StreamingAssets/Master.bank"
-
-          test -s "$ASSETS/StreamingAssets/Master.strings.bank"
-
-          echo "11 original scenes found"
-
-          echo "Original gameplay DLL found"
-
-          echo "Both FMOD banks found"
+          bash build-scripts/verify.sh
 
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
 
-      - name: Detect exact FMOD version and input API
+      - name: Verify original FMOD version
         run: |
           set -euo pipefail
 
-          dotnet new console \
-            -o inspector \
-            --framework net8.0
+          bash build-scripts/inspect.sh
 
-          dotnet add inspector package Mono.Cecil \
-            --version 0.11.6
+          test -s reports/fmod-version.txt
 
-          cat > inspector/Program.cs <<'CS'
-          using System;
-          using System.IO;
-          using System.Linq;
-          using System.Collections.Generic;
-          using Mono.Cecil;
+          VERSION=$(cat reports/fmod-version.txt)
 
-          string assets = args[0];
+          echo "Original FMOD: $VERSION"
 
-          IEnumerable<TypeDefinition> Walk(
-              IEnumerable<TypeDefinition> types)
-          {
-              foreach (var type in types)
-              {
-                  yield return type;
+          test "$VERSION" = "2.03.09"
 
-                  foreach (var child in
-                      Walk(type.NestedTypes))
-                      yield return child;
-              }
-          }
+          echo "FMOD 2.03.09 confirmed"
 
-          int legacy = 0;
-          int modern = 0;
-
-          foreach (string path in Directory.GetFiles(
-              assets,
-              "*.dll",
-              SearchOption.AllDirectories))
-          {
-              AssemblyDefinition assembly;
-
-              try
-              {
-                  assembly =
-                      AssemblyDefinition.ReadAssembly(path);
-              }
-              catch (BadImageFormatException)
-              {
-                  continue;
-              }
-
-              using (assembly)
-              {
-                  foreach (var type in
-                      Walk(assembly.MainModule.Types))
-                  {
-                      if (type.FullName == "FMOD.VERSION")
-                      {
-                          foreach (var field in type.Fields)
-                          {
-                              if (!field.HasConstant)
-                                  continue;
-
-                              Console.WriteLine(
-                                  "FMOD VERSION FIELD: " +
-                                  field.Name + " = " +
-                                  field.Constant
-                              );
-
-                              if (field.Name == "number")
-                              {
-                                  uint number =
-                                      Convert.ToUInt32(
-                                          field.Constant
-                                      );
-
-                                  string version =
-                                      (number >> 16).ToString("X") +
-                                      "." +
-                                      ((number >> 8) & 255).ToString("X2") +
-                                      "." +
-                                      (number & 255).ToString("X2");
-
-                                  Console.WriteLine(
-                                      "FMOD_VERSION=" + version
-                                  );
-
-                                  File.WriteAllText(
-                                      "reports/fmod-version.txt",
-                                      version
-                                  );
-                              }
-                          }
-                      }
-
-                      foreach (var method in type.Methods)
-                      {
-                          if (method.IsPInvokeImpl &&
-                              method.PInvokeInfo != null)
-                          {
-                              Console.WriteLine(
-                                  "NATIVE: " +
-                                  method.PInvokeInfo.Module.Name +
-                                  " -> " +
-                                  method.PInvokeInfo.EntryPoint
-                              );
-                          }
-
-                          if (assembly.Name.Name !=
-                              "Assembly-CSharp")
-                              continue;
-
-                          if (!method.HasBody)
-                              continue;
-
-                          foreach (var instruction in
-                              method.Body.Instructions)
-                          {
-                              if (!(instruction.Operand
-                                  is MethodReference reference))
-                                  continue;
-
-                              string name =
-                                  reference.DeclaringType.FullName;
-
-                              if (name == "UnityEngine.Input")
-                                  legacy++;
-
-                              if (name.StartsWith(
-                                  "UnityEngine.InputSystem."))
-                                  modern++;
-                          }
-                      }
-                  }
-              }
-          }
-
-          Console.WriteLine(
-              "Legacy input calls: " + legacy
-          );
-
-          Console.WriteLine(
-              "New Input System calls: " + modern
-          );
-
-          File.WriteAllText(
-              "reports/input-api.txt",
-              $"Legacy: {legacy}\nModern: {modern}\n"
-          );
-          CS
-
-          dotnet run --project inspector -- \
-            RecordsProject/Assets \
-            2>&1 | tee reports/compatibility.txt
-
-      - name: Obtain official FMOD iOS libraries
+      - name: Download official FMOD 2.03.09 iOS SDK
+        timeout-minutes: 10
+        env:
+          FMOD_EMAIL: ${{ secrets.FMOD_EMAIL }}
+          FMOD_PASSWORD: ${{ secrets.FMOD_PASSWORD }}
         run: |
           set -euo pipefail
-
-          if [ -n "$FMOD_URL" ]; then
-
-            curl -fLsS --retry 3 \
-              "$FMOD_URL" \
-              -o incoming/FMOD-iOS.zip
-
-          else
-
-            if ! gh release download 0.0.1 \
-              --repo "$GITHUB_REPOSITORY" \
-              --pattern 'FMOD-iOS.zip' \
-              --dir incoming; then
-
-              echo "FMOD iOS SDK not found"
-
-            fi
-
-          fi
-
-          if [ -s incoming/FMOD-iOS.zip ]; then
-
-            unzip -q incoming/FMOD-iOS.zip \
-              -d fmod
-
-          fi
-
-          find fmod RecordsProject/Assets \
-            -name '*.a' \
-            | tee reports/native-libraries.txt
-
-          if [ -f reports/fmod-version.txt ]; then
-
-            echo "Required FMOD version:"
-
-            cat reports/fmod-version.txt
-
-          fi
-
-      - name: Verify FMOD ARM64 device libraries
-        run: |
-          set -euo pipefail
-
-          mkdir -p RecordsProject/Assets/Plugins/iOS
 
           python3 - <<'PY'
-          import shutil
-          import subprocess
+          import os
+          import requests
           from pathlib import Path
+          from urllib.parse import urlparse
 
-          roots = [
-              Path("fmod"),
-              Path("RecordsProject/Assets")
-          ]
+          email = os.environ.get(
+              "FMOD_EMAIL", ""
+          ).strip()
 
-          target = Path(
-              "RecordsProject/Assets/Plugins/iOS"
+          password = os.environ.get(
+              "FMOD_PASSWORD", ""
           )
 
-          accepted = {
-              "libfmodstudio.a",
-              "libfmodstudio_iphoneos.a",
-              "libfmod.a",
-              "libfmod_iphoneos.a",
-              "libresonanceaudio.a",
-              "libresonanceaudio_iphoneos.a"
-          }
+          if not email or not password:
 
-          selected = {}
-
-          for root in roots:
-
-              for path in root.rglob("*.a"):
-
-                  if path.name.lower() not in accepted:
-                      continue
-
-                  lower = str(path).lower()
-
-                  if "simulator" in lower:
-                      continue
-
-                  result = subprocess.run(
-                      [
-                          "lipo",
-                          "-verify_arch",
-                          "arm64",
-                          str(path)
-                      ],
-                      capture_output=True
-                  )
-
-                  if result.returncode:
-                      continue
-
-                  if "fmodstudio" in path.name:
-                      kind = "studio"
-                  elif "resonance" in path.name:
-                      kind = "resonance"
-                  else:
-                      kind = "core"
-
-                  selected.setdefault(kind, path)
-
-          if "studio" not in selected:
-
-              print("ERROR: FMOD iOS native library missing")
-
-              print("Windows FMOD DLL cannot run on iOS")
-
-              version = Path(
-                  "reports/fmod-version.txt"
+              raise SystemExit(
+                  "FMOD_EMAIL or FMOD_PASSWORD missing"
               )
 
-              if version.exists():
-                  print(
-                      "Required version:",
-                      version.read_text()
+          print("Connecting to official FMOD server")
+
+          try:
+
+              login = requests.post(
+                  "https://www.fmod.com/api-login",
+                  auth=(email, password),
+                  timeout=60,
+                  allow_redirects=False
+              )
+
+              if login.status_code != 200:
+
+                  raise SystemExit(
+                      "FMOD login failed: HTTP " +
+                      str(login.status_code)
                   )
 
-              raise SystemExit(1)
+              token = login.json().get("token")
 
-          for kind, path in selected.items():
+              if not token:
 
-              destination = target / path.name
+                  raise SystemExit(
+                      "FMOD login token unavailable"
+                  )
 
-              if path.resolve() != destination.resolve():
+              print("FMOD login successful")
 
-                  shutil.copy2(
-                      path,
-                      destination
+              response = requests.get(
+                  "https://www.fmod.com/api-get-download-link",
+                  params={
+                      "path":
+                          "files/fmodstudio/api/iOS/",
+
+                      "filename":
+                          "fmodstudioapi20309ios-installer.dmg",
+
+                      "user": email
+                  },
+                  headers={
+                      "Authorization":
+                          "Bearer " + token
+                  },
+                  timeout=60,
+                  allow_redirects=False
+              )
+
+              if response.status_code != 200:
+
+                  raise SystemExit(
+                      "FMOD download authorization failed: HTTP "
+                      + str(response.status_code)
+                  )
+
+              url = response.json().get("url")
+
+              if not url:
+
+                  raise SystemExit(
+                      "FMOD download URL missing"
+                  )
+
+              if urlparse(url).scheme != "https":
+
+                  raise SystemExit(
+                      "Unsafe download URL"
+                  )
+
+              print("Downloading FMOD iOS 2.03.09")
+
+              output = Path(
+                  "incoming/FMOD-iOS.dmg"
+              )
+
+              with requests.get(
+                  url,
+                  stream=True,
+                  timeout=(30, 120)
+              ) as download:
+
+                  if download.status_code != 200:
+
+                      raise SystemExit(
+                          "FMOD download failed: HTTP " +
+                          str(download.status_code)
+                      )
+
+                  with output.open("wb") as f:
+
+                      total = 0
+
+                      for block in download.iter_content(
+                          1024 * 1024
+                      ):
+
+                          if not block:
+                              continue
+
+                          f.write(block)
+
+                          total += len(block)
+
+                          if total > 2 * 1024**3:
+                              raise SystemExit(
+                                  "Unexpected SDK size"
+                              )
+
+              if output.stat().st_size < 1024:
+
+                  raise SystemExit(
+                      "Incomplete FMOD installer"
                   )
 
               print(
-                  "ARM64 library:",
-                  kind,
-                  destination
+                  "FMOD downloaded:",
+                  round(
+                      output.stat().st_size / 1048576,
+                      2
+                  ),
+                  "MiB"
               )
 
-          print("FMOD library architecture checked")
+          except requests.RequestException as error:
 
-          print("FMOD version must match original game")
+              raise SystemExit(
+                  "FMOD connection failed: " +
+                  type(error).__name__
+              )
           PY
+
+      - name: Extract official iOS FMOD libraries
+        run: |
+          set -euo pipefail
+
+          MOUNT="$RUNNER_TEMP/fmod-ios-mount"
+
+          mkdir -p "$MOUNT"
+
+          hdiutil attach \
+            incoming/FMOD-iOS.dmg \
+            -readonly \
+            -nobrowse \
+            -mountpoint "$MOUNT"
+
+          trap 'hdiutil detach "$MOUNT" >/dev/null 2>&1 || true' EXIT
+
+          HEADER=$(find "$MOUNT" \
+            -name fmod_common.h \
+            -print -quit)
+
+          test -s "$HEADER"
+
+          grep -Ei \
+            'FMOD_VERSION[[:space:]]+0x00020309' \
+            "$HEADER"
+
+          CORE=$(find "$MOUNT" \
+            -name libfmod_iphoneos.a \
+            -print -quit)
+
+          STUDIO=$(find "$MOUNT" \
+            -name libfmodstudio_iphoneos.a \
+            -print -quit)
+
+          test -s "$CORE"
+
+          test -s "$STUDIO"
+
+          cp "$CORE" fmod/
+
+          cp "$STUDIO" fmod/
+
+          RESONANCE=$(find "$MOUNT" \
+            -name libresonanceaudio_iphoneos.a \
+            -print -quit)
+
+          if [ -n "$RESONANCE" ]; then
+            cp "$RESONANCE" fmod/
+          fi
+
+          echo "FMOD SDK version verified"
+
+          ls -lh fmod/
+
+      - name: Verify FMOD ARM64 libraries
+        run: |
+          set -euo pipefail
+
+          TARGET=RecordsProject/Assets/Plugins/iOS
+
+          mkdir -p "$TARGET"
+
+          for LIB in \
+            fmod/libfmod_iphoneos.a \
+            fmod/libfmodstudio_iphoneos.a; do
+
+            test -s "$LIB"
+
+            lipo -verify_arch arm64 "$LIB"
+
+            cp "$LIB" "$TARGET/"
+
+            echo "Verified: $(basename "$LIB")"
+
+          done
+
+          if [ -f fmod/libresonanceaudio_iphoneos.a ]; then
+
+            lipo -verify_arch arm64 \
+              fmod/libresonanceaudio_iphoneos.a
+
+            cp fmod/libresonanceaudio_iphoneos.a \
+              "$TARGET/"
+
+          else
+
+            echo "ResonanceAudio SDK plugin not found"
+
+          fi
+
+          echo "FMOD 2.03.09 ARM64 READY" \
+            | tee reports/fmod-ready.txt
+
+          rm -f incoming/FMOD-iOS.dmg
 
       - uses: actions/setup-node@v5
         with:
           node-version: '24'
 
-      - name: Install original Unity version
+      - name: Install Unity 6000.3.10f1
         timeout-minutes: 40
         run: |
-          set -euo pipefail
+          bash build-scripts/install-unity.sh
 
-          BASE="https://download.unity3d.com/download_unity/$UNITY_CHANGESET"
-
-          curl -fLsS --retry 3 \
-            "$BASE/MacEditorInstallerArm64/Unity-$UNITY_VERSION.pkg" \
-            -o "$RUNNER_TEMP/unity.pkg"
-
-          sudo installer \
-            -pkg "$RUNNER_TEMP/unity.pkg" \
-            -target /
-
-          rm "$RUNNER_TEMP/unity.pkg"
-
-          curl -fLsS --retry 3 \
-            "$BASE/MacEditorTargetInstaller/UnitySetup-iOS-Support-for-Editor-$UNITY_VERSION.pkg" \
-            -o "$RUNNER_TEMP/ios.pkg"
-
-          sudo installer \
-            -pkg "$RUNNER_TEMP/ios.pkg" \
-            -target /
-
-          rm "$RUNNER_TEMP/ios.pkg"
-
-          EDITOR=$(find /Applications \
-            -path '*/Unity.app/Contents/MacOS/Unity' \
-            -type f \
-            -print -quit)
-
-          test -x "$EDITOR"
-
-          echo "UNITY_EDITOR_PATH=$EDITOR" >> "$GITHUB_ENV"
-
-          echo "Unity installed"
-
-      - name: Adapt original managed assemblies
+      - name: Adapt original gameplay DLLs
         run: |
-          set -euo pipefail
-
-          dotnet new console \
-            -o patcher \
-            --framework net8.0
-
-          dotnet add patcher package Mono.Cecil \
-            --version 0.11.6
-
-          cat > patcher/Program.cs <<'CS'
-          using System;
-          using System.IO;
-          using System.Linq;
-          using System.Collections.Generic;
-          using Mono.Cecil;
-
-          string assets = Path.GetFullPath(args[0]);
-
-          var files = Directory.GetFiles(
-              assets,
-              "*.dll",
-              SearchOption.AllDirectories
-          );
-
-          using var resolver =
-              new DefaultAssemblyResolver();
-
-          foreach (var directory in files
-              .Select(Path.GetDirectoryName)
-              .Distinct())
-          {
-              if (directory != null)
-                  resolver.AddSearchDirectory(directory);
-          }
-
-          foreach (string dll in Directory.GetFiles(
-              "/Applications/Unity",
-              "UnityEngine.CoreModule.dll",
-              SearchOption.AllDirectories))
-          {
-              resolver.AddSearchDirectory(
-                  Path.GetDirectoryName(dll)!
-              );
-          }
-
-          foreach (string dll in Directory.GetFiles(
-              "/Applications/Unity",
-              "mscorlib.dll",
-              SearchOption.AllDirectories))
-          {
-              resolver.AddSearchDirectory(
-                  Path.GetDirectoryName(dll)!
-              );
-          }
-
-          var parameters = new ReaderParameters
-          {
-              InMemory = true,
-              AssemblyResolver = resolver
-          };
-
-          IEnumerable<TypeDefinition> Walk(
-              IEnumerable<TypeDefinition> types)
-          {
-              foreach (var type in types)
-              {
-                  yield return type;
-
-                  foreach (var child in
-                      Walk(type.NestedTypes))
-                      yield return child;
-              }
-          }
-
-          var rename = new Dictionary<string, string>
-          {
-              {"Assembly-CSharp", "RecordsOriginalGame"},
-              {"Assembly-CSharp-firstpass", "RecordsOriginalFirstpass"}
-          };
-
-          var managed = new List<string>();
-
-          int fmodCalls = 0;
-
-          foreach (string path in files)
-          {
-              AssemblyDefinition assembly;
-
-              try
-              {
-                  assembly =
-                      AssemblyDefinition.ReadAssembly(
-                          path,
-                          parameters
-                      );
-              }
-              catch (BadImageFormatException)
-              {
-                  Console.WriteLine(
-                      "Native plugin: " + path
-                  );
-
-                  continue;
-              }
-
-              using (assembly)
-              {
-                  bool changed = false;
-
-                  string destination = path;
-
-                  string original =
-                      assembly.Name.Name;
-
-                  if (rename.TryGetValue(
-                      original,
-                      out string? newName))
-                  {
-                      assembly.Name.Name = newName;
-
-                      assembly.MainModule.Name =
-                          newName + ".dll";
-
-                      destination = Path.Combine(
-                          Path.GetDirectoryName(path)!,
-                          newName + ".dll"
-                      );
-
-                      changed = true;
-                  }
-
-                  foreach (var reference in
-                      assembly.MainModule.AssemblyReferences)
-                  {
-                      if (rename.TryGetValue(
-                          reference.Name,
-                          out string? replacement))
-                      {
-                          reference.Name = replacement;
-
-                          changed = true;
-                      }
-                  }
-
-                  if (original.StartsWith(
-                      "FMOD",
-                      StringComparison.OrdinalIgnoreCase))
-                  {
-                      ModuleReference? internalModule = null;
-
-                      foreach (var type in
-                          Walk(assembly.MainModule.Types))
-                      foreach (var method in type.Methods)
-                      {
-                          if (!method.IsPInvokeImpl ||
-                              method.PInvokeInfo == null)
-                              continue;
-
-                          string native =
-                              method.PInvokeInfo.Module.Name
-                              .ToLowerInvariant();
-
-                          if (
-                              native != "fmodstudio" &&
-                              native != "fmodstudio.dll" &&
-                              native != "fmodstudiol" &&
-                              native != "fmod" &&
-                              native != "fmodl"
-                          )
-                              continue;
-
-                          if (internalModule == null)
-                          {
-                              internalModule =
-                                  assembly.MainModule
-                                  .ModuleReferences
-                                  .FirstOrDefault(
-                                      x => x.Name == "__Internal"
-                                  );
-
-                              if (internalModule == null)
-                              {
-                                  internalModule =
-                                      new ModuleReference(
-                                          "__Internal"
-                                      );
-
-                                  assembly.MainModule
-                                      .ModuleReferences
-                                      .Add(internalModule);
-                              }
-                          }
-
-                          method.PInvokeInfo.Module =
-                              internalModule;
-
-                          fmodCalls++;
-
-                          changed = true;
-                      }
-                  }
-
-                  if (changed)
-                  {
-                      string temp =
-                          destination + ".tmp";
-
-                      assembly.Write(temp);
-
-                      File.Move(
-                          temp,
-                          destination,
-                          true
-                      );
-
-                      if (destination != path)
-                      {
-                          if (!File.Exists(path + ".meta"))
-                              throw new Exception(
-                                  "Original GUID missing"
-                              );
-
-                          File.Move(
-                              path + ".meta",
-                              destination + ".meta"
-                          );
-
-                          File.Delete(path);
-                      }
-                  }
-
-                  managed.Add(destination);
-
-                  Console.WriteLine(
-                      original + " -> " +
-                      Path.GetFileName(destination)
-                  );
-              }
-          }
-
-          File.WriteAllLines(
-              "reports/managed-plugins.txt",
-              managed
-          );
-
-          Console.WriteLine(
-              "FMOD native calls adapted: " +
-              fmodCalls
-          );
-          CS
-
-          dotnet run --project patcher -- \
-            RecordsProject/Assets \
-            2>&1 | tee reports/dll-patch.txt
+          bash build-scripts/patch-dll.sh
 
       - name: Preserve original scene connections
         run: |
+          bash build-scripts/references.sh
+
+      - name: Add original mobile controls
+        run: |
+          bash build-scripts/controls.sh
+
+      - name: Fix mobile mouse input events
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path(
+              "RecordsProject/Assets/"
+              "RecordsMobile/RecordsTouch.cs"
+          )
+
+          text = path.read_text()
+
+          start = text.find(
+              "InputSystem.QueueDeltaStateEvent("
+          )
+
+          end = text.find(
+              "buttons[6] ? 1f : 0f",
+              start
+          )
+
+          if start < 0 or end < 0:
+
+              raise RuntimeError(
+                  "Original mouse bridge not found"
+              )
+
+          end = text.find(");", end) + 2
+
+          text = (
+              text[:start] +
+              "InputSystem.QueueStateEvent(\n"
+              "    mouse,\n"
+              "    new MouseState {\n"
+              "        position = mouse.position.ReadValue(),\n"
+              "        delta = look\n"
+              "    }.WithButton(MouseButton.Left, buttons[6])\n"
+              ");" +
+              text[end:]
+          )
+
+          path.write_text(text)
+
+          print("Mobile mouse input updated")
+          PY
+
+      - name: Add runtime diagnostics
+        run: |
+          bash build-scripts/diagnostics.sh
+
+      - name: Prepare original campaign builder
+        run: |
           set -euo pipefail
+
+          bash build-scripts/builder.sh
 
           python3 - <<'PY'
           import re
           from pathlib import Path
 
-          root = Path("RecordsProject")
-          assets = root / "Assets"
-
-          names = {
-              "Assembly-CSharp": "RecordsOriginalGame",
-              "Assembly-CSharp-firstpass": "RecordsOriginalFirstpass"
-          }
-
-          count = 0
-
-          for path in assets.rglob("*"):
-
-              if path.suffix not in {
-                  ".unity", ".prefab", ".asset"
-              }:
-                  continue
-
-              data = path.read_bytes()
-
-              updated = data
-
-              for old, new in sorted(
-                  names.items(),
-                  key=lambda x: -len(x[0])
-              ):
-
-                  pattern = (
-                      rb"(m_TargetAssemblyTypeName:"
-                      rb"[^\r\n]*?,[ \t]*)"
-                      + re.escape(old.encode())
-                      + rb"(?=[ \t\r\n,'\"]|$)"
-                  )
-
-                  updated, changes = re.subn(
-                      pattern,
-                      lambda m:
-                          m.group(1) + new.encode(),
-                      updated
-                  )
-
-                  count += changes
-
-              if updated != data:
-
-                  path.write_bytes(updated)
-
-          settings = (
-              root /
-              "ProjectSettings/ProjectSettings.asset"
+          path = Path(
+              "RecordsProject/Assets/Editor/"
+              "RecordsV3Build.cs"
           )
 
-          text = settings.read_text()
+          text = path.read_text()
 
-          text = re.sub(
-              r"(?m)^([ \t]*activeInputHandler:)"
-              r"[ \t]*[012][ \t]*$",
-              r"\g<1> 2",
+          text, count = re.subn(
+              r'(PlayerSettings\.iOS\.buildNumber\s*=\s*)"3";',
+              r'\g<1>"4";',
               text
           )
 
-          settings.write_text(text)
+          if count != 1:
 
-          print("Serialized references updated:", count)
+              raise RuntimeError(
+                  "Build number update failed"
+              )
 
-          print("Original scene GUIDs retained")
+          path.write_text(text)
+
+          print("iOS build number: 4")
           PY
 
-          cat > RecordsProject/Assets/link.xml <<'XML'
-          <linker>
-            <assembly fullname="RecordsOriginalGame" preserve="all"/>
-            <assembly fullname="FMODUnity" preserve="all"/>
-            <assembly fullname="FMODUnityResonance" preserve="all"/>
-          </linker>
-          XML
-
-      - name: Add mobile input
+      - name: Install Unity CLI
         run: |
-          mkdir -p RecordsProject/Assets/RecordsMobile
-
-          cat > RecordsProject/Assets/RecordsMobile/RecordsTouch.cs <<'CS'
-          using System.Collections.Generic;
-          using UnityEngine;
-          using UnityEngine.SceneManagement;
-
-          #if ENABLE_INPUT_SYSTEM
-          using UnityEngine.InputSystem;
-          using UnityEngine.InputSystem.LowLevel;
-          #endif
-
-          public sealed class RecordsTouch : MonoBehaviour
-          {
-              private static RecordsTouch instance;
-
-              private Vector2 move;
-              private Vector2 look;
-
-              private bool visible = true;
-
-              private readonly bool[] buttons =
-                  new bool[8];
-
-              private readonly string[] labels =
-              {
-                  "USE", "RUN", "JUMP", "CROUCH",
-                  "LIGHT", "ITEMS", "ACTION", "PAUSE"
-              };
-
-              #if ENABLE_INPUT_SYSTEM
-              private Keyboard keyboard;
-              private Mouse mouse;
-              #endif
-
-              [RuntimeInitializeOnLoadMethod(
-                  RuntimeInitializeLoadType.AfterSceneLoad)]
-              private static void Install()
-              {
-                  if (!Application.isMobilePlatform)
-                      return;
-
-                  if (instance != null)
-                      return;
-
-                  Application.targetFrameRate = 30;
-
-                  QualitySettings.vSyncCount = 0;
-
-                  var root =
-                      new GameObject("Records Mobile");
-
-                  DontDestroyOnLoad(root);
-
-                  instance =
-                      root.AddComponent<RecordsTouch>();
-              }
-
-              private void Start()
-              {
-                  #if ENABLE_INPUT_SYSTEM
-                  keyboard =
-                      InputSystem.AddDevice<Keyboard>();
-
-                  mouse =
-                      InputSystem.AddDevice<Mouse>();
-                  #endif
-              }
-
-              private bool InGame()
-              {
-                  string name = SceneManager
-                      .GetActiveScene()
-                      .name
-                      .ToLowerInvariant();
-
-                  return !name.Contains("menu")
-                      && !name.Contains("dummy");
-              }
-
-              private Rect Button(int i)
-              {
-                  return new Rect(
-                      Screen.width *
-                          (0.70f + i % 2 * 0.14f),
-
-                      Screen.height *
-                          (0.28f + i / 2 * 0.16f),
-
-                      Screen.width * 0.125f,
-                      Screen.height * 0.14f
-                  );
-              }
-
-              private Vector2 Center()
-              {
-                  return new Vector2(
-                      Screen.width * 0.16f,
-                      Screen.height * 0.76f
-                  );
-              }
-
-              private void Update()
-              {
-                  move = Vector2.zero;
-
-                  look = Vector2.zero;
-
-                  for (int i = 0; i < buttons.Length; i++)
-                      buttons[i] = false;
-
-                  if (InGame() && visible)
-                  {
-                      foreach (UnityEngine.Touch touch in
-                          UnityEngine.Input.touches)
-                      {
-                          if (
-                              touch.phase == UnityEngine.TouchPhase.Ended ||
-                              touch.phase == UnityEngine.TouchPhase.Canceled
-                          )
-                              continue;
-
-                          Vector2 point = new Vector2(
-                              touch.position.x,
-                              Screen.height -
-                              touch.position.y
-                          );
-
-                          bool used = false;
-
-                          for (int i = 0; i < buttons.Length; i++)
-                          {
-                              if (!Button(i).Contains(point))
-                                  continue;
-
-                              buttons[i] = true;
-
-                              used = true;
-                              break;
-                          }
-
-                          if (used)
-                              continue;
-
-                          if (
-                              point.x < Screen.width * 0.34f &&
-                              point.y > Screen.height * 0.45f
-                          )
-                          {
-                              Vector2 delta =
-                                  point - Center();
-
-                              move = Vector2.ClampMagnitude(
-                                  new Vector2(
-                                      delta.x,
-                                      -delta.y
-                                  ) /
-                                  (Screen.height * 0.16f),
-                                  1f
-                              );
-                          }
-                          else if (
-                              point.x > Screen.width * 0.34f &&
-                              point.x < Screen.width * 0.70f
-                          )
-                          {
-                              look += touch.deltaPosition;
-                          }
-                      }
-                  }
-
-                  #if ENABLE_INPUT_SYSTEM
-
-                  var keys = new List<Key>();
-
-                  if (move.y > 0.2f)
-                      keys.Add(Key.W);
-
-                  if (move.y < -0.2f)
-                      keys.Add(Key.S);
-
-                  if (move.x > 0.2f)
-                      keys.Add(Key.D);
-
-                  if (move.x < -0.2f)
-                      keys.Add(Key.A);
-
-                  if (buttons[0])
-                      keys.Add(Key.E);
-
-                  if (buttons[1])
-                      keys.Add(Key.LeftShift);
-
-                  if (buttons[2])
-                      keys.Add(Key.Space);
-
-                  if (buttons[3])
-                      keys.Add(Key.LeftCtrl);
-
-                  if (buttons[4])
-                      keys.Add(Key.F);
-
-                  if (buttons[5])
-                      keys.Add(Key.Tab);
-
-                  if (buttons[7])
-                      keys.Add(Key.Escape);
-
-                  if (keyboard != null)
-                  {
-                      InputSystem.QueueStateEvent(
-                          keyboard,
-                          new KeyboardState(
-                              keys.ToArray()
-                          )
-                      );
-                  }
-
-                  if (mouse != null)
-                  {
-                      InputSystem.QueueDeltaStateEvent(
-                          mouse.delta,
-                          look
-                      );
-
-                      InputSystem.QueueDeltaStateEvent(
-                          mouse.leftButton,
-                          buttons[6] ? 1f : 0f
-                      );
-                  }
-
-                  #endif
-              }
-
-              private void OnGUI()
-              {
-                  if (!InGame())
-                      return;
-
-                  GUI.depth = -100;
-
-                  if (GUI.Button(
-                      new Rect(
-                          12, 12, 120, 42
-                      ),
-                      visible ? "HIDE HUD" : "SHOW HUD"
-                  ))
-                  {
-                      visible = !visible;
-                  }
-
-                  if (!visible)
-                      return;
-
-                  Color previous = GUI.color;
-
-                  GUI.color =
-                      new Color(1, 1, 1, 0.55f);
-
-                  Vector2 center = Center();
-
-                  float radius =
-                      Screen.height * 0.16f;
-
-                  GUI.Box(
-                      new Rect(
-                          center.x - radius,
-                          center.y - radius,
-                          radius * 2,
-                          radius * 2
-                      ),
-                      "MOVE"
-                  );
-
-                  GUI.Box(
-                      new Rect(
-                          center.x + move.x * radius - 20,
-                          center.y - move.y * radius - 20,
-                          40, 40
-                      ),
-                      "O"
-                  );
-
-                  for (int i = 0; i < labels.Length; i++)
-                      GUI.Box(Button(i), labels[i]);
-
-                  GUI.color = previous;
-              }
-          }
-          CS
-
-      - name: Add runtime diagnostics
-        run: |
-          cat > RecordsProject/Assets/RecordsMobile/RecordsLog.cs <<'CS'
-          using System;
-          using System.IO;
-          using UnityEngine;
-          using UnityEngine.SceneManagement;
-
-          public static class RecordsLog
-          {
-              private static string path;
-
-              [RuntimeInitializeOnLoadMethod(
-                  RuntimeInitializeLoadType.BeforeSceneLoad)]
-              private static void Init()
-              {
-                  path = Path.Combine(
-                      Application.persistentDataPath,
-                      "RecordsDebug.txt"
-                  );
-
-                  Save(
-                      "RECORDS V3 START",
-                      "",
-                      LogType.Log
-                  );
-
-                  Application.logMessageReceived += Save;
-
-                  SceneManager.sceneLoaded +=
-                      (scene, mode) =>
-                      Save(
-                          "SCENE: " + scene.name,
-                          "",
-                          LogType.Log
-                      );
-              }
-
-              private static void Save(
-                  string message,
-                  string stack,
-                  LogType type)
-              {
-                  try
-                  {
-                      if (File.Exists(path) &&
-                          new FileInfo(path).Length > 2097152)
-                          return;
-
-                      File.AppendAllText(
-                          path,
-                          DateTime.UtcNow.ToString("u") +
-                          " " + type +
-                          " " + message + "\n" +
-                          stack + "\n"
-                      );
-                  }
-                  catch {}
-              }
-          }
-          CS
-
-      - name: Create iOS build script
-        run: |
-          mkdir -p RecordsProject/Assets/Editor
-
-          cat > RecordsProject/Assets/Editor/RecordsV3Build.cs <<'CS'
-          using System;
-          using System.IO;
-          using System.Linq;
-          using UnityEngine;
-          using UnityEditor;
-          using UnityEditor.Build;
-          using UnityEditor.Build.Reporting;
-          using UnityEditor.SceneManagement;
-
-          public static class RecordsV3Build
-          {
-              private static void ConfigurePlugins()
-              {
-                  foreach (string path in
-                      AssetDatabase.GetAllAssetPaths())
-                  {
-                      var plugin =
-                          AssetImporter.GetAtPath(path)
-                          as PluginImporter;
-
-                      if (plugin == null)
-                          continue;
-
-                      string name =
-                          Path.GetFileName(path);
-
-                      if (
-                          name.StartsWith("RecordsOriginal") ||
-                          name == "FMODUnity.dll" ||
-                          name == "FMODUnityResonance.dll"
-                      )
-                      {
-                          plugin.SetCompatibleWithEditor(true);
-
-                          plugin.SetCompatibleWithPlatform(
-                              BuildTarget.iOS,
-                              true
-                          );
-
-                          plugin.SaveAndReimport();
-                      }
-
-                      if (path.Contains("/Plugins/iOS/") &&
-                          path.EndsWith(".a"))
-                      {
-                          plugin.SetCompatibleWithAnyPlatform(
-                              false
-                          );
-
-                          plugin.SetCompatibleWithEditor(
-                              false
-                          );
-
-                          plugin.SetCompatibleWithPlatform(
-                              BuildTarget.iOS,
-                              true
-                          );
-
-                          plugin.SaveAndReimport();
-                      }
-
-                      if (
-                          name.Equals(
-                              "fmodstudio.dll",
-                              StringComparison.OrdinalIgnoreCase
-                          ) ||
-                          name.Equals(
-                              "lib_burst_generated.dll",
-                              StringComparison.OrdinalIgnoreCase
-                          ) ||
-                          name.Equals(
-                              "resonanceaudio.dll",
-                              StringComparison.OrdinalIgnoreCase
-                          )
-                      )
-                      {
-                          plugin.SetCompatibleWithAnyPlatform(
-                              false
-                          );
-
-                          plugin.SetCompatibleWithEditor(
-                              false
-                          );
-
-                          plugin.SetCompatibleWithPlatform(
-                              BuildTarget.iOS,
-                              false
-                          );
-
-                          plugin.SaveAndReimport();
-                      }
-                  }
-              }
-
-              public static void Run()
-              {
-                  ConfigurePlugins();
-
-                  string[] scenes =
-                      EditorBuildSettings.scenes
-                          .Where(s => s.enabled)
-                          .Select(s => s.path)
-                          .ToArray();
-
-                  if (scenes.Length == 0)
-                      throw new BuildFailedException(
-                          "Original scene order missing"
-                      );
-
-                  int missing = 0;
-
-                  foreach (string path in scenes)
-                  {
-                      if (!File.Exists(path))
-                          throw new BuildFailedException(
-                              "Missing scene: " + path
-                          );
-
-                      var scene =
-                          EditorSceneManager.OpenScene(path);
-
-                      foreach (var root in
-                          scene.GetRootGameObjects())
-                      foreach (var transform in
-                          root.GetComponentsInChildren<Transform>(
-                              true
-                          ))
-                      {
-                          missing += GameObjectUtility
-                              .GetMonoBehavioursWithMissingScriptCount(
-                                  transform.gameObject
-                              );
-                      }
-
-                      Debug.Log(
-                          "VALIDATED SCENE: " + path
-                      );
-                  }
-
-                  if (missing > 0)
-                      throw new BuildFailedException(
-                          "Missing scripts: " + missing
-                      );
-
-                  EditorSceneManager.NewScene(
-                      NewSceneSetup.EmptyScene,
-                      NewSceneMode.Single
-                  );
-
-                  PlayerSettings.productName =
-                      "Slendytubbies 0 Records";
-
-                  PlayerSettings.bundleVersion =
-                      "1.0.0";
-
-                  PlayerSettings.iOS.buildNumber =
-                      "3";
-
-                  PlayerSettings.SetApplicationIdentifier(
-                      BuildTargetGroup.iOS,
-                      "com.slendytubbies.records.ios"
-                  );
-
-                  PlayerSettings.iOS.targetOSVersionString =
-                      "15.0";
-
-                  PlayerSettings.defaultInterfaceOrientation =
-                      UIOrientation.LandscapeLeft;
-
-                  PlayerSettings.SetScriptingBackend(
-                      BuildTargetGroup.iOS,
-                      ScriptingImplementation.IL2CPP
-                  );
-
-                  PlayerSettings.SetManagedStrippingLevel(
-                      BuildTargetGroup.iOS,
-                      ManagedStrippingLevel.Low
-                  );
-
-                  PlayerSettings.stripEngineCode =
-                      false;
-
-                  PlayerSettings.iOS.appleEnableAutomaticSigning =
-                      false;
-
-                  PlayerSettings.SetUseDefaultGraphicsAPIs(
-                      BuildTarget.iOS,
-                      false
-                  );
-
-                  PlayerSettings.SetGraphicsAPIs(
-                      BuildTarget.iOS,
-                      new[] {
-                          UnityEngine.Rendering.GraphicsDeviceType.Metal
-                      }
-                  );
-
-                  AssetDatabase.SaveAssets();
-
-                  string output =
-                      Environment.GetEnvironmentVariable(
-                          "RECORDS_XCODE"
-                      );
-
-                  var report = BuildPipeline.BuildPlayer(
-                      scenes,
-                      output,
-                      BuildTarget.iOS,
-                      BuildOptions.None
-                  );
-
-                  if (
-                      report.summary.result !=
-                      BuildResult.Succeeded
-                  )
-                      throw new BuildFailedException(
-                          "Records export failed"
-                      );
-
-                  Debug.Log(
-                      "RECORDS V3 EXPORT SUCCESS"
-                  );
-              }
-          }
-          CS
+          npm install -g \
+            @rage-against-the-pixel/unity-cli@4.2.2
 
       - name: Activate Unity Personal
         id: activate
+        timeout-minutes: 10
         env:
           UNITY_USERNAME: ${{ secrets.UNITY_USERNAME || secrets.UNITY_EMAIL }}
           UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
         run: |
           set -euo pipefail
 
-          npm install -g \
-            @rage-against-the-pixel/unity-cli@4.2.2
-
           unity-cli activate-license \
             --license personal
 
-      - name: Export Records to Xcode
+      - name: Export original Records to Xcode
         timeout-minutes: 75
         run: |
-          set -euo pipefail
-
-          export RECORDS_XCODE="$PWD/RecordsXcode"
-
-          LOG="$PWD/reports/unity.log"
-
-          touch "$LOG"
-
-          tail -n +1 -F "$LOG" &
-
-          PID=$!
-
-          trap 'kill "$PID" 2>/dev/null || true' EXIT
-
-          "$UNITY_EDITOR_PATH" \
-            -batchmode \
-            -nographics \
-            -quit \
-            -projectPath "$PWD/RecordsProject" \
-            -buildTarget iOS \
-            -executeMethod RecordsV3Build.Run \
-            -logFile "$LOG" || {
-
-              echo "UNITY EXPORT FAILED"
-
-              grep -Ei \
-                'error|exception|missing|failed' \
-                "$LOG" | tail -100 || true
-
-              exit 1
-            }
-
-          test -d RecordsXcode/Unity-iPhone.xcodeproj
-
-          echo "RECORDS XCODE PROJECT READY"
+          bash build-scripts/export.sh
 
       - name: Return Unity license
         if: always() && steps.activate.outcome == 'success'
@@ -1450,86 +562,63 @@ jobs:
             --license personal \
             --when auto
 
+      - name: Verify FMOD inside Xcode project
+        run: |
+          set -euo pipefail
+
+          find RecordsXcode \
+            -name '*fmod*.a' \
+            | tee reports/xcode-fmod.txt
+
+          grep -F \
+            'libfmod_iphoneos.a' \
+            reports/xcode-fmod.txt
+
+          grep -F \
+            'libfmodstudio_iphoneos.a' \
+            reports/xcode-fmod.txt
+
+          echo "FMOD exported to Xcode"
+
       - name: Compile ARM64 application
         timeout-minutes: 45
         run: |
-          set -euo pipefail
+          bash build-scripts/xcode.sh
 
-          xcodebuild \
-            -project RecordsXcode/Unity-iPhone.xcodeproj \
-            -scheme Unity-iPhone \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath "$PWD/derived" \
-            ARCHS=arm64 \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            build 2>&1 | tee reports/xcode.log
-
-      - name: Create Records V3 IPA
+      - name: Create Records V4 IPA
         run: |
           set -euo pipefail
 
-          APP=$(find \
-            derived/Build/Products/Release-iphoneos \
-            -maxdepth 1 \
-            -type d \
-            -name '*.app' \
-            -print -quit)
+          bash build-scripts/package.sh
 
-          test -d "$APP"
-
-          EXE=$(/usr/libexec/PlistBuddy \
-            -c 'Print :CFBundleExecutable' \
-            "$APP/Info.plist")
-
-          lipo -verify_arch arm64 "$APP/$EXE"
-
-          for KEY in UIFileSharingEnabled LSSupportsOpeningDocumentsInPlace; do
-
-            /usr/libexec/PlistBuddy \
-              -c "Set :$KEY true" \
-              "$APP/Info.plist" 2>/dev/null || \
-            /usr/libexec/PlistBuddy \
-              -c "Add :$KEY bool true" \
-              "$APP/Info.plist"
-
-          done
-
-          mkdir -p Payload
-
-          ditto "$APP" Payload/Records.app
-
-          ditto -c -k --norsrc --keepParent \
-            Payload \
-            output/Slendytubbies-Records-iOS-V3.ipa
+          mv \
+            output/Slendytubbies-Records-iOS-V3.ipa \
+            output/Slendytubbies-Records-iOS-V4.ipa
 
           unzip -tq \
-            output/Slendytubbies-Records-iOS-V3.ipa
+            output/Slendytubbies-Records-iOS-V4.ipa
 
           test -s \
-            output/Slendytubbies-Records-iOS-V3.ipa
+            output/Slendytubbies-Records-iOS-V4.ipa
 
           ls -lh output/
 
-          echo "RECORDS IPA CREATED"
+          echo "RECORDS V4 IPA CREATED"
 
-      - name: Upload Records IPA
+      - name: Upload Records V4 IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Slendytubbies-Records-iOS-V3
+          name: Slendytubbies-Records-iOS-V4
           path: output/*.ipa
           compression-level: 0
           retention-days: 30
           if-no-files-found: error
 
-      - name: Upload diagnostics
+      - name: Upload build diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Records-V3-Build-Logs
+          name: Records-V4-Logs
           path: reports/
           retention-days: 14
           if-no-files-found: warn
@@ -1538,19 +627,19 @@ jobs:
         if: always()
         run: |
           {
-            echo "# Records iOS V3"
+            echo "# Slendytubbies Records V4"
             echo ""
-            echo "Unity 6000.3.10f1"
-            echo "Original DLL method"
-            echo "ARM64 IL2CPP"
+            echo "Unity: 6000.3.10f1"
+            echo "FMOD: 2.03.09"
+            echo "Architecture: ARM64"
+            echo "Original campaign"
             echo "11 recovered scenes"
-            echo "Original FMOD sound banks"
-            echo "Experimental touch controls"
-            echo "30 FPS target"
+            echo "Original gameplay DLL"
+            echo "Experimental mobile controls"
             echo "No new Recovery"
             echo ""
 
-            cat reports/fmod-version.txt 2>/dev/null || true
+            cat reports/fmod-ready.txt 2>/dev/null || true
 
             echo ""
 
@@ -1558,7 +647,7 @@ jobs:
 
             echo ""
 
-            if [ -s output/Slendytubbies-Records-iOS-V3.ipa ]; then
+            if [ -s output/Slendytubbies-Records-iOS-V4.ipa ]; then
 
               echo "IPA CREATED SUCCESSFULLY"
 
