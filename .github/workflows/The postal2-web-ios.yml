@@ -1,5 +1,5 @@
 
-name: POSTAL 2 iOS - V10.1 ARM64 FIX
+name: POSTAL 2 iOS - V10.2 STEAM FIX
 
 on:
   workflow_dispatch:
@@ -33,18 +33,17 @@ jobs:
           git -C engine rev-parse HEAD > logs/engine.txt
           git -C steamroom rev-parse HEAD > logs/steamroom.txt
 
-      - name: Prepare iOS ARM64 FIX
+      - name: Prepare iOS ARM64
         working-directory: engine
         run: |
           rustup show
           rustup target add aarch64-apple-ios
           rustup target list --installed
+
           rustc --version
           cargo --version
 
           LIBDIR="$(rustc --target aarch64-apple-ios --print target-libdir)"
-
-          echo "$LIBDIR"
 
           test -d "$LIBDIR"
           find "$LIBDIR" -name 'libcore-*.rlib' | grep .
@@ -62,11 +61,17 @@ jobs:
 
           p = Path("crates/p2-game/src/main.rs")
           s = p.read_text()
+
           s = s.replace(
               "Backends::VULKAN",
               "Backends::METAL"
           )
-          p.write_text("mod steam_install;\n" + s)
+
+          # Preserve inner Rust attributes.
+          if "mod steam_install;" not in s:
+              s += "\nmod steam_install;\n"
+
+          p.write_text(s)
 
           p = Path(
               "crates/p2-engine/src/game_dir_form.rs"
@@ -84,6 +89,7 @@ jobs:
 
           p = Path("crates/p2-engine/Cargo.toml")
           s = p.read_text()
+
           s = s.replace("rfd.workspace = true", "")
 
           s += """
@@ -120,7 +126,39 @@ jobs:
 
           p.write_text(s)
 
-          print("Native fixes applied")
+          p = Path(
+              "crates/p2-engine/src/game_dir.rs"
+          )
+
+          s = p.read_text()
+
+          needle = (
+              "pub fn known_game_dir() -> Option<PathBuf> {"
+          )
+
+          assert needle in s
+
+          s = s.replace(
+              needle,
+              needle + """
+              #[cfg(target_os = "ios")]
+              {
+                  if let Some(home) = std::env::var_os("HOME") {
+                      let path = PathBuf::from(home)
+                          .join("Documents")
+                          .join("GameData");
+
+                      if is_game_dir(&path) {
+                          return Some(path);
+                      }
+                  }
+              }
+              """
+          )
+
+          p.write_text(s)
+
+          print("V10.2 native fixes applied")
           PY
 
           git diff > ../logs/ios.patch
@@ -530,8 +568,8 @@ jobs:
                   "com.projectparadise.postal2",
               "CFBundleExecutable": "Postal2",
               "CFBundlePackageType": "APPL",
-              "CFBundleShortVersionString": "10.1",
-              "CFBundleVersion": "101",
+              "CFBundleShortVersionString": "10.2",
+              "CFBundleVersion": "102",
               "MinimumOSVersion": "16.0",
               "CFBundleSupportedPlatforms": [
                   "iPhoneOS"
@@ -558,20 +596,20 @@ jobs:
 
           plutil -lint Payload/Postal2.app/Info.plist
 
-          zip -qry POSTAL2-V10.1.ipa Payload
+          zip -qry POSTAL2-V10.2.ipa Payload
 
-          ls -lh POSTAL2-V10.1.ipa
+          ls -lh POSTAL2-V10.2.ipa
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: POSTAL2-V10.1-IPA
-          path: POSTAL2-V10.1.ipa
+          name: POSTAL2-V10.2-IPA
+          path: POSTAL2-V10.2.ipa
           compression-level: 0
 
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: POSTAL2-V10.1-LOGS
+          name: POSTAL2-V10.2-LOGS
           path: logs/
