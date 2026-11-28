@@ -1,11 +1,15 @@
 
-name: Records - V3 Original DLL Recovery
+name: Records - V3.1 Original DLL Recovery
 
 on:
   workflow_dispatch:
     inputs:
       source_url:
-        description: "Alternative original ZIP URL"
+        description: "Alternative direct ZIP URL (optional)"
+        required: false
+        type: string
+      release_tag:
+        description: "Release tag (optional)"
         required: false
         type: string
 
@@ -21,6 +25,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       SOURCE_URL: ${{ inputs.source_url }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
 
     steps:
       - uses: actions/checkout@v5
@@ -33,7 +38,7 @@ jobs:
 
           df -h
 
-      - name: Download original Records
+      - name: Find and download original Records
         run: |
           set -euo pipefail
 
@@ -45,23 +50,182 @@ jobs:
 
           else
 
-            gh release download 0.0.1 \
-              --repo "$GITHUB_REPOSITORY" \
-              --pattern 'Slendytubbies.0.Records.zip' \
-              --dir incoming
+            gh api --paginate \
+              "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              --jq '.[] | {tag_name, assets: [.assets[] | {name, id, size}]}' \
+              > reports/releases.jsonl
 
-            mv incoming/Slendytubbies.0.Records.zip \
-              incoming/Records.zip
+            python3 - <<'PY'
+          import os
+          import json
+          from pathlib import Path
+
+          releases = [
+              json.loads(line)
+              for line in Path(
+                  "reports/releases.jsonl"
+              ).read_text().splitlines()
+              if line.strip()
+          ]
+
+          requested = os.environ.get(
+              "RELEASE_TAG", ""
+          ).strip()
+
+          if requested:
+              releases = [
+                  r for r in releases
+                  if r["tag_name"] == requested
+              ]
+
+          print("AVAILABLE RELEASES")
+
+          candidates = []
+          all_assets = []
+
+          for release in releases:
+
+              tag = release["tag_name"]
+
+              print("Release:", tag)
+
+              for asset in release["assets"]:
+
+                  name = asset["name"]
+                  lower = name.lower()
+
+                  size = asset["size"]
+
+                  print(
+                      "Asset:", name,
+                      "| Bytes:", size
+                  )
+
+                  item = (tag, name, size)
+
+                  all_assets.append(item)
+
+                  if lower in {"2", "2.zip"}:
+                      candidates.append(
+                          (100, item)
+                      )
+
+                  elif (
+                      "records" in lower
+                      and lower.endswith(".zip")
+                  ):
+                      candidates.append(
+                          (90, item)
+                      )
+
+                  elif (
+                      tag in {"2", "0.0.1"}
+                      and lower.endswith(".zip")
+                  ):
+                      candidates.append(
+                          (50, item)
+                      )
+
+          if candidates:
+
+              candidates.sort(
+                  key=lambda x: x[0],
+                  reverse=True
+              )
+
+              best = candidates[0][0]
+
+              matches = [
+                  item for score, item in candidates
+                  if score == best
+              ]
+
+              if len(matches) != 1:
+                  raise RuntimeError(
+                      "Multiple matching assets. "
+                      "Specify release_tag or source_url."
+                  )
+
+              tag, name, size = matches[0]
+
+          elif len(all_assets) == 1:
+
+              tag, name, size = all_assets[0]
+
+          else:
+
+              raise RuntimeError(
+                  "Records archive not found"
+              )
+
+          if size == 0:
+              raise RuntimeError(
+                  "Release asset is empty"
+              )
+
+          print("Selected release:", tag)
+          print("Selected asset:", name)
+
+          Path(
+              "reports/selected-tag.txt"
+          ).write_text(tag)
+
+          Path(
+              "reports/selected-asset.txt"
+          ).write_text(name)
+          PY
+
+            TAG=$(cat reports/selected-tag.txt)
+
+            ASSET=$(cat reports/selected-asset.txt)
+
+            gh release download "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --pattern "$ASSET" \
+              --output incoming/Records.zip \
+              --clobber
 
           fi
 
           test -s incoming/Records.zip
 
-          unzip -tq incoming/Records.zip
+          python3 - <<'PY'
+          import zipfile
+          from pathlib import Path
 
-          ls -lh incoming/Records.zip
+          archive = Path(
+              "incoming/Records.zip"
+          )
 
-          echo "Original Records downloaded"
+          if not zipfile.is_zipfile(archive):
+
+              raise RuntimeError(
+                  "Downloaded asset is not a ZIP archive"
+              )
+
+          print(
+              "Archive size:",
+              round(
+                  archive.stat().st_size / 1048576,
+                  2
+              ),
+              "MiB"
+          )
+
+          with zipfile.ZipFile(archive) as z:
+
+              bad = z.testzip()
+
+              if bad:
+
+                  raise RuntimeError(
+                      "Corrupted ZIP entry: " + bad
+                  )
+
+              print("ZIP integrity: OK")
+
+          print("ORIGINAL RECORDS DOWNLOADED")
+          PY
 
       - name: Extract original game
         run: |
@@ -74,6 +238,8 @@ jobs:
             -type f \
             -name Assembly-CSharp.dll \
             -print -quit)
+
+          test -n "$DLL"
 
           test -s "$DLL"
 
@@ -115,6 +281,7 @@ jobs:
           )
 
           if any(root.rglob("GameAssembly.dll")):
+
               raise RuntimeError(
                   "Unexpected IL2CPP build"
               )
@@ -150,8 +317,10 @@ jobs:
           print("Unity versions:", sorted(versions))
 
           if "6000.3.10f1" not in versions:
+
               raise RuntimeError(
-                  "Expected Unity version not confirmed"
+                  "Expected Unity 6000.3.10f1 "
+                  "not confirmed"
               )
 
           print("Unity 6000.3.10f1 verified")
@@ -159,10 +328,15 @@ jobs:
           scenes = [
               p for p in data.rglob("*")
               if p.is_file()
-              and re.fullmatch(r"level\d+", p.name)
+              and re.fullmatch(
+                  r"level\d+", p.name
+              )
           ]
 
-          print("Original scene files:", len(scenes))
+          print(
+              "Original scene files:",
+              len(scenes)
+          )
 
           print("\nMANAGED LIBRARIES")
 
@@ -268,7 +442,7 @@ jobs:
 
           echo "Original Records project recovered"
 
-      - name: Verify recovered scenes and animations
+      - name: Verify scenes and animations
         run: |
           set -euo pipefail
 
@@ -324,6 +498,8 @@ jobs:
             -name Assembly-CSharp.dll \
             -print -quit)
 
+          test -n "$DLL"
+
           test -s "$DLL"
 
           test -s "$DLL.meta"
@@ -333,11 +509,11 @@ jobs:
             "$DLL" \
             | tee reports/dll-hashes.txt
 
-          echo "Gameplay assembly found"
+          echo "Gameplay DLL found"
 
-          echo "Original DLL metadata found"
+          echo "DLL metadata found"
 
-      - name: Check scene script references
+      - name: Check original scene references
         run: |
           set -euo pipefail
 
@@ -428,6 +604,7 @@ jobs:
           print("Original FMOD banks:")
 
           for name in banks:
+
               print(name)
 
           print("Banks copied:", len(banks))
@@ -445,34 +622,36 @@ jobs:
 
               if (
                   p.suffix.lower() in {
-                      ".a", ".dylib", ".framework", ".xcframework"
+                      ".a",
+                      ".dylib",
+                      ".framework",
+                      ".xcframework"
                   }
                   or "/ios/" in str(p).lower()
               ):
 
                   candidates.append(str(p))
 
-          print("\nPossible iOS FMOD files:")
+          print("\nPossible iOS FMOD libraries:")
 
           for name in candidates:
+
               print(name)
 
           if not candidates:
 
               print(
-                  "WARNING: iOS FMOD native libraries not found"
+                  "WARNING: iOS FMOD libraries not found"
               )
 
               print(
                   "Compatible FMOD iOS SDK may be required"
               )
 
-          print(
-              "FMOD runtime compatibility: NOT TESTED"
-          )
+          print("FMOD compatibility: NOT TESTED")
           PY
 
-      - name: Prevent Zero shader watchdog issue
+      - name: Configure shader startup
         run: |
           set -euo pipefail
 
@@ -511,23 +690,23 @@ jobs:
               path.write_text(text)
 
               print(
-                  "Deferred shader prewarming configured: 2 ms"
+                  "Deferred shader prewarming: 2 ms"
               )
 
           else:
 
               print(
-                  "Shader preload setting requires Unity inspection"
+                  "Shader settings require Unity inspection"
               )
-
-          print("Original shaders retained")
 
           print("Original materials retained")
 
-          print("Startup fix not device-tested")
+          print("Original shaders retained")
+
+          print("Startup compatibility not tested")
           PY
 
-      - name: Check project size
+      - name: Check recovered project size
         run: |
           du -sh export/ExportedProject
 
@@ -547,6 +726,8 @@ jobs:
           gzip -t output/Records-V3-Project.tar.gz
 
           ls -lh output/
+
+          echo "RECORDS PROJECT READY"
 
       - name: Upload Records V3 project
         uses: actions/upload-artifact@v4
@@ -570,9 +751,17 @@ jobs:
         if: always()
         run: |
           {
-            echo "# Slendytubbies Records V3"
+            echo "# Slendytubbies Records V3.1"
             echo ""
             echo '```'
+
+            cat reports/selected-tag.txt 2>/dev/null || true
+
+            echo ""
+
+            cat reports/selected-asset.txt 2>/dev/null || true
+
+            echo ""
 
             cat reports/original.txt 2>/dev/null || true
 
@@ -584,10 +773,22 @@ jobs:
 
             echo '```'
 
+            if [ -s output/Records-V3-Project.tar.gz ]; then
+
+              echo "RECOVERY SUCCESS"
+
+              ls -lh output/
+
+            else
+
+              echo "RECOVERY NOT COMPLETED"
+
+            fi
+
             echo ""
+            echo "Automatic release asset detection"
             echo "Original DLL recovery method"
             echo "Unity compilation not tested"
             echo "No IPA build yet"
-            echo "Device testing required"
 
           } >> "$GITHUB_STEP_SUMMARY"
