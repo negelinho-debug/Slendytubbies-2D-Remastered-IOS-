@@ -1,5 +1,5 @@
 
-name: Records - IPA V4 Auto FMOD
+name: Records - IPA V4.1 Auto FMOD
 
 on:
   workflow_dispatch:
@@ -26,15 +26,14 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          fetch-depth: 0
           persist-credentials: false
 
-      - name: Prepare build
+      - name: Prepare folders
         run: |
           set -euo pipefail
 
-          mkdir -p incoming reports output fmod
-
-          mkdir -p build-scripts
+          mkdir -p incoming reports output fmod build-scripts
 
           python3 -m venv "$RUNNER_TEMP/records-python"
 
@@ -46,24 +45,26 @@ jobs:
 
           df -h
 
-          xcodebuild -version
-
-      - name: Reuse original V3 build code
+      - name: Restore original V3 from Git history
         run: |
           set -euo pipefail
+
+          COMMIT=ac969965db6e5d20dea81a9aa41f952647283fa1
+
+          git show "${COMMIT}^:.github/workflows/records-build-ipa-v3.yml" \
+            > build-scripts/original.yml
+
+          HASH=$(git hash-object build-scripts/original.yml)
+
+          test "$HASH" = "f180617e6a3aab3a1c51a9ea08c825edebdbc943"
+
+          echo "Original V3 verified"
 
           python3 - <<'PY'
           import yaml
           from pathlib import Path
 
-          source = Path(
-              ".github/workflows/records-build-ipa-v3.yml"
-          )
-
-          if not source.is_file():
-              raise RuntimeError(
-                  "Keep the original V3 workflow"
-              )
+          source = Path("build-scripts/original.yml")
 
           data = yaml.load(
               source.read_text(),
@@ -73,45 +74,22 @@ jobs:
           steps = data["jobs"]["ipa"]["steps"]
 
           scripts = {
-              "Download existing Records Recovery":
-                  "recovery",
-
-              "Verify original game":
-                  "verify",
-
-              "Detect exact FMOD version and input API":
-                  "inspect",
-
-              "Install original Unity version":
-                  "install-unity",
-
-              "Adapt original managed assemblies":
-                  "patch-dll",
-
-              "Preserve original scene connections":
-                  "references",
-
-              "Add mobile input":
-                  "controls",
-
-              "Add runtime diagnostics":
-                  "diagnostics",
-
-              "Create iOS build script":
-                  "builder",
-
-              "Export Records to Xcode":
-                  "export",
-
-              "Compile ARM64 application":
-                  "xcode",
-
-              "Create Records V3 IPA":
-                  "package"
+              "Download existing Records Recovery": "recovery",
+              "Verify original game": "verify",
+              "Detect exact FMOD version and input API": "inspect",
+              "Install original Unity version": "install-unity",
+              "Adapt original managed assemblies": "patch-dll",
+              "Preserve original scene connections": "references",
+              "Add mobile input": "controls",
+              "Add runtime diagnostics": "diagnostics",
+              "Create iOS build script": "builder",
+              "Export Records to Xcode": "export",
+              "Compile ARM64 application": "xcode",
+              "Create Records V3 IPA": "package"
           }
 
           available = {
-              s.get("name"): s
+              s.get("name"): s["run"]
               for s in steps
               if "run" in s
           }
@@ -119,17 +97,15 @@ jobs:
           for name, filename in scripts.items():
 
               if name not in available:
-
                   raise RuntimeError(
-                      "Missing V3 step: " + name
+                      "Missing original step: " + name
                   )
 
-              code = available[name]["run"]
+              code = available[name]
 
-              if "${{" in code:
-
+              if ("$" + "{{") in code:
                   raise RuntimeError(
-                      "Unexpected workflow expression"
+                      "Unexpected expression in source"
                   )
 
               Path(
@@ -141,16 +117,16 @@ jobs:
 
               print("Restored:", name)
 
-          print("Original V3 build code ready")
+          print("V3 BUILD SCRIPTS READY")
           PY
 
-      - name: Download existing Records Recovery
+      - name: Download existing Recovery
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           bash build-scripts/recovery.sh
 
-      - name: Verify original 11 scenes
+      - name: Verify original scenes
         run: |
           bash build-scripts/verify.sh
 
@@ -158,7 +134,7 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
-      - name: Verify original FMOD version
+      - name: Detect original FMOD
         run: |
           set -euo pipefail
 
@@ -168,13 +144,11 @@ jobs:
 
           VERSION=$(cat reports/fmod-version.txt)
 
-          echo "Original FMOD: $VERSION"
+          echo "FMOD version: $VERSION"
 
           test "$VERSION" = "2.03.09"
 
-          echo "FMOD 2.03.09 confirmed"
-
-      - name: Download official FMOD 2.03.09 iOS SDK
+      - name: Download official FMOD iOS SDK
         timeout-minutes: 10
         env:
           FMOD_EMAIL: ${{ secrets.FMOD_EMAIL }}
@@ -188,21 +162,15 @@ jobs:
           from pathlib import Path
           from urllib.parse import urlparse
 
-          email = os.environ.get(
-              "FMOD_EMAIL", ""
-          ).strip()
-
-          password = os.environ.get(
-              "FMOD_PASSWORD", ""
-          )
+          email = os.environ.get("FMOD_EMAIL", "").strip()
+          password = os.environ.get("FMOD_PASSWORD", "")
 
           if not email or not password:
-
               raise SystemExit(
-                  "FMOD_EMAIL or FMOD_PASSWORD missing"
+                  "FMOD secrets missing"
               )
 
-          print("Connecting to official FMOD server")
+          print("Connecting to FMOD")
 
           try:
 
@@ -214,7 +182,6 @@ jobs:
               )
 
               if login.status_code != 200:
-
                   raise SystemExit(
                       "FMOD login failed: HTTP " +
                       str(login.status_code)
@@ -223,58 +190,47 @@ jobs:
               token = login.json().get("token")
 
               if not token:
-
                   raise SystemExit(
-                      "FMOD login token unavailable"
+                      "FMOD login token missing"
                   )
 
-              print("FMOD login successful")
+              print("FMOD LOGIN SUCCESS")
 
               response = requests.get(
                   "https://www.fmod.com/api-get-download-link",
                   params={
-                      "path":
-                          "files/fmodstudio/api/iOS/",
-
-                      "filename":
-                          "fmodstudioapi20309ios-installer.dmg",
-
+                      "path": "files/fmodstudio/api/iOS/",
+                      "filename": "fmodstudioapi20309ios-installer.dmg",
                       "user": email
                   },
                   headers={
-                      "Authorization":
-                          "Bearer " + token
+                      "Authorization": "Bearer " + token
                   },
                   timeout=60,
                   allow_redirects=False
               )
 
               if response.status_code != 200:
-
                   raise SystemExit(
-                      "FMOD download authorization failed: HTTP "
-                      + str(response.status_code)
+                      "FMOD authorization failed: HTTP " +
+                      str(response.status_code)
                   )
 
               url = response.json().get("url")
 
               if not url:
-
                   raise SystemExit(
                       "FMOD download URL missing"
                   )
 
               if urlparse(url).scheme != "https":
-
                   raise SystemExit(
-                      "Unsafe download URL"
+                      "Invalid download URL"
                   )
 
-              print("Downloading FMOD iOS 2.03.09")
+              output = Path("incoming/FMOD-iOS.dmg")
 
-              output = Path(
-                  "incoming/FMOD-iOS.dmg"
-              )
+              print("Downloading FMOD 2.03.09 for iOS")
 
               with requests.get(
                   url,
@@ -283,15 +239,14 @@ jobs:
               ) as download:
 
                   if download.status_code != 200:
-
                       raise SystemExit(
                           "FMOD download failed: HTTP " +
                           str(download.status_code)
                       )
 
-                  with output.open("wb") as f:
+                  total = 0
 
-                      total = 0
+                  with output.open("wb") as f:
 
                       for block in download.iter_content(
                           1024 * 1024
@@ -300,8 +255,6 @@ jobs:
                           if not block:
                               continue
 
-                          f.write(block)
-
                           total += len(block)
 
                           if total > 2 * 1024**3:
@@ -309,34 +262,34 @@ jobs:
                                   "Unexpected SDK size"
                               )
 
-              if output.stat().st_size < 1024:
+                          f.write(block)
 
+              if output.stat().st_size < 1024:
                   raise SystemExit(
-                      "Incomplete FMOD installer"
+                      "Invalid FMOD installer"
                   )
 
+              print("FMOD DOWNLOAD SUCCESS")
+
               print(
-                  "FMOD downloaded:",
-                  round(
-                      output.stat().st_size / 1048576,
-                      2
-                  ),
+                  "Size:",
+                  round(output.stat().st_size / 1048576, 2),
                   "MiB"
               )
 
           except requests.RequestException as error:
 
               raise SystemExit(
-                  "FMOD connection failed: " +
+                  "Connection error: " +
                   type(error).__name__
               )
           PY
 
-      - name: Extract official iOS FMOD libraries
+      - name: Extract FMOD iOS libraries
         run: |
           set -euo pipefail
 
-          MOUNT="$RUNNER_TEMP/fmod-ios-mount"
+          MOUNT="$RUNNER_TEMP/fmod-mount"
 
           mkdir -p "$MOUNT"
 
@@ -382,11 +335,9 @@ jobs:
             cp "$RESONANCE" fmod/
           fi
 
-          echo "FMOD SDK version verified"
+          echo "FMOD extraction successful"
 
-          ls -lh fmod/
-
-      - name: Verify FMOD ARM64 libraries
+      - name: Verify FMOD ARM64
         run: |
           set -euo pipefail
 
@@ -394,9 +345,7 @@ jobs:
 
           mkdir -p "$TARGET"
 
-          for LIB in \
-            fmod/libfmod_iphoneos.a \
-            fmod/libfmodstudio_iphoneos.a; do
+          for LIB in fmod/*.a; do
 
             test -s "$LIB"
 
@@ -404,25 +353,15 @@ jobs:
 
             cp "$LIB" "$TARGET/"
 
-            echo "Verified: $(basename "$LIB")"
+            echo "Verified ARM64: $(basename "$LIB")"
 
           done
 
-          if [ -f fmod/libresonanceaudio_iphoneos.a ]; then
+          test -s "$TARGET/libfmod_iphoneos.a"
 
-            lipo -verify_arch arm64 \
-              fmod/libresonanceaudio_iphoneos.a
+          test -s "$TARGET/libfmodstudio_iphoneos.a"
 
-            cp fmod/libresonanceaudio_iphoneos.a \
-              "$TARGET/"
-
-          else
-
-            echo "ResonanceAudio SDK plugin not found"
-
-          fi
-
-          echo "FMOD 2.03.09 ARM64 READY" \
+          echo "FMOD 2.03.09 READY" \
             | tee reports/fmod-ready.txt
 
           rm -f incoming/FMOD-iOS.dmg
@@ -436,26 +375,23 @@ jobs:
         run: |
           bash build-scripts/install-unity.sh
 
-      - name: Adapt original gameplay DLLs
+      - name: Adapt original DLLs
         run: |
           bash build-scripts/patch-dll.sh
 
-      - name: Preserve original scene connections
+      - name: Preserve original scenes
         run: |
           bash build-scripts/references.sh
 
-      - name: Add original mobile controls
+      - name: Add mobile controls
         run: |
           bash build-scripts/controls.sh
 
-      - name: Fix mobile mouse input events
-        run: |
           python3 - <<'PY'
           from pathlib import Path
 
           path = Path(
-              "RecordsProject/Assets/"
-              "RecordsMobile/RecordsTouch.cs"
+              "RecordsProject/Assets/RecordsMobile/RecordsTouch.cs"
           )
 
           text = path.read_text()
@@ -470,9 +406,8 @@ jobs:
           )
 
           if start < 0 or end < 0:
-
               raise RuntimeError(
-                  "Original mouse bridge not found"
+                  "Original input bridge not found"
               )
 
           end = text.find(");", end) + 2
@@ -491,14 +426,14 @@ jobs:
 
           path.write_text(text)
 
-          print("Mobile mouse input updated")
+          print("Mobile mouse input patched")
           PY
 
       - name: Add runtime diagnostics
         run: |
           bash build-scripts/diagnostics.sh
 
-      - name: Prepare original campaign builder
+      - name: Prepare iOS builder
         run: |
           set -euo pipefail
 
@@ -509,27 +444,25 @@ jobs:
           from pathlib import Path
 
           path = Path(
-              "RecordsProject/Assets/Editor/"
-              "RecordsV3Build.cs"
+              "RecordsProject/Assets/Editor/RecordsV3Build.cs"
           )
 
           text = path.read_text()
 
           text, count = re.subn(
               r'(PlayerSettings\.iOS\.buildNumber\s*=\s*)"3";',
-              r'\g<1>"4";',
+              r'\g<1>"5";',
               text
           )
 
           if count != 1:
-
               raise RuntimeError(
                   "Build number update failed"
               )
 
           path.write_text(text)
 
-          print("iOS build number: 4")
+          print("Records V4.1 builder ready")
           PY
 
       - name: Install Unity CLI
@@ -544,12 +477,10 @@ jobs:
           UNITY_USERNAME: ${{ secrets.UNITY_USERNAME || secrets.UNITY_EMAIL }}
           UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
         run: |
-          set -euo pipefail
-
           unity-cli activate-license \
             --license personal
 
-      - name: Export original Records to Xcode
+      - name: Export Records to Xcode
         timeout-minutes: 75
         run: |
           bash build-scripts/export.sh
@@ -562,7 +493,7 @@ jobs:
             --license personal \
             --when auto
 
-      - name: Verify FMOD inside Xcode project
+      - name: Verify FMOD in Xcode
         run: |
           set -euo pipefail
 
@@ -578,14 +509,14 @@ jobs:
             'libfmodstudio_iphoneos.a' \
             reports/xcode-fmod.txt
 
-          echo "FMOD exported to Xcode"
+          echo "FMOD XCODE READY"
 
       - name: Compile ARM64 application
         timeout-minutes: 45
         run: |
           bash build-scripts/xcode.sh
 
-      - name: Create Records V4 IPA
+      - name: Create Records V4.1 IPA
         run: |
           set -euo pipefail
 
@@ -593,32 +524,32 @@ jobs:
 
           mv \
             output/Slendytubbies-Records-iOS-V3.ipa \
-            output/Slendytubbies-Records-iOS-V4.ipa
+            output/Slendytubbies-Records-iOS-V4.1.ipa
 
           unzip -tq \
-            output/Slendytubbies-Records-iOS-V4.ipa
+            output/Slendytubbies-Records-iOS-V4.1.ipa
 
           test -s \
-            output/Slendytubbies-Records-iOS-V4.ipa
+            output/Slendytubbies-Records-iOS-V4.1.ipa
 
           ls -lh output/
 
-          echo "RECORDS V4 IPA CREATED"
+          echo "RECORDS IPA V4.1 CREATED"
 
-      - name: Upload Records V4 IPA
+      - name: Upload Records IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Slendytubbies-Records-iOS-V4
+          name: Slendytubbies-Records-iOS-V4.1
           path: output/*.ipa
           compression-level: 0
           retention-days: 30
           if-no-files-found: error
 
-      - name: Upload build diagnostics
+      - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Records-V4-Logs
+          name: Records-V4.1-Logs
           path: reports/
           retention-days: 14
           if-no-files-found: warn
@@ -627,15 +558,12 @@ jobs:
         if: always()
         run: |
           {
-            echo "# Slendytubbies Records V4"
+            echo "# Records IPA V4.1"
             echo ""
-            echo "Unity: 6000.3.10f1"
-            echo "FMOD: 2.03.09"
-            echo "Architecture: ARM64"
-            echo "Original campaign"
-            echo "11 recovered scenes"
-            echo "Original gameplay DLL"
-            echo "Experimental mobile controls"
+            echo "Unity 6000.3.10f1"
+            echo "FMOD 2.03.09"
+            echo "Original V3 restored from Git history"
+            echo "Original campaign preserved in project"
             echo "No new Recovery"
             echo ""
 
@@ -643,11 +571,7 @@ jobs:
 
             echo ""
 
-            cat reports/input-api.txt 2>/dev/null || true
-
-            echo ""
-
-            if [ -s output/Slendytubbies-Records-iOS-V4.ipa ]; then
+            if [ -s output/Slendytubbies-Records-iOS-V4.1.ipa ]; then
 
               echo "IPA CREATED SUCCESSFULLY"
 
