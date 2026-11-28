@@ -25,18 +25,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Prepare private project
+      - name: Prepare project
         run: |
           set -euo pipefail
-
-          PRIVATE=$(gh api \
-            "repos/$GITHUB_REPOSITORY" \
-            --jq '.private')
-
-          if [ "$PRIVATE" != "true" ]; then
-            echo "Repository must be PRIVATE"
-            exit 1
-          fi
 
           mkdir -p incoming original tools export output reports
 
@@ -116,7 +107,6 @@ jobs:
           assert dll.is_file()
 
           print("SLENDYTUBBIES 0 RECORDS")
-
           print("Backend: Mono")
 
           print(
@@ -349,6 +339,8 @@ jobs:
 
       - name: Check scene script references
         run: |
+          set -euo pipefail
+
           python3 - <<'PY' | tee reports/integrity.txt
           import re
           from pathlib import Path
@@ -448,19 +440,14 @@ jobs:
 
           for p in assets.rglob("*"):
 
-              if not p.is_file():
-                  continue
-
-              lower = str(p).lower()
-
-              if "fmod" not in lower:
+              if "fmod" not in str(p).lower():
                   continue
 
               if (
                   p.suffix.lower() in {
-                      ".a", ".dylib", ".framework"
+                      ".a", ".dylib", ".framework", ".xcframework"
                   }
-                  or "/ios/" in lower
+                  or "/ios/" in str(p).lower()
               ):
 
                   candidates.append(str(p))
@@ -487,6 +474,8 @@ jobs:
 
       - name: Prevent Zero shader watchdog issue
         run: |
+          set -euo pipefail
+
           python3 - <<'PY' | tee reports/graphics.txt
           import re
           from pathlib import Path
@@ -575,6 +564,7 @@ jobs:
           name: Records-V3-Diagnostics
           path: reports/
           retention-days: 14
+          if-no-files-found: warn
 
       - name: Final summary
         if: always()
