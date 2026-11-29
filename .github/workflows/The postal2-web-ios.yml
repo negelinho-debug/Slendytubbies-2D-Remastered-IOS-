@@ -1,5 +1,5 @@
 
-name: POSTAL 2 iOS - V10.6 FULL WEEK MOBILE
+name: POSTAL 2 iOS - V10.7 MOBILE FIX
 
 on:
   workflow_dispatch:
@@ -51,7 +51,12 @@ jobs:
           def replace(path, old, new):
               p = Path(path)
               s = p.read_text()
-              assert old in s, f"Missing patch target: {path}"
+
+              if old not in s:
+                  raise RuntimeError(
+                      f"Patch target missing: {path}: {old}"
+                  )
+
               p.write_text(s.replace(old, new, 1))
 
           replace(
@@ -63,8 +68,10 @@ jobs:
           replace(
               "crates/p2-game/src/main.rs",
               "mod input;",
-              "mod input;\nmod steam_install;\n"
-              "#[cfg(target_os = \"ios\")]\nmod mobile;"
+              'mod input;\n'
+              'mod steam_install;\n'
+              '#[cfg(target_os = "ios")]\n'
+              'mod mobile;'
           )
 
           p = Path(
@@ -79,7 +86,9 @@ jobs:
               s
           )
 
-          assert n == 1
+          if n != 1:
+              raise RuntimeError("Browse patch failed")
+
           p.write_text(s)
 
           p = Path("crates/p2-engine/Cargo.toml")
@@ -150,7 +159,8 @@ jobs:
 
           use steamroom::depot::*;
           use steamroom::depot::manifest::DepotManifest;
-          use steamroom::cdn::{CdnClient, CdnServerPool};
+          use steamroom::cdn::CdnClient;
+          use steamroom::cdn::pool::CdnServerPool;
 
           use steamroom_client::login::LoginBuilder;
           use steamroom_client::download::{
@@ -223,6 +233,7 @@ jobs:
 
           async fn install() -> anyhow::Result<PathBuf> {
               let root = game_dir()?;
+
               std::fs::create_dir_all(&root)?;
 
               if installed(&root) {
@@ -514,7 +525,6 @@ jobs:
                   .resizable(false)
                   .show(ctx, |ui| {
                       ui.vertical_centered(|ui| {
-
                           ui.label("Scan with Steam Guard");
 
                           if let Ok(code) =
@@ -587,9 +597,10 @@ jobs:
                   state().lock().unwrap().ready = None;
               }
 
-              ui.heading("POSTAL 2 iOS V10.6");
+              ui.heading("POSTAL 2 iOS V10.7");
               ui.label("FULL WEEK MOBILE");
-              ui.label("Original campaign + Apocalypse Weekend");
+              ui.label("Original campaign");
+              ui.label("Apocalypse Weekend");
               ui.label("Russian resources");
 
               if let Ok(path) = game_dir() {
@@ -805,6 +816,15 @@ jobs:
                       input.cursor = Some(
                           touch.position().to_array()
                       );
+
+                      if !state.previous.contains(
+                          "LeftMouse"
+                      ) {
+                          input.key_events.extend([
+                              ("LeftMouse", true),
+                              ("LeftMouse", false),
+                          ]);
+                      }
                   }
               }
 
@@ -905,26 +925,30 @@ jobs:
           }
           EOF
 
-      - name: Connect mobile input to game engine
+      - name: Connect mobile input V10.7 FIX
         working-directory: engine
         run: |
           python3 <<'PY'
           from pathlib import Path
+          import re
 
           main = Path("crates/p2-game/src/main.rs")
           s = main.read_text()
 
           needle = "if cursor.visible != visible"
 
-          assert needle in s
+          if needle not in s:
+              raise RuntimeError(
+                  "Cursor function missing"
+              )
 
           s = s.replace(
               needle,
-              """
+              '''
               #[cfg(target_os = "ios")]
               let grab_mode = CursorGrabMode::None;
 
-              """ + needle,
+              ''' + needle,
               1
           )
 
@@ -933,11 +957,14 @@ jobs:
               "&mut contexts, &mut t);"
           )
 
-          assert needle in s
+          if needle not in s:
+              raise RuntimeError(
+                  "Frame function missing"
+              )
 
           s = s.replace(
               needle,
-              needle + """
+              needle + '''
               #[cfg(target_os = "ios")]
               if t.play.world().is_some_and(|world| {
                   matches!(
@@ -947,7 +974,8 @@ jobs:
               }) {
                   crate::mobile::draw(&ctx);
               }
-              """
+              ''',
+              1
           )
 
           main.write_text(s)
@@ -957,11 +985,14 @@ jobs:
 
           needle = "mut input: ResMut<PlayerInput>,"
 
-          assert needle in s
+          if needle not in s:
+              raise RuntimeError(
+                  "PlayerInput parameter missing"
+              )
 
           s = s.replace(
               needle,
-              needle + """
+              needle + '''
               #[cfg(target_os = "ios")]
               touches: Res<
                   bevy::input::touch::Touches
@@ -975,16 +1006,11 @@ jobs:
                   bevy::ecs::prelude::Local<
                       crate::mobile::MobileState
                   >,
-              """
+              ''',
+              1
           )
 
-          marker = "\n}\nfn mouse_key("
-
-          assert marker in s
-
-          s = s.replace(
-              marker,
-              """
+          mobile = '''
               #[cfg(target_os = "ios")]
               {
                   let captured = play.world()
@@ -1006,16 +1032,39 @@ jobs:
                       &mut input,
                   );
               }
-              """ + marker,
-              1
+          '''
+
+          pattern = (
+              r'(?m)^[ \t]*input\.mouse'
+              r'\s*=.*?;[ \t]*$'
           )
+
+          s, count = re.subn(
+              pattern,
+              lambda m: m.group(0) + "\n" + mobile,
+              s,
+              count=1
+          )
+
+          if count != 1:
+              print(s)
+              raise RuntimeError(
+                  "Mouse input anchor missing"
+              )
 
           p.write_text(s)
 
-          print("V10.6 MOBILE INPUT CONNECTED")
+          print("V10.7 MOBILE INPUT CONNECTED")
           PY
 
           git diff > ../logs/ios-mobile.patch
+
+      - name: Validate Rust sources
+        working-directory: engine
+        run: |
+          rustfmt --edition 2024 \
+            crates/p2-game/src/mobile.rs \
+            crates/p2-game/src/steam_install.rs
 
       - name: Compile native ARM64
         working-directory: engine
@@ -1039,6 +1088,7 @@ jobs:
           test -f "$BIN"
 
           cp "$BIN" Payload/Postal2.app/Postal2
+
           chmod +x Payload/Postal2.app/Postal2
 
           xcrun lipo -archs \
@@ -1054,8 +1104,8 @@ jobs:
                   "com.projectparadise.postal2",
               "CFBundleExecutable": "Postal2",
               "CFBundlePackageType": "APPL",
-              "CFBundleShortVersionString": "10.6",
-              "CFBundleVersion": "106",
+              "CFBundleShortVersionString": "10.7",
+              "CFBundleVersion": "107",
               "MinimumOSVersion": "16.0",
               "CFBundleSupportedPlatforms": [
                   "iPhoneOS"
@@ -1084,20 +1134,20 @@ jobs:
 
           plutil -lint Payload/Postal2.app/Info.plist
 
-          zip -qry POSTAL2-V10.6.ipa Payload
+          zip -qry POSTAL2-V10.7.ipa Payload
 
-          ls -lh POSTAL2-V10.6.ipa
+          ls -lh POSTAL2-V10.7.ipa
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: POSTAL2-V10.6-IPA
-          path: POSTAL2-V10.6.ipa
+          name: POSTAL2-V10.7-IPA
+          path: POSTAL2-V10.7.ipa
           compression-level: 0
 
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: POSTAL2-V10.6-LOGS
+          name: POSTAL2-V10.7-LOGS
           path: logs/
