@@ -1,10 +1,10 @@
-name: SLOP TUBBIES - PC to iOS V1
+name: SLOP TUBBIES - Android Check V2
 
 on:
   workflow_dispatch:
     inputs:
-      archive_url:
-        description: "Direct Windows archive URL (optional)"
+      apk_url:
+        description: "Direct Android APK URL (optional)"
         required: false
         type: string
 
@@ -12,23 +12,22 @@ permissions:
   contents: read
 
 jobs:
-  preflight:
+  android-check:
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
     env:
       GAME_ID: "1105877"
-      ARCHIVE_URL: ${{ inputs.archive_url }}
+      APK_URL: ${{ inputs.apk_url }}
 
     steps:
       - uses: actions/checkout@v5
 
       - name: Prepare folders
-        run: |
-          mkdir -p original report
+        run: mkdir -p incoming original report
 
-      - name: Find original Windows build
-        if: ${{ inputs.archive_url == '' }}
+      - name: Find Android version
+        if: ${{ inputs.apk_url == '' }}
         run: |
           set -euo pipefail
 
@@ -39,8 +38,8 @@ jobs:
 
           python3 <<'PY'
           import json
-          import re
           import os
+          import re
           from pathlib import Path
 
           data = json.loads(
@@ -76,37 +75,40 @@ jobs:
           candidates = {}
 
           for b in records:
-              if "id" not in b:
-                  continue
 
-              if not (
-                  b.get("os_windows")
-                  or b.get("os_windows_64")
-              ):
+              if "id" not in b:
                   continue
 
               if "game_release_id" not in b:
                   continue
 
-              release = releases.get(
-                  str(b["game_release_id"]), {}
-              )
-
               package = packages.get(
-                  str(b.get("game_package_id")), {}
+                  str(b.get("game_package_id")),
+                  {}
               )
 
-              title = str(package.get("title", ""))
+              title = str(
+                  package.get("title", "")
+              )
 
-              if any(
-                  t in title.lower()
-                  for t in [
-                      "soundtrack",
-                      "android",
-                      "mobile"
-                  ]
+              filename = str(
+                  b.get("filename", "")
+              )
+
+              if not (
+                  b.get("os_android")
+                  or filename.lower().endswith(".apk")
+                  or "android" in title.lower()
               ):
                   continue
+
+              if b.get("os_windows") and not b.get("os_android"):
+                  continue
+
+              release = releases.get(
+                  str(b["game_release_id"]),
+                  {}
+              )
 
               version = str(
                   release.get("version_number", "")
@@ -114,58 +116,42 @@ jobs:
 
               candidates[str(b["id"])] = (
                   version,
-                  title,
-                  bool(b.get("os_windows_64"))
+                  title
               )
 
-          print("Windows builds:", candidates)
+          print("Android builds:", candidates)
 
           Path("report/builds.txt").write_text(
               str(candidates)
           )
 
           if not candidates:
-              raise RuntimeError(
-                  "Windows build not found"
+              raise SystemExit(
+                  "No Android build found. Provide apk_url."
               )
 
-          def key(v):
-              return (
-                  tuple(map(
-                      int,
-                      re.findall(r"\d+", v[0])
-                  )),
-                  v[2]
+          def key(item):
+              return tuple(
+                  map(int, re.findall(r"\d+", item[1][0]))
               )
 
-          latest = max(
-              key(v) for v in candidates.values()
+          build, info = max(
+              candidates.items(),
+              key=key
           )
-
-          matches = [
-              k for k, v in candidates.items()
-              if key(v) == latest
-          ]
-
-          if len(matches) != 1:
-              raise RuntimeError(
-                  "Multiple matching Windows builds"
-              )
-
-          build = matches[0]
 
           with open(os.environ["GITHUB_ENV"], "a") as f:
               f.write("BUILD_ID=" + build + "\n")
 
-          print("Selected build:", build)
-          print("Version:", candidates[build])
+          print("Selected Android build:", build)
+          print("Version:", info)
           PY
 
-      - name: Download original PC game
+      - name: Download Android game
         run: |
           set -euo pipefail
 
-          URL="$ARCHIVE_URL"
+          URL="$APK_URL"
 
           if [ -z "$URL" ]; then
 
@@ -184,253 +170,230 @@ jobs:
             --max-time 900 \
             --proto '=https' \
             --proto-redir '=https' \
-            -A 'Mozilla/5.0' \
-            -e 'https://gamejolt.com/' \
             "$URL" \
-            -o game.archive
+            -o incoming/SlopTubbies.apk
 
-          test -s game.archive
+          test -s incoming/SlopTubbies.apk
 
-          ls -lh game.archive
+          unzip -tq incoming/SlopTubbies.apk
 
-          sha256sum game.archive \
+          unzip -l incoming/SlopTubbies.apk \
+            > report/files.txt
+
+          sha256sum incoming/SlopTubbies.apk \
             > report/sha256.txt
 
-      - name: Extract original game
-        run: |
-          set -euo pipefail
+          ls -lh incoming/
 
-          7z l game.archive \
-            > report/archive-files.txt
-
-          7z x -y \
-            -ooriginal \
-            game.archive
-
-      - name: Detect engine and original game code
+      - name: Analyze Android backend
         run: |
           set -euo pipefail
 
           python3 <<'PY' | tee report/engine.txt
+          import zipfile
           import re
           from pathlib import Path
 
-          root = Path("original")
+          apk = Path("incoming/SlopTubbies.apk")
 
-          files = [
-              p for p in root.rglob("*")
-              if p.is_file()
-          ]
+          print("SLOP TUBBIES ANDROID V2")
+          print("=======================")
 
-          mono = list(
-              root.rglob("Assembly-CSharp.dll")
+          print(
+              "APK size:",
+              round(apk.stat().st_size / 1048576, 2),
+              "MiB"
           )
 
-          il2cpp = list(
-              root.rglob("GameAssembly.dll")
-          )
+          with zipfile.ZipFile(apk) as z:
 
-          metadata = list(
-              root.rglob("global-metadata.dat")
-          )
+              files = z.namelist()
 
-          unity = list(
-              root.rglob("UnityPlayer.dll")
-          )
+              if "AndroidManifest.xml" not in files:
+                  raise RuntimeError("Not a standard APK")
 
-          managers = list(
-              root.rglob("globalgamemanagers")
-          )
+              managed = [
+                  n for n in files
+                  if n.lower().endswith(".dll")
+              ]
 
-          versions = set()
+              assembly = [
+                  n for n in managed
+                  if n.endswith("Assembly-CSharp.dll")
+              ]
 
-          for p in files:
+              native = [
+                  n for n in files
+                  if n.endswith(".so")
+              ]
 
-              if (
-                  p.name.lower() not in {
+              mono = [
+                  n for n in native
+                  if "libmono" in n.lower()
+              ]
+
+              il2cpp = [
+                  n for n in native
+                  if n.endswith("/libil2cpp.so")
+              ]
+
+              unity = [
+                  n for n in native
+                  if n.endswith("/libunity.so")
+              ]
+
+              metadata = [
+                  n for n in files
+                  if n.endswith("global-metadata.dat")
+              ]
+
+              versions = set()
+
+              for n in files:
+
+                  if not n.endswith((
                       "globalgamemanagers",
-                      "unityplayer.dll",
-                      "maindata",
-                      "data.unity3d"
-                  }
-                  and p.suffix.lower()
-                  not in {".assets", ".exe"}
-              ):
-                  continue
+                      "globalgamemanagers.assets",
+                      "data.unity3d",
+                      "libunity.so"
+                  )):
+                      continue
 
-              with p.open("rb") as f:
-                  data = f.read(4194304)
+                  with z.open(n) as f:
+                      data = f.read(8388608)
 
-              for version in re.findall(
-                  rb"(?:20\d{2}|6000|[345])"
-                  rb"\.\d+\.\d+[abfp]\d+",
-                  data
-              ):
-                  versions.add(version.decode())
+                  for version in re.findall(
+                      rb"(?:20\d{2}|6000|[345])"
+                      rb"\.\d+\.\d+[abfp]\d+",
+                      data
+                  ):
+                      versions.add(version.decode())
 
-          print("SLOP TUBBIES PC CHECK")
-          print("====================")
+              print("\nENGINE")
+              print("Unity detected:", bool(unity))
+              print("Unity versions:", sorted(versions))
 
-          print(
-              "Unity detected:",
-              bool(unity or managers)
-          )
+              print("\nBACKEND")
 
-          print(
-              "Unity versions:",
-              sorted(versions)
-          )
+              if il2cpp or metadata:
+                  backend = "IL2CPP"
 
-          print(
-              "Archive size:",
-              round(
-                  Path("game.archive").stat().st_size
-                  / 1048576, 2
-              ),
-              "MiB"
-          )
+              elif mono and assembly:
+                  backend = "MONO"
 
-          print(
-              "Extracted size:",
-              round(
-                  sum(p.stat().st_size for p in files)
-                  / 1048576, 2
-              ),
-              "MiB"
-          )
+              else:
+                  backend = "UNKNOWN"
 
-          if il2cpp or metadata:
-              print("Backend: IL2CPP")
-              print("PORT STATUS: COMPLEX")
+              print("Backend:", backend)
 
-          elif mono:
-              print("Backend: Mono")
-              print("PORT STATUS: MONO CANDIDATE")
+              print("\nGAME CODE")
 
-              for dll in mono:
-                  print("Original DLL:", dll)
-                  print("DLL bytes:", dll.stat().st_size)
+              for n in assembly:
+                  print(n, z.getinfo(n).file_size)
 
-          else:
-              print("Backend: Unknown")
+              print("\nMANAGED LIBRARIES")
 
-          print("\nMANAGED LIBRARIES")
+              for n in managed:
+                  print(n, z.getinfo(n).file_size)
 
-          for p in files:
-              if (
-                  p.suffix.lower() == ".dll"
-                  and "managed" in str(p).lower()
-              ):
-                  print(p.name, p.stat().st_size)
+              print("\nNATIVE LIBRARIES")
 
-          print("\nORIGINAL SCENE CANDIDATES")
+              for n in native:
+                  print(n)
 
-          scenes = [
-              p for p in files
-              if re.fullmatch(r"level\d+", p.name)
-              or p.suffix.lower() == ".unity"
-          ]
+              print("\nMETADATA")
 
-          for p in scenes:
-              print(p)
+              for n in metadata:
+                  print(n, z.getinfo(n).file_size)
 
-          print("Scene candidates:", len(scenes))
+              print("\nSCENE CANDIDATES")
 
-          print("\nNATIVE PLUGINS")
+              scenes = [
+                  n for n in files
+                  if re.search(r"/level\d+$", n)
+              ]
 
-          for p in files:
-              if "plugins" in str(p).lower():
-                  print(p)
+              for n in scenes:
+                  print(n)
 
-          print("\nLARGEST FILES")
+              print("Visible scene files:", len(scenes))
 
-          for p in sorted(
-              files,
-              key=lambda p: p.stat().st_size,
-              reverse=True
-          )[:20]:
-              print(
-                  p.name,
-                  round(p.stat().st_size / 1048576, 2),
-                  "MiB"
-              )
+              print("\nLARGEST FILES")
 
-          print("\nCHECK COMPLETE")
-          PY
+              for info in sorted(
+                  z.infolist(),
+                  key=lambda x: x.file_size,
+                  reverse=True
+              )[:20]:
 
-      - name: Check game mechanics
-        run: |
-          python3 <<'PY' | tee report/mechanics.txt
-          import re
-          from pathlib import Path
-
-          terms = [
-              "player",
-              "camera",
-              "input",
-              "sprint",
-              "crouch",
-              "flashlight",
-              "inventory",
-              "custard",
-              "save",
-              "load",
-              "menu",
-              "enemy",
-              "multiplayer",
-              "campaign"
-          ]
-
-          for dll in Path("original").rglob(
-              "Assembly-CSharp.dll"
-          ):
-
-              found = set()
-
-              for value in re.findall(
-                  rb"[A-Za-z_][A-Za-z0-9_.]{3,100}",
-                  dll.read_bytes()
-              ):
-
-                  name = value.decode(
-                      "ascii", errors="ignore"
+                  print(
+                      round(info.file_size / 1048576, 2),
+                      "MiB",
+                      info.filename
                   )
 
-                  if any(
-                      t in name.lower()
-                      for t in terms
-                  ):
-                      found.add(name)
+              print("\nPC VERSION")
+              print("Unity: 6000.6.8f1")
+              print("Backend: IL2CPP")
 
-              for name in sorted(found):
-                  print(name)
+              print("\nANDROID PORT STATUS")
+
+              if backend == "MONO":
+
+                  print("MONO CANDIDATE")
+                  print("Original managed game code found")
+
+                  Path(
+                      "report/mono-candidate"
+                  ).touch()
+
+              elif backend == "IL2CPP":
+
+                  print("ANDROID ALSO USES IL2CPP")
+                  print("Original Unity project preferred")
+
+              else:
+
+                  print("FURTHER INSPECTION REQUIRED")
+
+              print("\nCHECK COMPLETE")
           PY
 
-      - name: Upload diagnostic report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: SlopTubbies-PC-Check
-          path: report/
-          retention-days: 14
-
-      - name: Preserve original archive
+      - name: Preserve Android APK
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: SlopTubbies-Original-PC
-          path: game.archive
+          name: SlopTubbies-Original-Android
+          path: incoming/SlopTubbies.apk
           compression-level: 0
           retention-days: 30
+
+      - name: Upload diagnostic logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SlopTubbies-Android-V2-Logs
+          path: report/
+          retention-days: 14
 
       - name: Final summary
         if: always()
         run: |
           {
-            echo "# SLOP TUBBIES PC V1"
+            echo "# SLOP TUBBIES ANDROID V2"
             echo '```'
             cat report/engine.txt 2>/dev/null || true
             echo '```'
-            echo "Original PC files checked"
-            echo "No IPA built yet"
+
+            if [ -f report/mono-candidate ]; then
+              echo "MONO CANDIDATE FOUND"
+            elif [ ! -f report/engine.txt ]; then
+              echo "DOWNLOAD OR CHECK FAILED"
+            else
+              echo "Further analysis required"
+            fi
+
+            echo "No Unity activation"
+            echo "No IPA build yet"
+
           } >> "$GITHUB_STEP_SUMMARY"
