@@ -1,0 +1,436 @@
+name: SLOP TUBBIES - PC to iOS V1
+
+on:
+  workflow_dispatch:
+    inputs:
+      archive_url:
+        description: "Direct Windows archive URL (optional)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      GAME_ID: "1105877"
+      ARCHIVE_URL: ${{ inputs.archive_url }}
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Prepare folders
+        run: |
+          mkdir -p original report
+
+      - name: Find original Windows build
+        if: ${{ inputs.archive_url == '' }}
+        run: |
+          set -euo pipefail
+
+          curl -fsSL --retry 3 \
+            -A 'Mozilla/5.0' \
+            "https://gamejolt.com/site-api/web/discover/games/overview/$GAME_ID?ignore" \
+            -o report/gamejolt.json
+
+          python3 <<'PY'
+          import json
+          import re
+          import os
+          from pathlib import Path
+
+          data = json.loads(
+              Path("report/gamejolt.json").read_text()
+          )
+
+          def walk(x):
+              if isinstance(x, dict):
+                  yield x
+                  for v in x.values():
+                      yield from walk(v)
+              elif isinstance(x, list):
+                  for v in x:
+                      yield from walk(v)
+
+          records = list(walk(data))
+
+          releases = {
+              str(x["id"]): x
+              for x in records
+              if "id" in x
+              and "version_number" in x
+          }
+
+          packages = {
+              str(x["id"]): x
+              for x in records
+              if "id" in x
+              and "title" in x
+              and "game_id" in x
+          }
+
+          candidates = {}
+
+          for b in records:
+              if "id" not in b:
+                  continue
+
+              if not (
+                  b.get("os_windows")
+                  or b.get("os_windows_64")
+              ):
+                  continue
+
+              if "game_release_id" not in b:
+                  continue
+
+              release = releases.get(
+                  str(b["game_release_id"]), {}
+              )
+
+              package = packages.get(
+                  str(b.get("game_package_id")), {}
+              )
+
+              title = str(package.get("title", ""))
+
+              if any(
+                  t in title.lower()
+                  for t in [
+                      "soundtrack",
+                      "android",
+                      "mobile"
+                  ]
+              ):
+                  continue
+
+              version = str(
+                  release.get("version_number", "")
+              )
+
+              candidates[str(b["id"])] = (
+                  version,
+                  title,
+                  bool(b.get("os_windows_64"))
+              )
+
+          print("Windows builds:", candidates)
+
+          Path("report/builds.txt").write_text(
+              str(candidates)
+          )
+
+          if not candidates:
+              raise RuntimeError(
+                  "Windows build not found"
+              )
+
+          def key(v):
+              return (
+                  tuple(map(
+                      int,
+                      re.findall(r"\d+", v[0])
+                  )),
+                  v[2]
+              )
+
+          latest = max(
+              key(v) for v in candidates.values()
+          )
+
+          matches = [
+              k for k, v in candidates.items()
+              if key(v) == latest
+          ]
+
+          if len(matches) != 1:
+              raise RuntimeError(
+                  "Multiple matching Windows builds"
+              )
+
+          build = matches[0]
+
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write("BUILD_ID=" + build + "\n")
+
+          print("Selected build:", build)
+          print("Version:", candidates[build])
+          PY
+
+      - name: Download original PC game
+        run: |
+          set -euo pipefail
+
+          URL="$ARCHIVE_URL"
+
+          if [ -z "$URL" ]; then
+
+            API="https://gamejolt.com/site-api/web/discover/games/builds/get-download-url/$BUILD_ID"
+
+            URL=$(curl -fsS --retry 3 \
+              -A 'Mozilla/5.0' \
+              -H 'Content-Type: application/json' \
+              -H "Referer: https://gamejolt.com/get/build?game=$GAME_ID&build=$BUILD_ID" \
+              --data '{"forceDownload":true}' \
+              "$API" | jq -er '.payload.url')
+
+          fi
+
+          curl -fLsS --retry 3 \
+            --max-time 900 \
+            --proto '=https' \
+            --proto-redir '=https' \
+            -A 'Mozilla/5.0' \
+            -e 'https://gamejolt.com/' \
+            "$URL" \
+            -o game.archive
+
+          test -s game.archive
+
+          ls -lh game.archive
+
+          sha256sum game.archive \
+            > report/sha256.txt
+
+      - name: Extract original game
+        run: |
+          set -euo pipefail
+
+          7z l game.archive \
+            > report/archive-files.txt
+
+          7z x -y \
+            -ooriginal \
+            game.archive
+
+      - name: Detect engine and original game code
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY' | tee report/engine.txt
+          import re
+          from pathlib import Path
+
+          root = Path("original")
+
+          files = [
+              p for p in root.rglob("*")
+              if p.is_file()
+          ]
+
+          mono = list(
+              root.rglob("Assembly-CSharp.dll")
+          )
+
+          il2cpp = list(
+              root.rglob("GameAssembly.dll")
+          )
+
+          metadata = list(
+              root.rglob("global-metadata.dat")
+          )
+
+          unity = list(
+              root.rglob("UnityPlayer.dll")
+          )
+
+          managers = list(
+              root.rglob("globalgamemanagers")
+          )
+
+          versions = set()
+
+          for p in files:
+
+              if (
+                  p.name.lower() not in {
+                      "globalgamemanagers",
+                      "unityplayer.dll",
+                      "maindata",
+                      "data.unity3d"
+                  }
+                  and p.suffix.lower()
+                  not in {".assets", ".exe"}
+              ):
+                  continue
+
+              with p.open("rb") as f:
+                  data = f.read(4194304)
+
+              for version in re.findall(
+                  rb"(?:20\d{2}|6000|[345])"
+                  rb"\.\d+\.\d+[abfp]\d+",
+                  data
+              ):
+                  versions.add(version.decode())
+
+          print("SLOP TUBBIES PC CHECK")
+          print("====================")
+
+          print(
+              "Unity detected:",
+              bool(unity or managers)
+          )
+
+          print(
+              "Unity versions:",
+              sorted(versions)
+          )
+
+          print(
+              "Archive size:",
+              round(
+                  Path("game.archive").stat().st_size
+                  / 1048576, 2
+              ),
+              "MiB"
+          )
+
+          print(
+              "Extracted size:",
+              round(
+                  sum(p.stat().st_size for p in files)
+                  / 1048576, 2
+              ),
+              "MiB"
+          )
+
+          if il2cpp or metadata:
+              print("Backend: IL2CPP")
+              print("PORT STATUS: COMPLEX")
+
+          elif mono:
+              print("Backend: Mono")
+              print("PORT STATUS: MONO CANDIDATE")
+
+              for dll in mono:
+                  print("Original DLL:", dll)
+                  print("DLL bytes:", dll.stat().st_size)
+
+          else:
+              print("Backend: Unknown")
+
+          print("\nMANAGED LIBRARIES")
+
+          for p in files:
+              if (
+                  p.suffix.lower() == ".dll"
+                  and "managed" in str(p).lower()
+              ):
+                  print(p.name, p.stat().st_size)
+
+          print("\nORIGINAL SCENE CANDIDATES")
+
+          scenes = [
+              p for p in files
+              if re.fullmatch(r"level\d+", p.name)
+              or p.suffix.lower() == ".unity"
+          ]
+
+          for p in scenes:
+              print(p)
+
+          print("Scene candidates:", len(scenes))
+
+          print("\nNATIVE PLUGINS")
+
+          for p in files:
+              if "plugins" in str(p).lower():
+                  print(p)
+
+          print("\nLARGEST FILES")
+
+          for p in sorted(
+              files,
+              key=lambda p: p.stat().st_size,
+              reverse=True
+          )[:20]:
+              print(
+                  p.name,
+                  round(p.stat().st_size / 1048576, 2),
+                  "MiB"
+              )
+
+          print("\nCHECK COMPLETE")
+          PY
+
+      - name: Check game mechanics
+        run: |
+          python3 <<'PY' | tee report/mechanics.txt
+          import re
+          from pathlib import Path
+
+          terms = [
+              "player",
+              "camera",
+              "input",
+              "sprint",
+              "crouch",
+              "flashlight",
+              "inventory",
+              "custard",
+              "save",
+              "load",
+              "menu",
+              "enemy",
+              "multiplayer",
+              "campaign"
+          ]
+
+          for dll in Path("original").rglob(
+              "Assembly-CSharp.dll"
+          ):
+
+              found = set()
+
+              for value in re.findall(
+                  rb"[A-Za-z_][A-Za-z0-9_.]{3,100}",
+                  dll.read_bytes()
+              ):
+
+                  name = value.decode(
+                      "ascii", errors="ignore"
+                  )
+
+                  if any(
+                      t in name.lower()
+                      for t in terms
+                  ):
+                      found.add(name)
+
+              for name in sorted(found):
+                  print(name)
+          PY
+
+      - name: Upload diagnostic report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SlopTubbies-PC-Check
+          path: report/
+          retention-days: 14
+
+      - name: Preserve original archive
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SlopTubbies-Original-PC
+          path: game.archive
+          compression-level: 0
+          retention-days: 30
+
+      - name: Final summary
+        if: always()
+        run: |
+          {
+            echo "# SLOP TUBBIES PC V1"
+            echo '```'
+            cat report/engine.txt 2>/dev/null || true
+            echo '```'
+            echo "Original PC files checked"
+            echo "No IPA built yet"
+          } >> "$GITHUB_STEP_SUMMARY"
