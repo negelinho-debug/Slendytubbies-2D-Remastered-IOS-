@@ -1,5 +1,5 @@
 
-name: POSTAL 2 iOS - V10.7 MOBILE FIX
+name: POSTAL 2 iOS - V10.8 SCREEN FIX
 
 on:
   workflow_dispatch:
@@ -54,7 +54,7 @@ jobs:
 
               if old not in s:
                   raise RuntimeError(
-                      f"Patch target missing: {path}: {old}"
+                      f"Missing patch target: {path}: {old}"
                   )
 
               p.write_text(s.replace(old, new, 1))
@@ -517,14 +517,16 @@ jobs:
               url: &str
           ) {
               egui::Window::new("Steam Guard")
-                  .anchor(
-                      egui::Align2::CENTER_CENTER,
-                      egui::vec2(0.0, 0.0)
-                  )
+                  .fixed_pos(egui::pos2(24.0, 8.0))
+                  .default_width(190.0)
+                  .max_width(220.0)
+                  .max_height(190.0)
                   .collapsible(false)
                   .resizable(false)
+                  .vscroll(true)
                   .show(ctx, |ui| {
                       ui.vertical_centered(|ui| {
+
                           ui.label("Scan with Steam Guard");
 
                           if let Ok(code) =
@@ -535,7 +537,7 @@ jobs:
                               let n = code.width();
 
                               let unit = (
-                                  160.0 / (n + 8) as f32
+                                  140.0 / (n + 8) as f32
                               ).floor().max(1.0);
 
                               let size =
@@ -579,7 +581,7 @@ jobs:
                               }
                           }
 
-                          ui.label("Waiting for approval...");
+                          ui.label("Waiting...");
                           ui.spinner();
                       });
                   });
@@ -597,11 +599,7 @@ jobs:
                   state().lock().unwrap().ready = None;
               }
 
-              ui.heading("POSTAL 2 iOS V10.7");
-              ui.label("FULL WEEK MOBILE");
-              ui.label("Original campaign");
-              ui.label("Apocalypse Weekend");
-              ui.label("Russian resources");
+              ui.label("POSTAL 2 iOS V10.8");
 
               if let Ok(path) = game_dir() {
                   if installed(&path)
@@ -609,7 +607,7 @@ jobs:
                   {
                       ui.colored_label(
                           egui::Color32::GREEN,
-                          "Game resources installed"
+                          "Game files installed"
                       );
 
                       if ui.button(
@@ -618,14 +616,10 @@ jobs:
                           form.set(&path);
                       }
 
-                      ui.label("Select Play");
+                      ui.label("Press Play");
                       return;
                   }
               }
-
-              ui.label(
-                  "Installation requires several GB"
-              );
 
               if ui.add_enabled(
                   !snapshot.busy,
@@ -636,7 +630,9 @@ jobs:
                   start_install();
               }
 
-              ui.label(&snapshot.message);
+              if !snapshot.message.is_empty() {
+                  ui.label(&snapshot.message);
+              }
 
               if let Some(url) = snapshot.qr {
                   show_qr(ui.ctx(), &url);
@@ -925,7 +921,7 @@ jobs:
           }
           EOF
 
-      - name: Connect mobile input V10.7 FIX
+      - name: Connect mobile input
         working-directory: engine
         run: |
           python3 <<'PY'
@@ -1047,17 +1043,85 @@ jobs:
           )
 
           if count != 1:
-              print(s)
               raise RuntimeError(
                   "Mouse input anchor missing"
               )
 
           p.write_text(s)
 
-          print("V10.7 MOBILE INPUT CONNECTED")
+          print("MOBILE INPUT CONNECTED")
           PY
 
-          git diff > ../logs/ios-mobile.patch
+      - name: V10.8 iPhone SCREEN FIX
+        working-directory: engine
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+          import re
+
+          p = Path("crates/p2-game/src/launcher.rs")
+          s = p.read_text()
+
+          pattern = (
+              r'\.anchor\(\s*'
+              r'egui::Align2::CENTER_CENTER'
+              r',[^\n]*\)'
+          )
+
+          s, n = re.subn(
+              pattern,
+              '''
+              .fixed_pos(egui::pos2(24.0, 8.0))
+              .default_width(270.0)
+              .max_width(300.0)
+              .max_height(170.0)
+              .vscroll(true)
+              ''',
+              s,
+              count=1
+          )
+
+          if n != 1:
+              raise RuntimeError(
+                  "Launcher anchor missing"
+              )
+
+          s = s.replace(
+              "No POSTAL 2 install was found. Pick its folder with Browse.",
+              "Install game files from Steam."
+          )
+
+          s = s.replace(
+              'ui.add_space(8.0);',
+              'ui.add_space(2.0);'
+          )
+
+          s = s.replace(
+              'ui.add_space(12.0);',
+              'ui.add_space(4.0);'
+          )
+
+          s = s.replace(
+              'egui::vec2(220.0, 52.0)',
+              'egui::vec2(180.0, 30.0)'
+          )
+
+          s = s.replace(
+              '.size(28.0)',
+              '.size(18.0)'
+          )
+
+          s = s.replace(
+              'ui.button("Quit")',
+              'ui.small_button("Quit")'
+          )
+
+          p.write_text(s)
+
+          print("V10.8 SCREEN FIX APPLIED")
+          PY
+
+          git diff > ../logs/ios-screen.patch
 
       - name: Validate Rust sources
         working-directory: engine
@@ -1104,8 +1168,8 @@ jobs:
                   "com.projectparadise.postal2",
               "CFBundleExecutable": "Postal2",
               "CFBundlePackageType": "APPL",
-              "CFBundleShortVersionString": "10.7",
-              "CFBundleVersion": "107",
+              "CFBundleShortVersionString": "10.8",
+              "CFBundleVersion": "108",
               "MinimumOSVersion": "16.0",
               "CFBundleSupportedPlatforms": [
                   "iPhoneOS"
@@ -1134,20 +1198,20 @@ jobs:
 
           plutil -lint Payload/Postal2.app/Info.plist
 
-          zip -qry POSTAL2-V10.7.ipa Payload
+          zip -qry POSTAL2-V10.8.ipa Payload
 
-          ls -lh POSTAL2-V10.7.ipa
+          ls -lh POSTAL2-V10.8.ipa
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: POSTAL2-V10.7-IPA
-          path: POSTAL2-V10.7.ipa
+          name: POSTAL2-V10.8-IPA
+          path: POSTAL2-V10.8.ipa
           compression-level: 0
 
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: POSTAL2-V10.7-LOGS
+          name: POSTAL2-V10.8-LOGS
           path: logs/
