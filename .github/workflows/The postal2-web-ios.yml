@@ -1,5 +1,5 @@
 
-name: POSTAL 2 iOS - V10.8 SCREEN FIX
+name: POSTAL 2 iOS - V10.9 MONDAY FIX
 
 on:
   workflow_dispatch:
@@ -10,1208 +10,566 @@ permissions:
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 90
+    timeout-minutes: 180
 
     env:
       IPHONEOS_DEPLOYMENT_TARGET: "16.0"
       CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_DEV_OPT_LEVEL: "2"
       CARGO_TERM_COLOR: never
 
     steps:
-      - name: Download sources
+      - name: Restore working workflow history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Prepare Python
         run: |
-          mkdir -p logs
+          python3 -m venv "$RUNNER_TEMP/p2python"
+          "$RUNNER_TEMP/p2python/bin/pip" install pyyaml
 
-          git clone --depth 1 \
-            https://github.com/p2HookedDev/Postal-2-Reimplemented.git \
-            engine
-
-          git clone --depth 1 \
-            https://github.com/landaire/steamroom.git \
-            steamroom
-
-          git -C engine rev-parse HEAD > logs/engine.txt
-          git -C steamroom rev-parse HEAD > logs/steamroom.txt
-
-      - name: Prepare ARM64
-        working-directory: engine
+      - name: Build V10.9 with Monday fixes
         run: |
-          rustup show
-          rustup target add aarch64-apple-ios
-          rustup target list --installed
-          brew install protobuf
-
-      - name: Apply native iOS fixes
-        working-directory: engine
-        run: |
-          python3 <<'PY'
+          "$RUNNER_TEMP/p2python/bin/python" <<'PY'
           from pathlib import Path
+          import subprocess
+          import yaml
+          import os
           import re
 
-          def replace(path, old, new):
-              p = Path(path)
+          root = Path.cwd()
+
+          workflow = (
+              ".github/workflows/postal2-web-ios.yml"
+          )
+
+          logs = root / "logs"
+          logs.mkdir(exist_ok=True)
+
+          commits = subprocess.check_output(
+              [
+                  "git", "log",
+                  "--format=%H",
+                  "--", workflow
+              ],
+              text=True
+          ).splitlines()
+
+          base = None
+
+          for commit in commits:
+              result = subprocess.run(
+                  [
+                      "git", "show",
+                      f"{commit}:{workflow}"
+                  ],
+                  capture_output=True,
+                  text=True
+              )
+
+              if result.returncode != 0:
+                  continue
+
+              data = yaml.safe_load(result.stdout)
+
+              if not isinstance(data, dict):
+                  continue
+
+              name = data.get("name", "")
+
+              if (
+                  "V10.8" in name
+                  and "SCREEN FIX" in name
+              ):
+                  base = data
+                  (logs / "base-commit.txt").write_text(
+                      commit
+                  )
+                  print(
+                      "Working V10.8 found:",
+                      commit,
+                      flush=True
+                  )
+                  break
+
+          if base is None:
+              raise RuntimeError(
+                  "V10.8 not found in workflow history"
+              )
+
+          steps = base["jobs"]["build"]["steps"]
+
+          def replace(path, old, new, required=True):
+              p = root / "engine" / path
               s = p.read_text()
 
               if old not in s:
-                  raise RuntimeError(
+                  message = (
                       f"Missing patch target: {path}: {old}"
                   )
 
+                  if required:
+                      raise RuntimeError(message)
+
+                  print(message, flush=True)
+                  return
+
               p.write_text(s.replace(old, new, 1))
 
-          replace(
-              "crates/p2-game/src/main.rs",
-              "Backends::VULKAN",
-              "Backends::METAL"
-          )
-
-          replace(
-              "crates/p2-game/src/main.rs",
-              "mod input;",
-              'mod input;\n'
-              'mod steam_install;\n'
-              '#[cfg(target_os = "ios")]\n'
-              'mod mobile;'
-          )
-
-          p = Path(
-              "crates/p2-engine/src/game_dir_form.rs"
-          )
-
-          s = p.read_text()
-
-          s, n = re.subn(
-              r'(?m)^([ \t]*)(if ui\.button\("Browse"\))',
-              r'\1#[cfg(not(target_os = "ios"))]\n\1\2',
-              s
-          )
-
-          if n != 1:
-              raise RuntimeError("Browse patch failed")
-
-          p.write_text(s)
-
-          p = Path("crates/p2-engine/Cargo.toml")
-          s = p.read_text()
-          s = s.replace("rfd.workspace = true", "")
-
-          s += """
-          [target.'cfg(not(target_os = "ios"))'.dependencies]
-          rfd.workspace = true
-          """
-
-          p.write_text(s)
-
-          replace(
-              "crates/p2-game/Cargo.toml",
-              "[dependencies]",
-              """[dependencies]
-          steamroom = { path = "../../../steamroom/crates/steamroom" }
-          steamroom-client = { path = "../../../steamroom/crates/steamroom-client" }
-          tokio = { version = "1", features = ["full"] }
-          qrcode = { version = "0.14", default-features = false }
-          zip = { version = "8", default-features = false, features = ["deflate"] }
-          """
-          )
-
-          replace(
-              "crates/p2-game/src/launcher.rs",
-              "form.show(ui);",
-              "form.show(ui);\n"
-              "crate::steam_install::show(ui, &mut form);"
-          )
-
-          needle = "pub fn known_game_dir() -> Option<PathBuf> {"
-
-          replace(
-              "crates/p2-engine/src/game_dir.rs",
-              needle,
-              needle + """
-              #[cfg(target_os = "ios")]
-              {
-                  if let Some(home) = std::env::var_os("HOME") {
-                      let path = PathBuf::from(home)
-                          .join("Documents")
-                          .join("GameData");
-
-                      if is_game_dir(&path) {
-                          return Some(path);
-                      }
-                  }
-              }
-              """
-          )
-
-          print("Native iOS fixes applied")
-          PY
-
-      - name: Create Steam installer
-        working-directory: engine
-        run: |
-          cat > crates/p2-game/src/steam_install.rs <<'EOF'
-          use std::path::{Path, PathBuf};
-          use std::sync::{Arc, Mutex, OnceLock};
-          use std::time::Duration;
-          use std::io::Read;
-
-          use bevy_egui::egui;
-          use p2_engine::game_dir_form::GameDirForm;
-
-          use steamroom::depot::*;
-          use steamroom::depot::manifest::DepotManifest;
-          use steamroom::cdn::CdnClient;
-          use steamroom::cdn::pool::CdnServerPool;
-
-          use steamroom_client::login::LoginBuilder;
-          use steamroom_client::download::{
-              DepotJob, CdnChunkFetcher, FileFilter
-          };
-
-          #[derive(Default, Clone)]
-          struct Status {
-              busy: bool,
-              message: String,
-              qr: Option<String>,
-              ready: Option<PathBuf>,
-          }
-
-          static STATUS: OnceLock<Mutex<Status>> =
-              OnceLock::new();
-
-          fn state() -> &'static Mutex<Status> {
-              STATUS.get_or_init(|| {
-                  Mutex::new(Status::default())
-              })
-          }
-
-          fn message(text: String) {
-              state().lock().unwrap().message = text;
-          }
-
-          fn game_dir() -> anyhow::Result<PathBuf> {
-              let home = std::env::var_os("HOME")
-                  .ok_or_else(|| anyhow::anyhow!(
-                      "Storage unavailable"
-                  ))?;
-
-              Ok(PathBuf::from(home)
-                  .join("Documents")
-                  .join("GameData"))
-          }
-
-          fn valid_game(root: &Path) -> bool {
-              root.join("System/Core.u").is_file()
-                  && root.join("System/Engine.u").is_file()
-                  && root.join("System/Postal2.ini").is_file()
-                  && root.join("Maps").is_dir()
-          }
-
-          fn installed(root: &Path) -> bool {
-              valid_game(root)
-                  && root.join(".fullweek-installed")
-                      .is_file()
-          }
-
-          fn keep_file(filename: &str) -> bool {
-              let path = filename
-                  .replace('\\', "/")
-                  .to_lowercase();
-
-              !path.split('/').any(|part| {
-                  part == "sharethepain"
-                      || part == "paradiselost"
-              })
-          }
-
-          macro_rules! checked {
-              ($e:expr, $msg:expr) => {
-                  $e.map_err(|_| {
-                      anyhow::anyhow!("{}", $msg)
-                  })?
-              };
-          }
-
-          async fn install() -> anyhow::Result<PathBuf> {
-              let root = game_dir()?;
-
-              std::fs::create_dir_all(&root)?;
-
-              if installed(&root) {
-                  return Ok(root);
-              }
-
-              message("Connecting to Steam...".into());
-
-              let login = checked!(
-                  LoginBuilder::new()
-                      .device_name("Postal2 iOS")
-                      .with_qr()
-                      .begin().await,
-                  "Steam connection failed"
-              );
-
-              {
-                  let mut s = state().lock().unwrap();
-
-                  s.qr = Some(
-                      login.challenge_url().to_owned()
-                  );
-
-                  s.message =
-                      "Confirm with Steam Guard".into();
-              }
-
-              let approved = checked!(
-                  login.wait_for_scan().await,
-                  "Steam approval failed"
-              );
-
-              state().lock().unwrap().qr = None;
-
-              let client = checked!(
-                  approved.finish().await,
-                  "Steam login failed"
-              );
-
-              let app = AppId(223470);
-
-              let details = checked!(
-                  client.app_details(app).await,
-                  "Game metadata unavailable"
-              );
-
-              let packages = [
-                  (223478u32, "POSTAL 2 + Apocalypse Weekend"),
-                  (223474u32, "Game configuration"),
-                  (223479u32, "Russian localization"),
-              ];
-
-              for (index, (id, title)) in
-                  packages.into_iter().enumerate()
-              {
-                  let depot = DepotId(id);
-
-                  message(format!(
-                      "Preparing {}/3: {}",
-                      index + 1, title
-                  ));
-
-                  let manifest_id = details
-                      .depot(depot)
-                      .and_then(|d| d.manifest("public"))
-                      .map(|m| m.manifest_id)
-                      .ok_or_else(|| anyhow::anyhow!(
-                          "Manifest unavailable"
-                      ))?;
-
-                  let key = checked!(
-                      client.get_depot_decryption_key(
-                          depot, app
-                      ).await,
-                      "Steam denied game access"
-                  );
-
-                  let servers = checked!(
-                      client.get_cdn_servers(
-                          CellId(0), Some(5)
-                      ).await,
-                      "CDN unavailable"
-                  );
-
-                  anyhow::ensure!(
-                      !servers.is_empty(),
-                      "No download servers"
-                  );
-
-                  let token = client.get_cdn_auth_token(
-                      app, depot, &servers[0].host
-                  ).await.ok().and_then(|t| t.token);
-
-                  let pool = CdnServerPool::new(servers);
-
-                  let cdn = checked!(
-                      CdnClient::new(),
-                      "CDN initialization failed"
-                  );
-
-                  let code = checked!(
-                      client.get_manifest_request_code(
-                          app, depot, manifest_id,
-                          Some("public"), None
-                      ).await,
-                      "Manifest access denied"
-                  ).unwrap_or(0);
-
-                  let raw = checked!(
-                      cdn.download_manifest_pooled(
-                          &pool,
-                          depot,
-                          manifest_id,
-                          code,
-                          token.as_deref()
-                      ).await,
-                      "Manifest download failed"
-                  );
-
-                  let data = if raw.starts_with(b"PK") {
-                      let mut archive =
-                          zip::ZipArchive::new(
-                              std::io::Cursor::new(&raw)
-                          )?;
-
-                      let mut out = Vec::new();
-
-                      archive.by_index(0)?
-                          .read_to_end(&mut out)?;
-
-                      out
-                  } else {
-                      raw.to_vec()
-                  };
-
-                  let mut manifest = checked!(
-                      DepotManifest::parse(&data),
-                      "Invalid manifest"
-                  );
-
-                  if manifest.filenames_encrypted {
-                      checked!(
-                          manifest.decrypt_filenames(&key),
-                          "Manifest decoding failed"
-                      );
-                  }
-
-                  let selected: Vec<String> = manifest
-                      .files
-                      .iter()
-                      .filter(|f| keep_file(&f.filename))
-                      .map(|f| f.normalized_path())
-                      .collect();
-
-                  let bytes: u64 = manifest.files
-                      .iter()
-                      .filter(|f| keep_file(&f.filename))
-                      .map(|f| f.size)
-                      .sum();
-
-                  anyhow::ensure!(
-                      !selected.is_empty(),
-                      "No game files selected"
-                  );
-
-                  let filter = checked!(
-                      FileFilter::from_filelist(&selected),
-                      "Cannot prepare file filter"
-                  );
-
-                  message(format!(
-                      "Downloading {}/3: {}\nSize: {:.2} GiB",
-                      index + 1,
-                      title,
-                      bytes as f64 / 1073741824.0
-                  ));
-
-                  let fetcher = CdnChunkFetcher::new(
-                      cdn, pool, token
-                  );
-
-                  let job = checked!(
-                      DepotJob::builder()
-                          .depot_id(depot)
-                          .depot_key(key)
-                          .install_dir(root.clone())
-                          .file_filter(filter)
-                          .max_downloads(4)
-                          .verify(true)
-                          .build(),
-                      "Cannot prepare download"
-                  );
-
-                  checked!(
-                      job.download(
-                          &manifest,
-                          Arc::new(fetcher)
-                      ).await,
-                      "Resource download failed"
-                  );
-              }
-
-              message("Checking original game files...".into());
-
-              let system = root.join("System");
-
-              if !system.join("Postal2.ini").exists() {
-                  std::fs::copy(
-                      system.join("Default.ini"),
-                      system.join("Postal2.ini")
-                  )?;
-              }
-
-              if !system.join("User.ini").exists()
-                  && system.join("DefUser.ini").exists()
-              {
-                  std::fs::copy(
-                      system.join("DefUser.ini"),
-                      system.join("User.ini")
-                  )?;
-              }
-
-              anyhow::ensure!(
-                  valid_game(&root),
-                  "Required game files missing"
-              );
-
-              std::fs::write(
-                  root.join(".fullweek-installed"),
-                  b"POSTAL2-FULLWEEK-RUS"
-              )?;
-
-              Ok(root)
-          }
-
-          fn start_install() {
-              {
-                  let mut s = state().lock().unwrap();
-
-                  if s.busy {
-                      return;
-                  }
-
-                  s.busy = true;
-                  s.ready = None;
-                  s.qr = None;
-                  s.message = "Starting Steam...".into();
-              }
-
-              std::thread::spawn(|| {
-                  let result: anyhow::Result<PathBuf> = (|| {
-                      let rt = tokio::runtime::Builder
-                          ::new_multi_thread()
-                          .enable_all()
-                          .build()?;
-
-                      rt.block_on(install())
-                  })();
-
-                  let mut s = state().lock().unwrap();
-
-                  s.busy = false;
-                  s.qr = None;
-
-                  match result {
-                      Ok(path) => {
-                          s.ready = Some(path);
-                          s.message =
-                              "Installed. Press Play.".into();
-                      }
-
-                      Err(e) => {
-                          s.message = e.to_string();
-                      }
-                  }
-              });
-          }
-
-          fn show_qr(
-              ctx: &egui::Context,
-              url: &str
-          ) {
-              egui::Window::new("Steam Guard")
-                  .fixed_pos(egui::pos2(24.0, 8.0))
-                  .default_width(190.0)
-                  .max_width(220.0)
-                  .max_height(190.0)
-                  .collapsible(false)
-                  .resizable(false)
-                  .vscroll(true)
-                  .show(ctx, |ui| {
-                      ui.vertical_centered(|ui| {
-
-                          ui.label("Scan with Steam Guard");
-
-                          if let Ok(code) =
-                              qrcode::QrCode::new(
-                                  url.as_bytes()
-                              )
+              print(
+                  f"Patched: {path}",
+                  flush=True
+              )
+
+          def monday_fix():
+              print(
+                  "Applying V10.9 MONDAY FIX",
+                  flush=True
+              )
+
+              diagnostics = (
+                  "crates/p2-engine/src/diagnostics.rs"
+              )
+
+              replace(
+                  diagnostics,
+                  "fn file_path() -> Option<PathBuf> {",
+                  r'''
+              pub fn ios_stage(message: &str) {
+                  #[cfg(target_os = "ios")]
+                  {
+                      if let Some(home) =
+                          std::env::var_os("HOME")
+                      {
+                          let dir = PathBuf::from(home)
+                              .join("Documents");
+
+                          let _ =
+                              std::fs::create_dir_all(&dir);
+
+                          if let Ok(mut file) =
+                              std::fs::OpenOptions::new()
+                                  .create(true)
+                                  .append(true)
+                                  .open(dir.join("loading.log"))
                           {
-                              let n = code.width();
+                              let elapsed = STARTED
+                                  .get_or_init(Instant::now)
+                                  .elapsed()
+                                  .as_secs_f64();
 
-                              let unit = (
-                                  140.0 / (n + 8) as f32
-                              ).floor().max(1.0);
-
-                              let size =
-                                  unit * (n + 8) as f32;
-
-                              let (rect, _) =
-                                  ui.allocate_exact_size(
-                                      egui::vec2(size, size),
-                                      egui::Sense::hover()
-                                  );
-
-                              let painter = ui.painter();
-
-                              painter.rect_filled(
-                                  rect,
-                                  0.0,
-                                  egui::Color32::WHITE
+                              let line = format!(
+                                  "{elapsed:.3} | {message}\n"
                               );
 
-                              for y in 0..n {
-                                  for x in 0..n {
-                                      if code[(x,y)] ==
-                                          qrcode::Color::Dark
-                                      {
-                                          let pos = rect.min +
-                                              egui::vec2(
-                                                  (x+4) as f32 * unit,
-                                                  (y+4) as f32 * unit
-                                              );
+                              let _ =
+                                  std::io::Write::write_all(
+                                      &mut file,
+                                      line.as_bytes()
+                                  );
 
-                                          painter.rect_filled(
-                                              egui::Rect::from_min_size(
-                                                  pos,
-                                                  egui::vec2(unit, unit)
-                                              ),
-                                              0.0,
-                                              egui::Color32::BLACK
-                                          );
-                                      }
-                                  }
-                              }
+                              let _ =
+                                  std::io::Write::flush(
+                                      &mut file
+                                  );
                           }
-
-                          ui.label("Waiting...");
-                          ui.spinner();
-                      });
-                  });
-          }
-
-          pub fn show(
-              ui: &mut egui::Ui,
-              form: &mut GameDirForm
-          ) {
-              let snapshot =
-                  state().lock().unwrap().clone();
-
-              if let Some(path) = snapshot.ready {
-                  form.set(&path);
-                  state().lock().unwrap().ready = None;
-              }
-
-              ui.label("POSTAL 2 iOS V10.8");
-
-              if let Ok(path) = game_dir() {
-                  if installed(&path)
-                      && !snapshot.busy
-                  {
-                      ui.colored_label(
-                          egui::Color32::GREEN,
-                          "Game files installed"
-                      );
-
-                      if ui.button(
-                          "Use offline game files"
-                      ).clicked() {
-                          form.set(&path);
                       }
-
-                      ui.label("Press Play");
-                      return;
                   }
               }
 
-              if ui.add_enabled(
-                  !snapshot.busy,
-                  egui::Button::new(
-                      "Install POSTAL 2 from Steam"
-                  )
-              ).clicked() {
-                  start_install();
-              }
+              fn file_path() -> Option<PathBuf> {
+                  #[cfg(target_os = "ios")]
+                  {
+                      if let Some(home) =
+                          std::env::var_os("HOME")
+                      {
+                          let dir = PathBuf::from(home)
+                              .join("Documents");
 
-              if !snapshot.message.is_empty() {
-                  ui.label(&snapshot.message);
-              }
+                          let _ =
+                              std::fs::create_dir_all(&dir);
 
-              if let Some(url) = snapshot.qr {
-                  show_qr(ui.ctx(), &url);
-              }
-
-              if snapshot.busy {
-                  ui.spinner();
-
-                  ui.ctx().request_repaint_after(
-                      Duration::from_millis(250)
-                  );
-              }
-          }
-          EOF
-
-      - name: Create native mobile controls
-        working-directory: engine
-        run: |
-          cat > crates/p2-game/src/mobile.rs <<'EOF'
-          use bevy::input::touch::Touches;
-          use bevy::math::Vec2;
-          use bevy_egui::egui;
-          use p2_engine::play::PlayerInput;
-          use std::collections::{HashMap, HashSet};
-
-          #[derive(Default)]
-          pub struct MobileState {
-              previous: HashSet<&'static str>,
-              positions: HashMap<u64, Vec2>,
-          }
-
-          const BUTTONS: &[(&str, &str, f32, f32)] = &[
-              ("MAP", "F", 0.09, 0.13),
-              ("PAUSE", "Escape", 0.91, 0.13),
-              ("HEAL", "T", 0.79, 0.13),
-              ("CROUCH", "C", 0.10, 0.39),
-              ("WALK", "Shift", 0.23, 0.39),
-              ("JUMP", "Space", 0.91, 0.80),
-              ("FIRE", "LeftMouse", 0.91, 0.43),
-              ("ALT", "RightMouse", 0.91, 0.61),
-              ("KICK", "Q", 0.79, 0.43),
-              ("ZIP", "R", 0.79, 0.61),
-              ("HOLSTER", "E", 0.79, 0.80),
-              ("USE", "Enter", 0.55, 0.87),
-              ("ITEM -", "LeftBracket", 0.37, 0.87),
-              ("ITEM +", "RightBracket", 0.46, 0.87),
-              ("NEXT", "MouseWheelUp", 0.67, 0.87),
-          ];
-
-          fn hit(
-              position: Vec2,
-              center: Vec2,
-              radius: f32,
-          ) -> bool {
-              position.distance(center) <= radius
-          }
-
-          pub fn update(
-              touches: &Touches,
-              size: Vec2,
-              captured: bool,
-              state: &mut MobileState,
-              input: &mut PlayerInput,
-          ) {
-              if size.x <= 0.0 || size.y <= 0.0 {
-                  return;
-              }
-
-              let mut active = HashSet::new();
-              let mut positions = HashMap::new();
-
-              let radius = size.y * 0.065;
-              let joy_radius = size.y * 0.16;
-
-              let joy = Vec2::new(
-                  size.x * 0.16,
-                  size.y * 0.72,
-              );
-
-              if captured {
-                  for touch in touches.iter() {
-                      let pos = touch.position();
-                      let start = touch.start_position();
-
-                      positions.insert(touch.id(), pos);
-
-                      let mut used = false;
-
-                      for &(_, key, x, y) in BUTTONS {
-                          let center = Vec2::new(
-                              size.x * x,
-                              size.y * y,
+                          return Some(
+                              dir.join("diagnostics.txt")
                           );
-
-                          if hit(start, center, radius) {
-                              if hit(
-                                  pos,
-                                  center,
-                                  radius * 1.5
-                              ) {
-                                  active.insert(key);
-                              }
-
-                              used = true;
-                              break;
-                          }
-                      }
-
-                      if used {
-                          continue;
-                      }
-
-                      if hit(
-                          start,
-                          joy,
-                          joy_radius * 1.25,
-                      ) {
-                          let offset = pos - joy;
-                          let dead = joy_radius * 0.18;
-
-                          if offset.y < -dead {
-                              active.insert("W");
-                          }
-
-                          if offset.y > dead {
-                              active.insert("S");
-                          }
-
-                          if offset.x < -dead {
-                              active.insert("A");
-                          }
-
-                          if offset.x > dead {
-                              active.insert("D");
-                          }
-
-                          continue;
-                      }
-
-                      if start.x > size.x * 0.32 {
-                          if let Some(old) =
-                              state.positions.get(
-                                  &touch.id()
-                              )
-                          {
-                              let delta = pos - *old;
-
-                              input.mouse[0] +=
-                                  delta.x * 1.8;
-
-                              input.mouse[1] -=
-                                  delta.y * 1.8;
-                          }
                       }
                   }
-              } else {
-                  if let Some(touch) =
-                      touches.iter().min_by_key(
-                          |t| t.id()
-                      )
-                  {
-                      let pos = touch.position();
-
-                      input.cursor =
-                          Some(pos.to_array());
-
-                      active.insert("LeftMouse");
-
-                      positions.insert(
-                          touch.id(),
-                          pos
-                      );
-                  } else if let Some(touch) =
-                      touches.iter_just_released()
-                          .next()
-                  {
-                      input.cursor = Some(
-                          touch.position().to_array()
-                      );
-
-                      if !state.previous.contains(
-                          "LeftMouse"
-                      ) {
-                          input.key_events.extend([
-                              ("LeftMouse", true),
-                              ("LeftMouse", false),
-                          ]);
-                      }
-                  }
-              }
-
-              for &key in
-                  active.difference(&state.previous)
-              {
-                  input.key_events.push((key, true));
-              }
-
-              for &key in
-                  state.previous.difference(&active)
-              {
-                  input.key_events.push((key, false));
-              }
-
-              input.held.extend(
-                  active.iter().copied()
-              );
-
-              state.previous = active;
-              state.positions = positions;
-          }
-
-          pub fn draw(ctx: &egui::Context) {
-              let rect = ctx.viewport_rect();
-
-              let w = rect.width();
-              let h = rect.height();
-
-              let painter = ctx.layer_painter(
-                  egui::LayerId::new(
-                      egui::Order::Foreground,
-                      egui::Id::new("mobile_controls")
-                  )
-              );
-
-              let fill =
-                  egui::Color32::from_black_alpha(95);
-
-              let border = egui::Stroke::new(
-                  1.3,
-                  egui::Color32::from_white_alpha(170)
-              );
-
-              let joy = egui::pos2(
-                  rect.left() + w * 0.16,
-                  rect.top() + h * 0.72,
-              );
-
-              let radius = h * 0.16;
-
-              painter.circle_filled(
-                  joy, radius, fill
-              );
-
-              painter.circle_stroke(
-                  joy, radius, border
-              );
-
-              painter.circle_filled(
-                  joy,
-                  radius * 0.38,
-                  egui::Color32::from_white_alpha(100)
-              );
-
-              painter.text(
-                  joy,
-                  egui::Align2::CENTER_CENTER,
-                  "+",
-                  egui::FontId::proportional(18.0),
-                  egui::Color32::WHITE,
-              );
-
-              for &(label, _, x, y) in BUTTONS {
-                  let center = egui::pos2(
-                      rect.left() + w * x,
-                      rect.top() + h * y,
-                  );
-
-                  painter.circle_filled(
-                      center, h * 0.065, fill
-                  );
-
-                  painter.circle_stroke(
-                      center, h * 0.065, border
-                  );
-
-                  painter.text(
-                      center,
-                      egui::Align2::CENTER_CENTER,
-                      label,
-                      egui::FontId::proportional(
-                          (h * 0.028).clamp(8.0, 13.0)
-                      ),
-                      egui::Color32::WHITE,
-                  );
-              }
-          }
-          EOF
-
-      - name: Connect mobile input
-        working-directory: engine
-        run: |
-          python3 <<'PY'
-          from pathlib import Path
-          import re
-
-          main = Path("crates/p2-game/src/main.rs")
-          s = main.read_text()
-
-          needle = "if cursor.visible != visible"
-
-          if needle not in s:
-              raise RuntimeError(
-                  "Cursor function missing"
-              )
-
-          s = s.replace(
-              needle,
               '''
-              #[cfg(target_os = "ios")]
-              let grab_mode = CursorGrabMode::None;
-
-              ''' + needle,
-              1
-          )
-
-          needle = (
-              "session.frame(&ctx, rect, "
-              "&mut contexts, &mut t);"
-          )
-
-          if needle not in s:
-              raise RuntimeError(
-                  "Frame function missing"
               )
 
-          s = s.replace(
-              needle,
-              needle + '''
-              #[cfg(target_os = "ios")]
-              if t.play.world().is_some_and(|world| {
-                  matches!(
-                      world.pointer(),
-                      Pointer::Captured
-                  )
-              }) {
-                  crate::mobile::draw(&ctx);
-              }
-              ''',
-              1
-          )
-
-          main.write_text(s)
-
-          p = Path("crates/p2-game/src/input.rs")
-          s = p.read_text()
-
-          needle = "mut input: ResMut<PlayerInput>,"
-
-          if needle not in s:
-              raise RuntimeError(
-                  "PlayerInput parameter missing"
+              main = (
+                  "crates/p2-game/src/main.rs"
               )
 
-          s = s.replace(
-              needle,
-              needle + '''
-              #[cfg(target_os = "ios")]
-              touches: Res<
-                  bevy::input::touch::Touches
-              >,
+              replace(
+                  main,
+                  "    install_panic_hook();",
+                  '''
+                  install_panic_hook();
 
-              #[cfg(target_os = "ios")]
-              play: Res<p2_engine::play::Play>,
+                  p2_engine::diagnostics::ios_stage(
+                      "V10.9 APPLICATION STARTED"
+                  );
+                  '''
+              )
 
-              #[cfg(target_os = "ios")]
-              mut mobile_state:
-                  bevy::ecs::prelude::Local<
-                      crate::mobile::MobileState
-                  >,
-              ''',
-              1
-          )
+              replace(
+                  main,
+                  "    app.run();",
+                  '''
+                  p2_engine::diagnostics::ios_stage(
+                      "Starting native Metal engine"
+                  );
 
-          mobile = '''
-              #[cfg(target_os = "ios")]
-              {
-                  let captured = play.world()
-                      .is_some_and(|world| {
-                          matches!(
-                              world.pointer(),
-                              p2_engine::play::Pointer::Captured
+                  app.run();
+                  '''
+              )
+
+              maps = (
+                  "crates/p2-engine/src/map/mod.rs"
+              )
+
+              replace(
+                  maps,
+                  "    progress.set(0.5);",
+                  '''
+                  crate::diagnostics::ios_stage(
+                      "VM initialization started"
+                  );
+
+                  progress.set(0.5);
+                  '''
+              )
+
+              replace(
+                  maps,
+                  "    progress.set(0.8);",
+                  '''
+                  crate::diagnostics::ios_stage(
+                      "BeginPlay finished"
+                  );
+
+                  progress.set(0.8);
+                  ''',
+                  required=False
+              )
+
+              replace(
+                  maps,
+                  "    let player = vm.login(options)",
+                  '''
+                  crate::diagnostics::ios_stage(
+                      "Player login started"
+                  );
+
+                  let player = vm.login(options)
+                  ''',
+                  required=False
+              )
+
+              replace(
+                  maps,
+                  "    vm.prewarm();",
+                  '''
+                  crate::diagnostics::ios_stage(
+                      "VM prewarm started"
+                  );
+
+                  vm.prewarm();
+
+                  crate::diagnostics::ios_stage(
+                      "VM prewarm completed"
+                  );
+                  ''',
+                  required=False
+              )
+
+              replace(
+                  maps,
+                  "    progress.set(0.9);",
+                  '''
+                  crate::diagnostics::ios_stage(
+                      "Script initialization completed"
+                  );
+
+                  progress.set(0.9);
+                  ''',
+                  required=False
+              )
+
+              replace(
+                  maps,
+                  "        let prepare = scene_preparer(game, id, package, t);",
+                  '''
+                      crate::diagnostics::ios_stage(
+                          &format!(
+                              "Map requested: {package}"
                           )
-                      });
+                      );
 
-                  crate::mobile::update(
-                      &touches,
-                      bevy::math::Vec2::new(
-                          window.width(),
-                          window.height()
-                      ),
-                      captured,
-                      &mut mobile_state,
-                      &mut input,
+                      let prepare =
+                          scene_preparer(
+                              game, id, package, t
+                          );
+                  ''',
+                  required=False
+              )
+
+              replace(
+                  maps,
+                  "        let shown = self.show_scene(prepared, t);",
+                  '''
+                      crate::diagnostics::ios_stage(
+                          "Presenting prepared 3D scene"
+                      );
+
+                      let shown =
+                          self.show_scene(prepared, t);
+
+                      crate::diagnostics::ios_stage(
+                          "Scene presentation completed"
+                      );
+                  ''',
+                  required=False
+              )
+
+              scene = (
+                  "crates/p2-engine/src/map/scene.rs"
+              )
+
+              replace(
+                  scene,
+                  'let mut phase = |name: &str| {',
+                  '''
+                  crate::diagnostics::ios_stage(
+                      &format!(
+                          "Preparing 3D scene: {package}"
+                      )
                   );
-              }
-          '''
 
-          pattern = (
-              r'(?m)^[ \t]*input\.mouse'
-              r'\s*=.*?;[ \t]*$'
-          )
+                  let mut phase = |name: &str| {
 
-          s, count = re.subn(
-              pattern,
-              lambda m: m.group(0) + "\n" + mobile,
-              s,
-              count=1
-          )
-
-          if count != 1:
-              raise RuntimeError(
-                  "Mouse input anchor missing"
+                      crate::diagnostics::ios_stage(
+                          &format!(
+                              "Phase completed: {} ({} ms)",
+                              name,
+                              lap.elapsed().as_millis()
+                          )
+                      );
+                  ''',
+                  required=False
               )
 
-          p.write_text(s)
+              # Keep original graphics.
+              # Do not remove textures.
+              # Do not remove lighting.
+              # Do not bypass original game scripts.
 
-          print("MOBILE INPUT CONNECTED")
-          PY
-
-      - name: V10.8 iPhone SCREEN FIX
-        working-directory: engine
-        run: |
-          python3 <<'PY'
-          from pathlib import Path
-          import re
-
-          p = Path("crates/p2-game/src/launcher.rs")
-          s = p.read_text()
-
-          pattern = (
-              r'\.anchor\(\s*'
-              r'egui::Align2::CENTER_CENTER'
-              r',[^\n]*\)'
-          )
-
-          s, n = re.subn(
-              pattern,
-              '''
-              .fixed_pos(egui::pos2(24.0, 8.0))
-              .default_width(270.0)
-              .max_width(300.0)
-              .max_height(170.0)
-              .vscroll(true)
-              ''',
-              s,
-              count=1
-          )
-
-          if n != 1:
-              raise RuntimeError(
-                  "Launcher anchor missing"
+              load = (
+                  "crates/p2-engine/src/map/load.rs"
               )
 
-          s = s.replace(
-              "No POSTAL 2 install was found. Pick its folder with Browse.",
-              "Install game files from Steam."
+              replace(
+                  load,
+                  "    match session.begin_load(&package, url, &mut t) {",
+                  '''
+                  crate::diagnostics::ios_stage(
+                      &format!(
+                          "Beginning level load: {package}"
+                      )
+                  );
+
+                  match session.begin_load(
+                      &package, url, &mut t
+                  ) {
+                  ''',
+                  required=False
+              )
+
+              replace(
+                  load,
+                  "Some(Ok(_)) => next.set(MapState::Shown),",
+                  '''
+                  Some(Ok(_)) => {
+                      crate::diagnostics::ios_stage(
+                          "LEVEL LOADED SUCCESSFULLY"
+                      );
+
+                      next.set(MapState::Shown);
+                  },
+                  ''',
+                  required=False
+              )
+
+              # Automatically restore INI configuration
+              # only if the required file is missing.
+
+              game_dir = (
+                  "crates/p2-engine/src/game_dir.rs"
+              )
+
+              p = root / "engine" / game_dir
+
+              s = p.read_text()
+
+              marker = "if is_game_dir(&path) {"
+
+              if marker in s:
+                  s = s.replace(
+                      marker,
+                      '''
+                      let system = path.join("System");
+
+                      for (source, target) in [
+                          ("Default.ini", "Postal2.ini"),
+                          ("DefUser.ini", "User.ini"),
+                      ] {
+                          if !system.join(target).exists()
+                              && system.join(source).exists()
+                          {
+                              let _ = std::fs::copy(
+                                  system.join(source),
+                                  system.join(target)
+                              );
+                          }
+                      }
+
+                      if is_game_dir(&path) {
+                      ''',
+                      1
+                  )
+
+                  p.write_text(s)
+
+              installer = (
+                  root
+                  / "engine"
+                  / "crates/p2-game/src/steam_install.rs"
+              )
+
+              if installer.exists():
+                  s = installer.read_text()
+                  s = s.replace("V10.8", "V10.9")
+                  installer.write_text(s)
+
+              # Save full source changes.
+
+              with open(
+                  logs / "monday-fix.patch", "w"
+              ) as output:
+                  subprocess.run(
+                      ["git", "diff"],
+                      cwd=root / "engine",
+                      stdout=output,
+                      check=True
+                  )
+
+              print(
+                  "MONDAY FIX AND LOGS APPLIED",
+                  flush=True
+              )
+
+          patched = False
+
+          for step in steps:
+              name = step.get("name", "Unnamed step")
+              command = step.get("run")
+
+              if not command:
+                  continue
+
+              if (
+                  "Validate Rust" in name
+                  or "Compile native" in name
+              ) and not patched:
+
+                  monday_fix()
+                  patched = True
+
+              command = command.replace(
+                  "POSTAL2-V10.8",
+                  "POSTAL2-V10.9"
+              )
+
+              command = command.replace(
+                  '"10.8"',
+                  '"10.9"'
+              )
+
+              command = command.replace(
+                  '"108"',
+                  '"109"'
+              )
+
+              cwd = root / step.get(
+                  "working-directory", "."
+              )
+
+              env = os.environ.copy()
+
+              env.update({
+                  "CARGO_PROFILE_DEV_OPT_LEVEL": "2",
+                  "CARGO_PROFILE_DEV_DEBUG": "0",
+                  "RUST_BACKTRACE": "1"
+              })
+
+              print(
+                  f"===== {name} =====",
+                  flush=True
+              )
+
+              subprocess.run(
+                  [
+                      "bash",
+                      "-e",
+                      "-o",
+                      "pipefail",
+                      "-c",
+                      command
+                  ],
+                  cwd=cwd,
+                  env=env,
+                  check=True
+              )
+
+          if not patched:
+              raise RuntimeError(
+                  "Monday patch was not applied"
+              )
+
+          ipa = root / "POSTAL2-V10.9.ipa"
+
+          if not ipa.is_file():
+              raise RuntimeError("IPA not created")
+
+          print(
+              "POSTAL 2 V10.9 BUILD SUCCESS",
+              flush=True
           )
 
-          s = s.replace(
-              'ui.add_space(8.0);',
-              'ui.add_space(2.0);'
+          print(
+              "IPA SIZE:",
+              ipa.stat().st_size
           )
-
-          s = s.replace(
-              'ui.add_space(12.0);',
-              'ui.add_space(4.0);'
-          )
-
-          s = s.replace(
-              'egui::vec2(220.0, 52.0)',
-              'egui::vec2(180.0, 30.0)'
-          )
-
-          s = s.replace(
-              '.size(28.0)',
-              '.size(18.0)'
-          )
-
-          s = s.replace(
-              'ui.button("Quit")',
-              'ui.small_button("Quit")'
-          )
-
-          p.write_text(s)
-
-          print("V10.8 SCREEN FIX APPLIED")
           PY
 
-          git diff > ../logs/ios-screen.patch
-
-      - name: Validate Rust sources
-        working-directory: engine
+      - name: Verify IPA
         run: |
-          rustfmt --edition 2024 \
-            crates/p2-game/src/mobile.rs \
-            crates/p2-game/src/steam_install.rs
-
-      - name: Compile native ARM64
-        working-directory: engine
-        run: |
-          set -o pipefail
-
-          rustup target add aarch64-apple-ios
-
-          cargo build \
-            -p p2-game \
-            --target aarch64-apple-ios \
-            --jobs 3 \
-            2>&1 | tee ../logs/build.log
-
-      - name: Create iOS application
-        run: |
-          mkdir -p Payload/Postal2.app
-
-          BIN="engine/target/aarch64-apple-ios/debug/p2-game"
-
-          test -f "$BIN"
-
-          cp "$BIN" Payload/Postal2.app/Postal2
-
-          chmod +x Payload/Postal2.app/Postal2
-
-          xcrun lipo -archs \
-            Payload/Postal2.app/Postal2
-
-          python3 <<'PY'
-          import plistlib
-
-          info = {
-              "CFBundleName": "Postal2",
-              "CFBundleDisplayName": "POSTAL 2",
-              "CFBundleIdentifier":
-                  "com.projectparadise.postal2",
-              "CFBundleExecutable": "Postal2",
-              "CFBundlePackageType": "APPL",
-              "CFBundleShortVersionString": "10.8",
-              "CFBundleVersion": "108",
-              "MinimumOSVersion": "16.0",
-              "CFBundleSupportedPlatforms": [
-                  "iPhoneOS"
-              ],
-              "UIDeviceFamily": [1],
-              "UIFileSharingEnabled": True,
-              "LSSupportsOpeningDocumentsInPlace": True,
-              "UIRequiresFullScreen": True,
-              "UILaunchScreen": {},
-              "UISupportedInterfaceOrientations": [
-                  "UIInterfaceOrientationLandscapeLeft",
-                  "UIInterfaceOrientationLandscapeRight"
-              ]
-          }
-
-          with open(
-              "Payload/Postal2.app/Info.plist", "wb"
-          ) as f:
-              plistlib.dump(info, f)
-          PY
-
-          if [ -f engine/LICENSE ]; then
-            cp engine/LICENSE \
-              Payload/Postal2.app/Engine-LICENSE.txt
-          fi
-
-          plutil -lint Payload/Postal2.app/Info.plist
-
-          zip -qry POSTAL2-V10.8.ipa Payload
-
-          ls -lh POSTAL2-V10.8.ipa
+          test -f POSTAL2-V10.9.ipa
+          unzip -tq POSTAL2-V10.9.ipa
+          ls -lh POSTAL2-V10.9.ipa
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: POSTAL2-V10.8-IPA
-          path: POSTAL2-V10.8.ipa
+          name: POSTAL2-V10.9-IPA
+          path: POSTAL2-V10.9.ipa
           compression-level: 0
 
-      - name: Upload logs
+      - name: Upload build logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: POSTAL2-V10.8-LOGS
+          name: POSTAL2-V10.9-LOGS
           path: logs/
