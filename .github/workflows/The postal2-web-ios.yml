@@ -1,5 +1,5 @@
 
-name: POSTAL 2 iOS - V10.9.2.2 INTEL METAL FIX
+name: POSTAL 2 iOS - V10.9.2.3 IPA FIX
 
 on:
   workflow_dispatch:
@@ -234,7 +234,7 @@ jobs:
 
           s = s.replace(
               "No POSTAL 2 install was found. Pick its folder with Browse.",
-              "POSTAL 2 iOS V10.9.2.2"
+              "POSTAL 2 iOS V10.9.2.3"
           )
 
           s = s.replace(
@@ -320,7 +320,7 @@ jobs:
               install_panic_hook();
 
               p2_engine::diagnostics::ios_stage(
-                  "V10.9.2.2 INTEL METAL FIX START"
+                  "V10.9.2.3 IPA FIX START"
               );
 
               p2_engine::diagnostics::ios_stage(
@@ -458,7 +458,7 @@ jobs:
               '''
           )
 
-          print("V10.9.2.2 PATCHES APPLIED")
+          print("V10.9.2.3 PATCHES APPLIED")
           PY
 
       - name: Create mobile controls
@@ -849,7 +849,7 @@ jobs:
 
       - name: Create IPA
         run: |
-          set -e
+          set -euxo pipefail
 
           mkdir -p Payload/Postal2.app
 
@@ -861,10 +861,23 @@ jobs:
 
           chmod +x Payload/Postal2.app/Postal2
 
-          xcrun lipo -archs Payload/Postal2.app/Postal2
+          APP_BIN="Payload/Postal2.app/Postal2"
 
-          xcrun lipo -verify_arch arm64 \
-            Payload/Postal2.app/Postal2
+          ARCHS="$(xcrun lipo -archs "$APP_BIN")"
+
+          echo "Executable architectures: $ARCHS"
+
+          echo "$ARCHS" > logs/architecture.txt
+
+          case " $ARCHS " in
+            *" arm64 "*)
+              echo "ARM64 VERIFIED"
+              ;;
+            *)
+              echo "ERROR: ARM64 architecture missing"
+              exit 1
+              ;;
+          esac
 
           python3 <<'PY'
           import plistlib
@@ -877,7 +890,7 @@ jobs:
               "CFBundleExecutable": "Postal2",
               "CFBundlePackageType": "APPL",
               "CFBundleShortVersionString": "10.9.2",
-              "CFBundleVersion": "10922",
+              "CFBundleVersion": "10923",
               "MinimumOSVersion": "16.0",
               "CFBundleSupportedPlatforms": [
                   "iPhoneOS"
@@ -907,22 +920,28 @@ jobs:
 
           plutil -lint Payload/Postal2.app/Info.plist
 
-          zip -qry POSTAL2-V10.9.2.2-INTEL-METAL-FIX.ipa Payload
+          zip -qry POSTAL2-V10.9.2.3-IPA-FIX.ipa Payload
 
-          unzip -tq POSTAL2-V10.9.2.2-INTEL-METAL-FIX.ipa
+          unzip -tq POSTAL2-V10.9.2.3-IPA-FIX.ipa
 
-          ls -lh POSTAL2-V10.9.2.2-INTEL-METAL-FIX.ipa
+          test -s POSTAL2-V10.9.2.3-IPA-FIX.ipa
+
+          ls -lh POSTAL2-V10.9.2.3-IPA-FIX.ipa
+
+          echo "IPA PACKAGING COMPLETED" \
+            > logs/ipa-status.txt
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: POSTAL2-V10.9.2.2-INTEL-METAL-FIX-IPA
-          path: POSTAL2-V10.9.2.2-INTEL-METAL-FIX.ipa
+          name: POSTAL2-V10.9.2.3-IPA-FIX
+          path: POSTAL2-V10.9.2.3-IPA-FIX.ipa
           compression-level: 0
+          if-no-files-found: error
 
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: POSTAL2-V10.9.2.2-LOGS
+          name: POSTAL2-V10.9.2.3-LOGS
           path: logs/
