@@ -1,12 +1,12 @@
 
-name: POSTAL 2 iOS - V10.9.1 MONDAY FIX
+name: POSTAL 2 iOS - V10.9.2 METAL FIX
 
 on:
   workflow_dispatch:
     inputs:
       engine_ref:
         description: Engine revision
-        default: main
+        default: v0.3.0
         type: string
 
 permissions:
@@ -43,7 +43,7 @@ jobs:
           rustup show
           rustup target add aarch64-apple-ios
 
-      - name: Native iOS fixes and diagnostics
+      - name: Native iOS and Metal fixes
         working-directory: engine
         run: |
           python3 <<'PY'
@@ -72,8 +72,41 @@ jobs:
 
           patch(
               main,
+              "backends: Some(Backends::METAL),",
+              '''
+              backends: Some(Backends::METAL),
+
+              disabled_features: Some(
+                  bevy::render::settings::WgpuFeatures::TEXTURE_BINDING_ARRAY
+                  | bevy::render::settings::WgpuFeatures::BUFFER_BINDING_ARRAY
+                  | bevy::render::settings::WgpuFeatures::STORAGE_RESOURCE_BINDING_ARRAY
+                  | bevy::render::settings::WgpuFeatures::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
+                  | bevy::render::settings::WgpuFeatures::PARTIALLY_BOUND_BINDING_ARRAY
+              ),
+              '''
+          )
+
+          terrain = (
+              "crates/p2-engine/src/render/terrain_material.rs"
+          )
+
+          patch(
+              terrain,
+              "(1..=MAX_LAYERS).contains(&layers) && !shader_layers",
+              '''
+              !cfg!(target_os = "ios")
+                  && (1..=MAX_LAYERS).contains(&layers)
+                  && !shader_layers
+              '''
+          )
+
+          print("METAL COMPATIBILITY PATCH APPLIED")
+          print("TERRAIN MULTIPASS ENABLED FOR IOS")
+
+          patch(
+              main,
               "mod input;",
-              "mod input;\nmod mobile;"
+              "mod input;\\nmod mobile;".replace("\\n", "\n")
           )
 
           patch(
@@ -96,6 +129,15 @@ jobs:
                   matches!(world.pointer(), Pointer::Captured)
               }) {
                   crate::mobile::draw(&ctx);
+
+                  static FIRST_GAMEPLAY_FRAME:
+                      std::sync::Once = std::sync::Once::new();
+
+                  FIRST_GAMEPLAY_FRAME.call_once(|| {
+                      p2_engine::diagnostics::ios_stage(
+                          "CAPTURED GAMEPLAY UI FRAME"
+                      );
+                  });
               }
               '''
           )
@@ -183,7 +225,7 @@ jobs:
 
           s = s.replace(
               "No POSTAL 2 install was found. Pick its folder with Browse.",
-              "POSTAL 2 iOS V10.9.1"
+              "POSTAL 2 iOS V10.9.2 METAL FIX"
           )
 
           s = s.replace(
@@ -269,7 +311,19 @@ jobs:
               install_panic_hook();
 
               p2_engine::diagnostics::ios_stage(
-                  "V10.9.1 START"
+                  "V10.9.2 METAL FIX START"
+              );
+
+              p2_engine::diagnostics::ios_stage(
+                  "METAL BACKEND REQUESTED"
+              );
+
+              p2_engine::diagnostics::ios_stage(
+                  "BINDLESS FEATURES DISABLED IN SETTINGS"
+              );
+
+              p2_engine::diagnostics::ios_stage(
+                  "TERRAIN MULTIPASS CONFIGURED"
               );
               '''
           )
@@ -353,16 +407,15 @@ jobs:
               "let mut phase = |name: &str| {",
               '''
               crate::diagnostics::ios_stage(
-                  &format!("Building map: {package}")
+                  "Building map geometry"
               );
 
               let mut phase = |name: &str| {
 
                   crate::diagnostics::ios_stage(
                       &format!(
-                          "{} completed in {} ms",
-                          name,
-                          lap.elapsed().as_millis()
+                          "Map phase: {}",
+                          name
                       )
                   );
               '''
@@ -396,7 +449,7 @@ jobs:
               '''
           )
 
-          print("IOS AND LOG PATCHES APPLIED")
+          print("V10.9.2 PATCHES APPLIED")
           PY
 
       - name: Create mobile controls
@@ -700,6 +753,37 @@ jobs:
 
           git diff > ../logs/ios.patch
 
+          cp crates/p2-game/src/mobile.rs \
+            ../logs/mobile.rs
+
+          cp crates/p2-game/src/main.rs \
+            ../logs/main.rs
+
+          cp crates/p2-engine/src/render/terrain_material.rs \
+            ../logs/terrain_material.rs
+
+      - name: Verify Metal compatibility patches
+        working-directory: engine
+        run: |
+          set -e
+
+          grep -n 'Backends::METAL' \
+            crates/p2-game/src/main.rs
+
+          grep -n 'disabled_features' \
+            crates/p2-game/src/main.rs
+
+          grep -n 'TEXTURE_BINDING_ARRAY' \
+            crates/p2-game/src/main.rs
+
+          grep -n 'cfg!(target_os = "ios")' \
+            crates/p2-engine/src/render/terrain_material.rs
+
+          git diff --check
+
+          echo "METAL PATCH CHECK PASSED" \
+            > ../logs/metal-check.txt
+
       - name: Compile optimized ARM64
         working-directory: engine
         run: |
@@ -713,6 +797,8 @@ jobs:
 
       - name: Create IPA
         run: |
+          set -e
+
           mkdir -p Payload/Postal2.app
 
           BIN="engine/target/aarch64-apple-ios/debug/p2-game"
@@ -735,8 +821,8 @@ jobs:
                   "com.projectparadise.postal2",
               "CFBundleExecutable": "Postal2",
               "CFBundlePackageType": "APPL",
-              "CFBundleShortVersionString": "10.9.1",
-              "CFBundleVersion": "1091",
+              "CFBundleShortVersionString": "10.9.2",
+              "CFBundleVersion": "1092",
               "MinimumOSVersion": "16.0",
               "CFBundleSupportedPlatforms": [
                   "iPhoneOS"
@@ -766,22 +852,22 @@ jobs:
 
           plutil -lint Payload/Postal2.app/Info.plist
 
-          zip -qry POSTAL2-V10.9.1.ipa Payload
+          zip -qry POSTAL2-V10.9.2-METAL-FIX.ipa Payload
 
-          unzip -tq POSTAL2-V10.9.1.ipa
+          unzip -tq POSTAL2-V10.9.2-METAL-FIX.ipa
 
-          ls -lh POSTAL2-V10.9.1.ipa
+          ls -lh POSTAL2-V10.9.2-METAL-FIX.ipa
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: POSTAL2-V10.9.1-IPA
-          path: POSTAL2-V10.9.1.ipa
+          name: POSTAL2-V10.9.2-METAL-FIX-IPA
+          path: POSTAL2-V10.9.2-METAL-FIX.ipa
           compression-level: 0
 
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: POSTAL2-V10.9.1-LOGS
+          name: POSTAL2-V10.9.2-LOGS
           path: logs/
