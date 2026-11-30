@@ -1,5 +1,5 @@
 
-name: POSTAL 2 iOS - V10.9.2.3 IPA FIX
+name: POSTAL 2 iOS - V10.9.2.5 UNIVERSAL TOUCH FIX
 
 on:
   workflow_dispatch:
@@ -16,43 +16,34 @@ jobs:
   build:
     runs-on: macos-15-intel
     timeout-minutes: 180
-
     env:
       IPHONEOS_DEPLOYMENT_TARGET: "16.0"
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_DEV_OPT_LEVEL: "2"
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "8"
       CARGO_TERM_COLOR: never
-
     steps:
       - name: Download engine
         env:
           ENGINE_REF: ${{ inputs.engine_ref }}
         run: |
+          set -e
           mkdir -p logs
-
-          git clone \
-            https://github.com/p2HookedDev/Postal-2-Reimplemented.git \
-            engine
-
+          git clone https://github.com/p2HookedDev/Postal-2-Reimplemented.git engine
           git -C engine checkout "$ENGINE_REF"
           git -C engine rev-parse HEAD > logs/engine.txt
 
-      - name: Prepare Intel to ARM64
+      - name: Prepare ARM64
         working-directory: engine
         run: |
           uname -m
           xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-path
-
           rustup show
           rustup target add aarch64-apple-ios
-
           rustc --version
           cargo --version
-
           df -h
 
-      - name: Native iOS and Metal fixes
+      - name: Apply native iOS, Metal and input fixes
         working-directory: engine
         run: |
           python3 <<'PY'
@@ -62,29 +53,15 @@ jobs:
           def patch(path, old, new):
               p = Path(path)
               s = p.read_text()
-
               if old not in s:
-                  raise RuntimeError(
-                      f"Patch missing: {path}: {old}"
-                  )
-
+                  raise RuntimeError(f'Patch missing: {path}: {old}')
               p.write_text(s.replace(old, new, 1))
-              print("Patched:", path)
+              print('Patched:', path)
 
-          main = "crates/p2-game/src/main.rs"
-
-          patch(
-              main,
-              "Backends::VULKAN",
-              "Backends::METAL"
-          )
-
-          patch(
-              main,
-              "backends: Some(Backends::METAL),",
-              '''
+          main = 'crates/p2-game/src/main.rs'
+          patch(main, 'Backends::VULKAN', 'Backends::METAL')
+          patch(main, 'backends: Some(Backends::METAL),', '''
               backends: Some(Backends::METAL),
-
               disabled_features: Some(
                   bevy::render::settings::WgpuFeatures::TEXTURE_BINDING_ARRAY
                   | bevy::render::settings::WgpuFeatures::BUFFER_BINDING_ARRAY
@@ -92,376 +69,238 @@ jobs:
                   | bevy::render::settings::WgpuFeatures::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
                   | bevy::render::settings::WgpuFeatures::PARTIALLY_BOUND_BINDING_ARRAY
               ),
-              '''
-          )
-
-          terrain = (
-              "crates/p2-engine/src/render/terrain_material.rs"
-          )
-
-          patch(
-              terrain,
-              "(1..=MAX_LAYERS).contains(&layers) && !shader_layers",
-              '''
-              !cfg!(target_os = "ios")
-                  && (1..=MAX_LAYERS).contains(&layers)
-                  && !shader_layers
-              '''
-          )
-
-          print("METAL COMPATIBILITY PATCH APPLIED")
-          print("TERRAIN MULTIPASS ENABLED FOR IOS")
-
-          patch(
-              main,
-              "mod input;",
-              "mod input;\nmod mobile;"
-          )
-
-          patch(
-              main,
-              "if cursor.visible != visible",
-              '''
+          ''')
+          terrain = 'crates/p2-engine/src/render/terrain_material.rs'
+          patch(terrain, '(1..=MAX_LAYERS).contains(&layers) && !shader_layers',
+                '!cfg!(target_os = "ios") && (1..=MAX_LAYERS).contains(&layers) && !shader_layers')
+          patch(main, 'mod input;', 'mod input;\nmod mobile;')
+          patch(main, 'if cursor.visible != visible', '''
               let grab_mode = CursorGrabMode::None;
-
               if cursor.visible != visible
-              '''
-          )
-
-          patch(
-              main,
-              "session.frame(&ctx, rect, &mut contexts, &mut t);",
-              '''
+          ''')
+          patch(main, 'session.frame(&ctx, rect, &mut contexts, &mut t);', '''
               session.frame(&ctx, rect, &mut contexts, &mut t);
-
-              if t.play.world().is_some_and(|world| {
-                  matches!(world.pointer(), Pointer::Captured)
-              }) {
-                  crate::mobile::draw(&ctx);
-
-                  static FIRST_GAMEPLAY_FRAME:
-                      std::sync::Once = std::sync::Once::new();
-
-                  FIRST_GAMEPLAY_FRAME.call_once(|| {
-                      p2_engine::diagnostics::ios_stage(
-                          "CAPTURED GAMEPLAY UI FRAME"
-                      );
-                  });
+              if let Some(world) = t.play.world() {
+                  let captured = matches!(world.pointer(), Pointer::Captured);
+                  crate::mobile::draw(&ctx, captured);
+                  if captured {
+                      static FIRST: std::sync::Once = std::sync::Once::new();
+                      FIRST.call_once(|| p2_engine::diagnostics::ios_stage("CAPTURED GAMEPLAY UI FRAME"));
+                  }
               }
-              '''
-          )
+          ''')
 
-          p = Path("crates/p2-engine/Cargo.toml")
+          # Set the VM cursor BEFORE dispatching button events, not after.
+          sim = Path('crates/p2-engine/src/play/vm_thread/run.rs')
+          s = sim.read_text()
+          # Use the actual source indentation, not heredoc indentation.
+          cursor = '        if let Some([x, y]) = job.cursor {\n            self.vm.set_mouse_position(x, y);\n        }'
+          assert s.count(cursor) == 1, 'VM cursor block missing or ambiguous'
+          s = s.replace(cursor, '', 1)
+          anchor = '        if playing && let Err(error) = job.key_events.iter()'
+          assert s.count(anchor) == 1, 'VM input anchor missing'
+          s = s.replace(anchor, cursor + '\n' + anchor, 1)
+          sim.write_text(s)
+          print('VM CURSOR BEFORE KEY EVENTS')
+
+          p = Path('crates/p2-engine/Cargo.toml')
           s = p.read_text()
-
-          assert "rfd.workspace = true" in s
-
-          s = s.replace("rfd.workspace = true", "")
-
-          s += """
-          [target.'cfg(not(target_os = "ios"))'.dependencies]
-          rfd.workspace = true
-          """
-
+          assert 'rfd.workspace = true' in s
+          s = s.replace('rfd.workspace = true', '')
+          s += '\n[target.\'cfg(not(target_os = "ios"))\'.dependencies]\nrfd.workspace = true\n'
           p.write_text(s)
-
-          p = Path(
-              "crates/p2-engine/src/game_dir_form.rs"
-          )
-
-          s = p.read_text()
-
-          s, n = re.subn(
-              r'(?m)^([ \t]*)(if ui\.button\("Browse"\))',
-              r'\1#[cfg(not(target_os = "ios"))]\n\1\2',
-              s
-          )
-
-          assert n == 1, "Browse patch missing"
+          p = Path('crates/p2-engine/src/game_dir_form.rs')
+          s, n = re.subn(r'(?m)^([ \t]*)(if ui\.button\("Browse"\))',
+                        r'\1#[cfg(not(target_os = "ios"))]\n\1\2', p.read_text())
+          assert n == 1
           p.write_text(s)
-
-          patch(
-              "crates/p2-engine/src/game_dir.rs",
-              "pub fn known_game_dir() -> Option<PathBuf> {",
-              '''
+          patch('crates/p2-engine/src/game_dir.rs', 'pub fn known_game_dir() -> Option<PathBuf> {', '''
               pub fn known_game_dir() -> Option<PathBuf> {
-                  if let Some(home) =
-                      std::env::var_os("HOME")
-                  {
-                      let path = PathBuf::from(home)
-                          .join("Documents")
-                          .join("GameData");
-
+                  if let Some(home) = std::env::var_os("HOME") {
+                      let documents = PathBuf::from(home).join("Documents");
+                      let path = documents.join("GameData");
                       let system = path.join("System");
-
-                      for (source, target) in [
-                          ("Default.ini", "Postal2.ini"),
-                          ("DefUser.ini", "User.ini"),
-                      ] {
-                          if !system.join(target).exists()
-                              && system.join(source).exists()
-                          {
-                              let _ = std::fs::copy(
-                                  system.join(source),
-                                  system.join(target)
-                              );
+                      for (source, target) in [("Default.ini", "Postal2.ini"), ("DefUser.ini", "User.ini")] {
+                          if !system.join(target).exists() && system.join(source).exists() {
+                              let _ = std::fs::copy(system.join(source), system.join(target));
                           }
                       }
-
                       if is_game_dir(&path) {
+                          if let Err(error) = import_russian(&documents, &path) {
+                              crate::diagnostics::ios_stage(&format!("RUSSIAN IMPORT ERROR: {error}"));
+                          }
                           return Some(path);
                       }
                   }
-              '''
-          )
-
-          launcher = "crates/p2-game/src/launcher.rs"
-
-          patch(
-              launcher,
-              ".anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])",
-              '''
+          ''')
+          launcher = 'crates/p2-game/src/launcher.rs'
+          patch(launcher, '.anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])', '''
               .fixed_pos(egui::pos2(24.0, 8.0))
-              .default_width(270.0)
-              .max_width(300.0)
-              .max_height(300.0)
-              .vscroll(true)
-              '''
-          )
-
+              .default_width(270.0).max_width(300.0).max_height(300.0).vscroll(true)
+          ''')
           p = Path(launcher)
-          s = p.read_text()
-
-          s = s.replace(
-              "No POSTAL 2 install was found. Pick its folder with Browse.",
-              "POSTAL 2 iOS V10.9.2.3"
-          )
-
-          s = s.replace(
-              'ui.label("Game folder:");',
-              'ui.label("Imported game files:");'
-          )
-
-          s = s.replace(
-              'egui::vec2(220.0, 52.0)',
-              'egui::vec2(180.0, 32.0)'
-          )
-
-          s = s.replace(
-              ".size(28.0)",
-              ".size(18.0)"
-          )
-
+          s = p.read_text().replace('No POSTAL 2 install was found. Pick its folder with Browse.', 'POSTAL 2 iOS V10.9.2.5')
+          s = s.replace('ui.label("Game folder:");', 'ui.label("Imported game files:");')
+          s = s.replace('egui::vec2(220.0, 52.0)', 'egui::vec2(180.0, 32.0)').replace('.size(28.0)', '.size(18.0)')
           p.write_text(s)
 
-          diagnostics = (
-              "crates/p2-engine/src/diagnostics.rs"
-          )
-
-          patch(
-              diagnostics,
-              "fn file_path() -> Option<PathBuf> {",
-              r'''
+          diagnostics = 'crates/p2-engine/src/diagnostics.rs'
+          patch(diagnostics, 'fn file_path() -> Option<PathBuf> {', r'''
               pub fn ios_stage(message: &str) {
-                  if let Some(home) =
-                      std::env::var_os("HOME")
-                  {
-                      let dir = PathBuf::from(home)
-                          .join("Documents");
-
+                  if let Some(home) = std::env::var_os("HOME") {
+                      let dir = PathBuf::from(home).join("Documents");
                       let _ = std::fs::create_dir_all(&dir);
-
-                      if let Ok(mut file) =
-                          std::fs::OpenOptions::new()
-                              .create(true)
-                              .append(true)
-                              .open(dir.join("loading.log"))
-                      {
+                      if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("loading.log")) {
                           use std::io::Write;
-
-                          let elapsed = STARTED
-                              .get_or_init(Instant::now)
-                              .elapsed()
-                              .as_secs_f64();
-
-                          let _ = writeln!(
-                              file,
-                              "{elapsed:.3} | {message}"
-                          );
-
+                          let elapsed = STARTED.get_or_init(Instant::now).elapsed().as_secs_f64();
+                          let _ = writeln!(file, "{elapsed:.3} | {message}");
                           let _ = file.flush();
                       }
                   }
               }
-
               fn file_path() -> Option<PathBuf> {
                   #[cfg(target_os = "ios")]
                   {
-                      if let Some(home) =
-                          std::env::var_os("HOME")
-                      {
-                          let dir = PathBuf::from(home)
-                              .join("Documents");
-
+                      if let Some(home) = std::env::var_os("HOME") {
+                          let dir = PathBuf::from(home).join("Documents");
                           let _ = std::fs::create_dir_all(&dir);
-
-                          return Some(
-                              dir.join("diagnostics.txt")
-                          );
+                          return Some(dir.join("diagnostics.txt"));
                       }
                   }
-              '''
-          )
-
-          patch(
-              main,
-              "    install_panic_hook();",
-              '''
+          ''')
+          patch(main, '    install_panic_hook();', '''
               install_panic_hook();
-
-              p2_engine::diagnostics::ios_stage(
-                  "V10.9.2.3 IPA FIX START"
-              );
-
-              p2_engine::diagnostics::ios_stage(
-                  "METAL BACKEND REQUESTED"
-              );
-
-              p2_engine::diagnostics::ios_stage(
-                  "BINDLESS FEATURES DISABLED IN SETTINGS"
-              );
-
-              p2_engine::diagnostics::ios_stage(
-                  "TERRAIN MULTIPASS CONFIGURED"
-              );
-              '''
-          )
-
-          maps = "crates/p2-engine/src/map/mod.rs"
-
-          patch(
-              maps,
-              "    progress.set(0.5);",
-              '''
-              crate::diagnostics::ios_stage(
-                  "Starting UnrealScript VM"
-              );
-
-              progress.set(0.5);
-              '''
-          )
-
-          patch(
-              maps,
-              "    progress.set(0.8);",
-              '''
-              crate::diagnostics::ios_stage(
-                  "BeginPlay finished"
-              );
-
-              progress.set(0.8);
-              '''
-          )
-
-          patch(
-              maps,
-              "    vm.prewarm();",
-              '''
-              crate::diagnostics::ios_stage(
-                  "VM prewarm started"
-              );
-
+              p2_engine::diagnostics::ios_stage("V10.9.2.5 UNIVERSAL TOUCH START");
+              p2_engine::diagnostics::ios_stage("METAL AND TERRAIN MULTIPASS CONFIGURED");
+          ''')
+          maps = 'crates/p2-engine/src/map/mod.rs'
+          for value, message in [('0.5', 'Starting UnrealScript VM'), ('0.8', 'BeginPlay finished'), ('0.9', 'VM ready. Building 3D scene')]:
+              needle = f'progress.set({value});'
+              patch(maps, needle, f'crate::diagnostics::ios_stage("{message}");\n    {needle}')
+          patch(maps, '    vm.prewarm();', '''
+              crate::diagnostics::ios_stage("VM prewarm started");
               vm.prewarm();
-
-              crate::diagnostics::ios_stage(
-                  "VM prewarm completed"
-              );
-              '''
-          )
-
-          patch(
-              maps,
-              "    progress.set(0.9);",
-              '''
-              crate::diagnostics::ios_stage(
-                  "VM ready. Building 3D scene"
-              );
-
-              progress.set(0.9);
-              '''
-          )
-
-          patch(
-              maps,
-              "        let shown = self.show_scene(prepared, t);",
-              '''
-              crate::diagnostics::ios_stage(
-                  "Presenting 3D scene"
-              );
-
+              crate::diagnostics::ios_stage("VM prewarm completed");
+          ''')
+          patch(maps, '        let shown = self.show_scene(prepared, t);', '''
+              crate::diagnostics::ios_stage("Presenting 3D scene");
               let shown = self.show_scene(prepared, t);
-
-              crate::diagnostics::ios_stage(
-                  "Scene presentation returned"
-              );
-              '''
-          )
-
-          scene = (
-              "crates/p2-engine/src/map/scene.rs"
-          )
-
-          patch(
-              scene,
-              "let mut phase = |name: &str| {",
-              '''
-              crate::diagnostics::ios_stage(
-                  "Building map geometry"
-              );
-
+              crate::diagnostics::ios_stage("Scene presentation returned");
+          ''')
+          patch('crates/p2-engine/src/map/scene.rs', 'let mut phase = |name: &str| {', '''
+              crate::diagnostics::ios_stage("Building map geometry");
               let mut phase = |name: &str| {
-
-                  crate::diagnostics::ios_stage(
-                      &format!(
-                          "Map phase: {}",
-                          name
-                      )
-                  );
-              '''
-          )
-
-          load = "crates/p2-engine/src/map/load.rs"
-
-          patch(
-              load,
-              "    match session.begin_load(&package, url, &mut t) {",
-              '''
-              crate::diagnostics::ios_stage(
-                  &format!("Loading level: {package}")
-              );
-
+                  crate::diagnostics::ios_stage(&format!("Map phase: {name}"));
+          ''')
+          load = 'crates/p2-engine/src/map/load.rs'
+          patch(load, '    match session.begin_load(&package, url, &mut t) {', '''
+              crate::diagnostics::ios_stage(&format!("Loading level: {package}"));
               match session.begin_load(&package, url, &mut t) {
-              '''
-          )
-
-          patch(
-              load,
-              "Some(Ok(_)) => next.set(MapState::Shown),",
-              '''
+          ''')
+          patch(load, 'Some(Ok(_)) => next.set(MapState::Shown),', '''
               Some(Ok(_)) => {
-                  crate::diagnostics::ios_stage(
-                      "LEVEL LOADED SUCCESSFULLY"
-                  );
-
+                  crate::diagnostics::ios_stage("LEVEL LOADED SUCCESSFULLY");
                   next.set(MapState::Shown);
               },
-              '''
-          )
+          ''')
 
-          print("V10.9.2.3 PATCHES APPLIED")
+          # Read BOM-marked UTF-16 localization files correctly as well as UTF-8.
+          patch('crates/p2-package/src/ini.rs',
+                'Ok(Self::parse(&String::from_utf8_lossy(&std::fs::read(path)?)))',
+                'Ok(Self::from_bytes(&std::fs::read(path)?))')
+          patch(maps, 'for (name, ini) in configs {\n                vm.add_config(name, ini);', '''
+              for (name, mut ini) in configs {
+                  if name.eq_ignore_ascii_case("System") || name.eq_ignore_ascii_case("Settings") {
+                      if let Some(home) = std::env::var_os("HOME") {
+                          let file = std::path::PathBuf::from(home).join("Documents").join("russian-language.txt");
+                          if let Ok(language) = std::fs::read_to_string(file) {
+                              let language = language.trim();
+                              if matches!(language, "int" | "rus" | "rut") {
+                                  ini.set("Engine.Engine", "Language", language);
+                              }
+                          }
+                      }
+                  }
+                  vm.add_config(name, ini);
+          ''')
+          print('NATIVE IOS PATCHES APPLIED')
           PY
 
-      - name: Create mobile controls
+      - name: Add optional Russian localization importer
+        working-directory: engine
+        run: |
+          cat >> crates/p2-engine/src/game_dir.rs <<'EOF'
+
+          fn import_russian(documents: &Path, game: &Path) -> std::io::Result<()> {
+              use std::fs;
+              let source = documents.join("Russian");
+              let marker = documents.join("russian-import-v1.done");
+              if !source.is_dir() || marker.exists() { return Ok(()); }
+              let backup = documents.join("RussianBackup");
+              let mut total = 0usize;
+              let mut language = None;
+              for folder in ["System", "Sounds", "Textures"] {
+                  let from = source.join(folder);
+                  let to = game.join(folder);
+                  if !from.is_dir() { continue; }
+                  fs::create_dir_all(&to)?;
+                  for entry in fs::read_dir(&from)? {
+                      let entry = entry?;
+                      if !entry.file_type()?.is_file() { continue; }
+                      let file = entry.path();
+                      let ext = file.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
+                      let name = entry.file_name();
+                      let lower = name.to_string_lossy().to_ascii_lowercase();
+                      let allowed = match folder {
+                          "System" => matches!(ext.as_str(), "int" | "rus" | "rut") || lower == "subtitles.ini",
+                          "Sounds" => ext == "uax",
+                          "Textures" => ext == "utx",
+                          _ => false,
+                      };
+                      if !allowed { continue; }
+                      if folder == "System" {
+                          match ext.as_str() {
+                              "rus" => language = Some("rus"),
+                              "rut" if language != Some("rus") => language = Some("rut"),
+                              "int" if language.is_none() => language = Some("int"),
+                              _ => (),
+                          }
+                      }
+                      let mut target = to.join(&name);
+                      for existing in fs::read_dir(&to)? {
+                          let existing = existing?;
+                          if existing.file_name().to_string_lossy().eq_ignore_ascii_case(&lower) {
+                              target = existing.path();
+                              break;
+                          }
+                      }
+                      if target.exists() {
+                          let old = backup.join(folder).join(target.file_name().unwrap_or(name.as_os_str()));
+                          if !old.exists() {
+                              fs::create_dir_all(backup.join(folder))?;
+                              fs::copy(&target, old)?;
+                          }
+                      }
+                      let temp = to.join(format!(".{lower}.import"));
+                      fs::copy(&file, &temp)?;
+                      fs::rename(&temp, &target)?;
+                      total += 1;
+                      crate::diagnostics::ios_stage(&format!("RUSSIAN IMPORT: {folder}/{lower}"));
+                  }
+              }
+              if total > 0 {
+                  if let Some(language) = language {
+                      let file = documents.join("russian-language.txt");
+                      if !file.exists() { fs::write(file, language)?; }
+                  }
+                  fs::write(marker, format!("Imported {total} files"))?;
+              }
+              crate::diagnostics::ios_stage(&format!("RUSSIAN IMPORT COMPLETED: {total}"));
+              Ok(())
+          }
+          EOF
+
+      - name: Create universal mobile controls
         working-directory: engine
         run: |
           cat > crates/p2-game/src/mobile.rs <<'EOF'
@@ -475,6 +314,10 @@ jobs:
           pub struct MobileState {
               previous: HashSet<&'static str>,
               positions: HashMap<u64, Vec2>,
+              blocked: HashSet<u64>,
+              mode: Option<bool>,
+              menu_cursor: Option<[f32; 2]>,
+              menu_finger: Option<u64>,
           }
 
           const BUTTONS: &[(&str, &str, f32, f32)] = &[
@@ -493,198 +336,135 @@ jobs:
               ("ITEM -", "LeftBracket", 0.37, 0.87),
               ("ITEM +", "RightBracket", 0.46, 0.87),
               ("NEXT", "MouseWheelUp", 0.67, 0.87),
+              ("SPACE", "Space", 0.55, 0.13),
           ];
 
-          pub fn update(
-              touches: &Touches,
-              size: Vec2,
-              captured: bool,
-              state: &mut MobileState,
-              input: &mut PlayerInput,
-          ) {
-              if size.x <= 0.0 || size.y <= 0.0 {
-                  return;
-              }
-
-              let mut active = HashSet::new();
-              let mut positions = HashMap::new();
-
+          pub fn update(touches: &Touches, size: Vec2, captured: bool, state: &mut MobileState, input: &mut PlayerInput) {
+              if size.x <= 0.0 || size.y <= 0.0 { return; }
               let radius = size.y * 0.065;
               let jr = size.y * 0.16;
-
-              let joy = Vec2::new(
-                  size.x * 0.16,
-                  size.y * 0.72
-              );
+              let joy = Vec2::new(size.x * 0.16, size.y * 0.72);
+              let space = Vec2::new(size.x * 0.55, size.y * 0.13);
+              let current: HashSet<u64> = touches.iter().map(|t| t.id()).collect();
+              if state.mode != Some(captured) {
+                  if state.mode.is_some() {
+                      for &key in &state.previous { input.key_events.push((key, false)); }
+                      state.previous.clear();
+                      state.blocked.extend(state.positions.keys().filter(|id| current.contains(*id)).copied());
+                      state.positions.clear();
+                      state.menu_finger = None;
+                      state.menu_cursor = None;
+                      p2_engine::diagnostics::ios_stage(if captured { "TOUCH MODE: GAMEPLAY" } else { "TOUCH MODE: MENU" });
+                  }
+                  state.mode = Some(captured);
+              }
+              let mut active = HashSet::new();
+              let mut positions = HashMap::new();
+              let mut pulse_space = false;
 
               if captured {
-                  for touch in touches.iter() {
+                  for touch in touches.iter().filter(|t| !state.blocked.contains(&t.id())) {
                       let pos = touch.position();
                       let start = touch.start_position();
-
                       positions.insert(touch.id(), pos);
-
                       let mut used = false;
-
                       for &(_, key, x, y) in BUTTONS {
-                          let center = Vec2::new(
-                              size.x * x,
-                              size.y * y
-                          );
-
+                          let center = Vec2::new(size.x * x, size.y * y);
                           if start.distance(center) <= radius {
-                              if pos.distance(center)
-                                  <= radius * 1.5
-                              {
-                                  active.insert(key);
-                              }
-
+                              if pos.distance(center) <= radius * 1.5 { active.insert(key); }
                               used = true;
                               break;
                           }
                       }
-
-                      if used {
-                          continue;
-                      }
-
+                      if used { continue; }
                       if start.distance(joy) <= jr * 1.25 {
                           let offset = pos - joy;
                           let dead = jr * 0.18;
-
-                          if offset.y < -dead {
-                              active.insert("W");
-                          }
-
-                          if offset.y > dead {
-                              active.insert("S");
-                          }
-
-                          if offset.x < -dead {
-                              active.insert("A");
-                          }
-
-                          if offset.x > dead {
-                              active.insert("D");
-                          }
-
+                          if offset.y < -dead { active.insert("W"); }
+                          if offset.y > dead { active.insert("S"); }
+                          if offset.x < -dead { active.insert("A"); }
+                          if offset.x > dead { active.insert("D"); }
                           continue;
                       }
-
                       if start.x > size.x * 0.32 {
-                          if let Some(old) =
-                              state.positions.get(&touch.id())
-                          {
+                          if let Some(old) = state.positions.get(&touch.id()) {
                               let delta = pos - *old;
-
                               input.mouse[0] += delta.x * 1.8;
                               input.mouse[1] -= delta.y * 1.8;
                           }
                       }
                   }
               } else {
-                  if let Some(touch) =
-                      touches.iter().min_by_key(|t| t.id())
-                  {
-                      let pos = touch.position();
-
-                      input.cursor = Some(pos.to_array());
-                      active.insert("LeftMouse");
-
-                      positions.insert(touch.id(), pos);
-                  } else if let Some(touch) =
-                      touches.iter_just_released().next()
-                  {
-                      input.cursor = Some(
-                          touch.position().to_array()
-                      );
-
-                      if !state.previous.contains("LeftMouse") {
-                          input.key_events.extend([
-                              ("LeftMouse", true),
-                              ("LeftMouse", false),
-                          ]);
+                  // Keep the same finger until release. Do not turn SPACE into a mouse click.
+                  for touch in touches.iter().filter(|t| !state.blocked.contains(&t.id())) {
+                      positions.insert(touch.id(), touch.position());
+                      if touch.start_position().distance(space) <= radius { active.insert("Space"); }
+                  }
+                  let released = state.menu_finger.and_then(|id| touches.iter_just_released().find(|t| t.id() == id));
+                  if let Some(touch) = released {
+                      state.menu_cursor = Some(touch.position().to_array());
+                      state.menu_finger = None;
+                  } else {
+                      let finger = state.menu_finger.and_then(|id| touches.iter().find(|t| t.id() == id));
+                      let touch = finger.or_else(|| touches.iter().filter(|t| {
+                          !state.blocked.contains(&t.id()) && t.start_position().distance(space) > radius
+                      }).min_by_key(|t| t.id()));
+                      if let Some(touch) = touch {
+                          state.menu_finger = Some(touch.id());
+                          state.menu_cursor = Some(touch.position().to_array());
+                          active.insert("LeftMouse");
+                      } else {
+                          state.menu_finger = None;
+                          if !state.previous.contains("LeftMouse") {
+                              if let Some(touch) = touches.iter_just_released().find(|t| {
+                                  !state.blocked.contains(&t.id()) && t.start_position().distance(space) > radius
+                              }) {
+                                  state.menu_cursor = Some(touch.position().to_array());
+                                  input.key_events.extend([("LeftMouse", true), ("LeftMouse", false)]);
+                              }
+                          }
                       }
                   }
+                  // Preserve the last cursor through release and idle frames.
+                  if let Some(cursor) = state.menu_cursor { input.cursor = Some(cursor); }
+                  input.mouse = [0.0, 0.0];
               }
-
-              for &key in active.difference(&state.previous) {
-                  input.key_events.push((key, true));
+              for touch in touches.iter_just_released() {
+                  if !state.blocked.contains(&touch.id()) && touch.start_position().distance(space) <= radius {
+                      pulse_space = true;
+                  }
               }
-
-              for &key in state.previous.difference(&active) {
-                  input.key_events.push((key, false));
+              if pulse_space && !state.previous.contains("Space") && !active.contains("Space") {
+                  input.key_events.extend([("Space", true), ("Space", false)]);
               }
-
+              for &key in active.difference(&state.previous) { input.key_events.push((key, true)); }
+              for &key in state.previous.difference(&active) { input.key_events.push((key, false)); }
               input.held.extend(active.iter().copied());
-
               state.previous = active;
               state.positions = positions;
+              state.blocked.retain(|id| current.contains(id));
           }
 
-          pub fn draw(ctx: &egui::Context) {
+          pub fn draw(ctx: &egui::Context, captured: bool) {
               let rect = ctx.viewport_rect();
-
               let w = rect.width();
               let h = rect.height();
-
-              let painter = ctx.layer_painter(
-                  egui::LayerId::new(
-                      egui::Order::Foreground,
-                      egui::Id::new("mobile_controls")
-                  )
-              );
-
-              let fill =
-                  egui::Color32::from_black_alpha(95);
-
-              let border = egui::Stroke::new(
-                  1.3,
-                  egui::Color32::from_white_alpha(170)
-              );
-
-              let joy = egui::pos2(
-                  rect.left() + w * 0.16,
-                  rect.top() + h * 0.72
-              );
-
-              painter.circle_filled(
-                  joy, h * 0.16, fill
-              );
-
-              painter.circle_stroke(
-                  joy, h * 0.16, border
-              );
-
-              painter.circle_filled(
-                  joy,
-                  h * 0.06,
-                  egui::Color32::from_white_alpha(100)
-              );
-
+              let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("mobile_controls")));
+              let fill = egui::Color32::from_black_alpha(95);
+              let border = egui::Stroke::new(1.3, egui::Color32::from_white_alpha(170));
+              if captured {
+                  let joy = egui::pos2(rect.left() + w * 0.16, rect.top() + h * 0.72);
+                  painter.circle_filled(joy, h * 0.16, fill);
+                  painter.circle_stroke(joy, h * 0.16, border);
+                  painter.circle_filled(joy, h * 0.06, egui::Color32::from_white_alpha(100));
+              }
               for &(label, _, x, y) in BUTTONS {
-                  let center = egui::pos2(
-                      rect.left() + w * x,
-                      rect.top() + h * y
-                  );
-
-                  painter.circle_filled(
-                      center, h * 0.065, fill
-                  );
-
-                  painter.circle_stroke(
-                      center, h * 0.065, border
-                  );
-
-                  painter.text(
-                      center,
-                      egui::Align2::CENTER_CENTER,
-                      label,
-                      egui::FontId::proportional(
-                          (h * 0.028).clamp(8.0, 13.0)
-                      ),
-                      egui::Color32::WHITE
-                  );
+                  if !captured && label != "SPACE" { continue; }
+                  let center = egui::pos2(rect.left() + w * x, rect.top() + h * y);
+                  painter.circle_filled(center, h * 0.065, fill);
+                  painter.circle_stroke(center, h * 0.065, border);
+                  painter.text(center, egui::Align2::CENTER_CENTER, label,
+                      egui::FontId::proportional((h * 0.028).clamp(8.0, 13.0)), egui::Color32::WHITE);
               }
           }
           EOF
@@ -695,247 +475,106 @@ jobs:
           python3 <<'PY'
           from pathlib import Path
           import re
-
-          p = Path("crates/p2-game/src/input.rs")
+          p = Path('crates/p2-game/src/input.rs')
           s = p.read_text()
-
-          needle = "mut input: ResMut<PlayerInput>,"
-
+          needle = 'mut input: ResMut<PlayerInput>,'
           assert needle in s
-
-          s = s.replace(
-              needle,
-              needle + '''
+          s = s.replace(needle, needle + '''
               touches: Res<bevy::input::touch::Touches>,
-
               play: Res<p2_engine::play::Play>,
-
-              mut mobile_state:
-                  bevy::ecs::prelude::Local<
-                      crate::mobile::MobileState
-                  >,
-              ''',
-              1
-          )
-
+              mut mobile_state: bevy::ecs::prelude::Local<crate::mobile::MobileState>,
+          ''', 1)
           mobile = '''
-              {
-                  let captured = play.world()
-                      .is_some_and(|world| {
-                          matches!(
-                              world.pointer(),
-                              p2_engine::play::Pointer::Captured
-                          )
-                      });
-
-                  crate::mobile::update(
-                      &touches,
-                      bevy::math::Vec2::new(
-                          window.width(),
-                          window.height()
-                      ),
-                      captured,
-                      &mut mobile_state,
-                      &mut input,
-                  );
-              }
+              let captured = play.world().is_some_and(|world| matches!(world.pointer(), p2_engine::play::Pointer::Captured));
+              crate::mobile::update(&touches, bevy::math::Vec2::new(window.width(), window.height()), captured, &mut mobile_state, &mut input);
           '''
-
-          pattern = (
-              r'(?m)^[ \t]*input\.mouse'
-              r'\s*=.*?;[ \t]*$'
-          )
-
-          s, count = re.subn(
-              pattern,
-              lambda m: m.group(0) + "\n" + mobile,
-              s,
-              count=1
-          )
-
-          assert count == 1, "Mobile input anchor missing"
-
+          s, n = re.subn(r'(?m)^[ \t]*input\.mouse\s*=.*?;[ \t]*$', lambda m: m.group(0) + '\n' + mobile, s, count=1)
+          assert n == 1
           p.write_text(s)
-
-          print("MOBILE INPUT CONNECTED")
           PY
 
-      - name: Fix trailing whitespace
-        working-directory: engine
-        run: |
-          python3 <<'PY'
-          from pathlib import Path
-          import subprocess
-
-          changed = subprocess.check_output(
-              ["git", "diff", "--name-only", "-z"]
-          ).decode().split("\0")
-
-          changed.append(
-              "crates/p2-game/src/mobile.rs"
-          )
-
-          for name in changed:
-              if not name:
-                  continue
-
-              p = Path(name)
-
-              if not p.is_file():
-                  continue
-
-              if p.suffix not in (".rs", ".toml"):
-                  continue
-
-              original = p.read_text()
-
-              cleaned = "\n".join(
-                  line.rstrip(" \t")
-                  for line in original.splitlines()
-              ).rstrip("\n") + "\n"
-
-              if original != cleaned:
-                  p.write_text(cleaned)
-                  print("Cleaned:", p)
-
-          print("WHITESPACE FIX COMPLETED")
-          PY
-
-          git diff > ../logs/ios.patch
-
-          cp crates/p2-game/src/mobile.rs \
-            ../logs/mobile.rs
-
-          cp crates/p2-game/src/main.rs \
-            ../logs/main.rs
-
-          cp crates/p2-engine/src/render/terrain_material.rs \
-            ../logs/terrain_material.rs
-
-      - name: Verify Metal compatibility patches
+      - name: Clean and verify source patches
         working-directory: engine
         run: |
           set -e
-
-          grep -n 'Backends::METAL' \
-            crates/p2-game/src/main.rs
-
-          grep -n 'disabled_features' \
-            crates/p2-game/src/main.rs
-
-          grep -n 'TEXTURE_BINDING_ARRAY' \
-            crates/p2-game/src/main.rs
-
-          grep -n 'cfg!(target_os = "ios")' \
-            crates/p2-engine/src/render/terrain_material.rs
-
+          python3 <<'PY'
+          from pathlib import Path
+          import subprocess
+          names = subprocess.check_output(['git','diff','--name-only','-z']).decode().split('\0')
+          names.append('crates/p2-game/src/mobile.rs')
+          for name in names:
+              if not name: continue
+              p = Path(name)
+              if p.is_file() and p.suffix in ('.rs','.toml'):
+                  s = p.read_text()
+                  p.write_text('\n'.join(line.rstrip(' \t') for line in s.splitlines()).rstrip('\n') + '\n')
+          PY
+          grep -n 'Backends::METAL' crates/p2-game/src/main.rs
+          grep -n 'TEXTURE_BINDING_ARRAY' crates/p2-game/src/main.rs
+          grep -n 'cfg!(target_os = "ios")' crates/p2-engine/src/render/terrain_material.rs
+          grep -n '"SPACE"' crates/p2-game/src/mobile.rs
           git diff --check
+          git diff > ../logs/ios.patch
+          cp crates/p2-game/src/mobile.rs ../logs/mobile.rs
+          cp crates/p2-engine/src/play/vm_thread/run.rs ../logs/vm-run.rs
+          cp crates/p2-engine/src/game_dir.rs ../logs/game_dir.rs
 
-          echo "METAL PATCH CHECK PASSED" \
-            > ../logs/metal-check.txt
-
-      - name: Compile optimized ARM64 on Intel
+      - name: Compile ARM64 RELEASE
         working-directory: engine
         run: |
           set -o pipefail
-
           export SDKROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
-
-          cargo build \
-            -p p2-game \
-            --target aarch64-apple-ios \
-            --jobs 3 \
-            2>&1 | tee ../logs/build.log
+          cargo build -p p2-game --target aarch64-apple-ios --release --jobs 3 2>&1 | tee ../logs/build.log
 
       - name: Create IPA
         run: |
           set -euxo pipefail
-
-          mkdir -p Payload/Postal2.app
-
-          BIN="engine/target/aarch64-apple-ios/debug/p2-game"
-
+          APP=Payload/Postal2.app
+          mkdir -p "$APP"
+          BIN=engine/target/aarch64-apple-ios/release/p2-game
           test -f "$BIN"
-
-          cp "$BIN" Payload/Postal2.app/Postal2
-
-          chmod +x Payload/Postal2.app/Postal2
-
-          APP_BIN="Payload/Postal2.app/Postal2"
-
-          ARCHS="$(xcrun lipo -archs "$APP_BIN")"
-
-          echo "Executable architectures: $ARCHS"
-
+          cp "$BIN" "$APP/Postal2"
+          chmod +x "$APP/Postal2"
+          ARCHS="$(xcrun lipo -archs "$APP/Postal2")"
           echo "$ARCHS" > logs/architecture.txt
-
           case " $ARCHS " in
-            *" arm64 "*)
-              echo "ARM64 VERIFIED"
-              ;;
-            *)
-              echo "ERROR: ARM64 architecture missing"
-              exit 1
-              ;;
+            *" arm64 "*) echo ARM64 VERIFIED ;;
+            *) exit 1 ;;
           esac
-
           python3 <<'PY'
           import plistlib
-
           info = {
-              "CFBundleName": "Postal2",
-              "CFBundleDisplayName": "POSTAL 2",
-              "CFBundleIdentifier":
-                  "com.projectparadise.postal2",
-              "CFBundleExecutable": "Postal2",
-              "CFBundlePackageType": "APPL",
-              "CFBundleShortVersionString": "10.9.2",
-              "CFBundleVersion": "10923",
-              "MinimumOSVersion": "16.0",
-              "CFBundleSupportedPlatforms": [
-                  "iPhoneOS"
-              ],
-              "UIDeviceFamily": [1],
-              "UIFileSharingEnabled": True,
-              "LSSupportsOpeningDocumentsInPlace": True,
-              "UIRequiresFullScreen": True,
-              "UILaunchScreen": {},
-              "UISupportedInterfaceOrientations": [
-                  "UIInterfaceOrientationLandscapeLeft",
-                  "UIInterfaceOrientationLandscapeRight"
-              ]
+              'CFBundleName': 'Postal2',
+              'CFBundleDisplayName': 'POSTAL 2',
+              'CFBundleIdentifier': 'com.projectparadise.postal2',
+              'CFBundleExecutable': 'Postal2',
+              'CFBundlePackageType': 'APPL',
+              'CFBundleShortVersionString': '10.9.2',
+              'CFBundleVersion': '10925',
+              'MinimumOSVersion': '16.0',
+              'CFBundleSupportedPlatforms': ['iPhoneOS'],
+              'UIDeviceFamily': [1],
+              'UIFileSharingEnabled': True,
+              'LSSupportsOpeningDocumentsInPlace': True,
+              'UIRequiresFullScreen': True,
+              'UILaunchScreen': {},
+              'UISupportedInterfaceOrientations': ['UIInterfaceOrientationLandscapeLeft', 'UIInterfaceOrientationLandscapeRight'],
           }
-
-          with open(
-              "Payload/Postal2.app/Info.plist",
-              "wb"
-          ) as f:
+          with open('Payload/Postal2.app/Info.plist', 'wb') as f:
               plistlib.dump(info, f)
           PY
-
-          if [ -f engine/LICENSE ]; then
-            cp engine/LICENSE \
-              Payload/Postal2.app/Engine-LICENSE.txt
-          fi
-
-          plutil -lint Payload/Postal2.app/Info.plist
-
-          zip -qry POSTAL2-V10.9.2.3-IPA-FIX.ipa Payload
-
-          unzip -tq POSTAL2-V10.9.2.3-IPA-FIX.ipa
-
-          test -s POSTAL2-V10.9.2.3-IPA-FIX.ipa
-
-          ls -lh POSTAL2-V10.9.2.3-IPA-FIX.ipa
-
-          echo "IPA PACKAGING COMPLETED" \
-            > logs/ipa-status.txt
+          if [ -f engine/LICENSE ]; then cp engine/LICENSE "$APP/Engine-LICENSE.txt"; fi
+          plutil -lint "$APP/Info.plist"
+          zip -qry POSTAL2-V10.9.2.5-TOUCH-FIX.ipa Payload
+          unzip -tq POSTAL2-V10.9.2.5-TOUCH-FIX.ipa
+          test -s POSTAL2-V10.9.2.5-TOUCH-FIX.ipa
+          ls -lh POSTAL2-V10.9.2.5-TOUCH-FIX.ipa
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: POSTAL2-V10.9.2.3-IPA-FIX
-          path: POSTAL2-V10.9.2.3-IPA-FIX.ipa
+          name: POSTAL2-V10.9.2.5-TOUCH-FIX
+          path: POSTAL2-V10.9.2.5-TOUCH-FIX.ipa
           compression-level: 0
           if-no-files-found: error
 
@@ -943,5 +582,5 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: POSTAL2-V10.9.2.3-LOGS
+          name: POSTAL2-V10.9.2.5-LOGS
           path: logs/
