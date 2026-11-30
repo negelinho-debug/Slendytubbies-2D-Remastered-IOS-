@@ -1,5 +1,5 @@
 
-name: POSTAL 2 iOS - V10.9.2.1 METAL FIX
+name: POSTAL 2 iOS - V10.9.2.2 INTEL METAL FIX
 
 on:
   workflow_dispatch:
@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 180
 
     env:
@@ -37,11 +37,20 @@ jobs:
           git -C engine checkout "$ENGINE_REF"
           git -C engine rev-parse HEAD > logs/engine.txt
 
-      - name: Prepare ARM64
+      - name: Prepare Intel to ARM64
         working-directory: engine
         run: |
+          uname -m
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
           rustup show
           rustup target add aarch64-apple-ios
+
+          rustc --version
+          cargo --version
+
+          df -h
 
       - name: Native iOS and Metal fixes
         working-directory: engine
@@ -225,7 +234,7 @@ jobs:
 
           s = s.replace(
               "No POSTAL 2 install was found. Pick its folder with Browse.",
-              "POSTAL 2 iOS V10.9.2.1 METAL FIX"
+              "POSTAL 2 iOS V10.9.2.2"
           )
 
           s = s.replace(
@@ -311,7 +320,7 @@ jobs:
               install_panic_hook();
 
               p2_engine::diagnostics::ios_stage(
-                  "V10.9.2.1 METAL FIX START"
+                  "V10.9.2.2 INTEL METAL FIX START"
               );
 
               p2_engine::diagnostics::ios_stage(
@@ -449,7 +458,7 @@ jobs:
               '''
           )
 
-          print("V10.9.2.1 PATCHES APPLIED")
+          print("V10.9.2.2 PATCHES APPLIED")
           PY
 
       - name: Create mobile controls
@@ -825,10 +834,12 @@ jobs:
           echo "METAL PATCH CHECK PASSED" \
             > ../logs/metal-check.txt
 
-      - name: Compile optimized ARM64
+      - name: Compile optimized ARM64 on Intel
         working-directory: engine
         run: |
           set -o pipefail
+
+          export SDKROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
 
           cargo build \
             -p p2-game \
@@ -852,6 +863,9 @@ jobs:
 
           xcrun lipo -archs Payload/Postal2.app/Postal2
 
+          xcrun lipo -verify_arch arm64 \
+            Payload/Postal2.app/Postal2
+
           python3 <<'PY'
           import plistlib
 
@@ -862,8 +876,8 @@ jobs:
                   "com.projectparadise.postal2",
               "CFBundleExecutable": "Postal2",
               "CFBundlePackageType": "APPL",
-              "CFBundleShortVersionString": "10.9.2.1",
-              "CFBundleVersion": "10921",
+              "CFBundleShortVersionString": "10.9.2",
+              "CFBundleVersion": "10922",
               "MinimumOSVersion": "16.0",
               "CFBundleSupportedPlatforms": [
                   "iPhoneOS"
@@ -893,22 +907,22 @@ jobs:
 
           plutil -lint Payload/Postal2.app/Info.plist
 
-          zip -qry POSTAL2-V10.9.2.1-METAL-FIX.ipa Payload
+          zip -qry POSTAL2-V10.9.2.2-INTEL-METAL-FIX.ipa Payload
 
-          unzip -tq POSTAL2-V10.9.2.1-METAL-FIX.ipa
+          unzip -tq POSTAL2-V10.9.2.2-INTEL-METAL-FIX.ipa
 
-          ls -lh POSTAL2-V10.9.2.1-METAL-FIX.ipa
+          ls -lh POSTAL2-V10.9.2.2-INTEL-METAL-FIX.ipa
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: POSTAL2-V10.9.2.1-METAL-FIX-IPA
-          path: POSTAL2-V10.9.2.1-METAL-FIX.ipa
+          name: POSTAL2-V10.9.2.2-INTEL-METAL-FIX-IPA
+          path: POSTAL2-V10.9.2.2-INTEL-METAL-FIX.ipa
           compression-level: 0
 
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: POSTAL2-V10.9.2.1-LOGS
+          name: POSTAL2-V10.9.2.2-LOGS
           path: logs/
