@@ -1,4 +1,5 @@
-name: POSTAL 2 iOS - V10.9.3.1 ALL BUG LOG + SMALL EQUIP
+
+name: POSTAL 2 iOS - V10.9.3.2 EQUIP MENU LOG
 
 on:
   workflow_dispatch:
@@ -20,7 +21,6 @@ jobs:
       CARGO_PROFILE_RELEASE_LTO: thin
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "8"
       CARGO_TERM_COLOR: never
-
     steps:
       - name: Download engine
         env:
@@ -43,7 +43,7 @@ jobs:
           cargo --version
           df -h
 
-      - name: Apply native iOS, Metal, diagnostics and input fixes
+      - name: Apply native iOS, Metal and input fixes
         working-directory: engine
         run: |
           python3 <<'PY'
@@ -74,11 +74,8 @@ jobs:
           ''')
 
           terrain = 'crates/p2-engine/src/render/terrain_material.rs'
-          patch(
-              terrain,
-              '(1..=MAX_LAYERS).contains(&layers) && !shader_layers',
-              '!cfg!(target_os = "ios") && (1..=MAX_LAYERS).contains(&layers) && !shader_layers'
-          )
+          patch(terrain, '(1..=MAX_LAYERS).contains(&layers) && !shader_layers',
+                '!cfg!(target_os = "ios") && (1..=MAX_LAYERS).contains(&layers) && !shader_layers')
 
           patch(main, 'mod input;', 'mod input;\nmod mobile;')
 
@@ -101,34 +98,29 @@ jobs:
 
           sim = Path('crates/p2-engine/src/play/vm_thread/run.rs')
           s = sim.read_text()
-          cursor = '        if let Some([x, y]) = job.cursor {\\n            self.vm.set_mouse_position(x, y);\\n        }'
+          cursor = '        if let Some([x, y]) = job.cursor {\n            self.vm.set_mouse_position(x, y);\n        }'
           assert s.count(cursor) == 1, 'VM cursor block missing or ambiguous'
           s = s.replace(cursor, '', 1)
           anchor = '        if playing && let Err(error) = job.key_events.iter()'
           assert s.count(anchor) == 1, 'VM input anchor missing'
-          s = s.replace(anchor, cursor + '\\n' + anchor, 1)
+          s = s.replace(anchor, cursor + '\n' + anchor, 1)
           sim.write_text(s)
+          print('VM CURSOR BEFORE KEY EVENTS')
 
           p = Path('crates/p2-engine/Cargo.toml')
           s = p.read_text()
           assert 'rfd.workspace = true' in s
           s = s.replace('rfd.workspace = true', '')
-          s += '\\n[target.\\'cfg(not(target_os = "ios"))\\'.dependencies]\\nrfd.workspace = true\\n'
+          s += '\n[target.\'cfg(not(target_os = "ios"))\'.dependencies]\nrfd.workspace = true\n'
           p.write_text(s)
 
           p = Path('crates/p2-engine/src/game_dir_form.rs')
-          s, n = re.subn(
-              r'(?m)^([ \\t]*)(if ui\\.button\\("Browse"\\))',
-              r'\\1#[cfg(not(target_os = "ios"))]\\n\\1\\2',
-              p.read_text()
-          )
+          s, n = re.subn(r'(?m)^([ \t]*)(if ui\.button\("Browse"\))',
+                        r'\1#[cfg(not(target_os = "ios"))]\n\1\2', p.read_text())
           assert n == 1
           p.write_text(s)
 
-          patch(
-              'crates/p2-engine/src/game_dir.rs',
-              'pub fn known_game_dir() -> Option<PathBuf> {',
-              '''
+          patch('crates/p2-engine/src/game_dir.rs', 'pub fn known_game_dir() -> Option<PathBuf> {', '''
               pub fn known_game_dir() -> Option<PathBuf> {
                   if let Some(home) = std::env::var_os("HOME") {
                       let documents = PathBuf::from(home).join("Documents");
@@ -142,55 +134,31 @@ jobs:
                       if is_game_dir(&path) {
                           if let Err(error) = import_russian(&documents, &path) {
                               crate::diagnostics::ios_stage(&format!("RUSSIAN IMPORT ERROR: {error}"));
-                              crate::diagnostics::all_bug("RUSSIAN", &format!("Import error: {error}"));
                           }
                           return Some(path);
                       }
                   }
-              '''
-          )
+          ''')
 
           launcher = 'crates/p2-game/src/launcher.rs'
-          patch(
-              launcher,
-              '.anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])',
-              '''
+          patch(launcher, '.anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])', '''
               .fixed_pos(egui::pos2(24.0, 8.0))
-              .default_width(270.0)
-              .max_width(300.0)
-              .max_height(300.0)
-              .vscroll(true)
-              '''
-          )
+              .default_width(270.0).max_width(300.0).max_height(300.0).vscroll(true)
+          ''')
 
           p = Path(launcher)
-          s = p.read_text()
-          s = s.replace(
-              'No POSTAL 2 install was found. Pick its folder with Browse.',
-              'POSTAL 2 iOS V10.9.3.1'
-          )
+          s = p.read_text().replace('No POSTAL 2 install was found. Pick its folder with Browse.', 'POSTAL 2 iOS V10.9.3.2')
           s = s.replace('ui.label("Game folder:");', 'ui.label("Imported game files:");')
-          s = s.replace('egui::vec2(220.0, 52.0)', 'egui::vec2(180.0, 32.0)')
-          s = s.replace('.size(28.0)', '.size(18.0)')
+          s = s.replace('egui::vec2(220.0, 52.0)', 'egui::vec2(180.0, 32.0)').replace('.size(28.0)', '.size(18.0)')
           p.write_text(s)
 
           diagnostics = 'crates/p2-engine/src/diagnostics.rs'
           patch(diagnostics, 'fn file_path() -> Option<PathBuf> {', r'''
-              use std::collections::HashSet;
-              use std::sync::{Mutex, OnceLock};
-
-              static BUG_SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-
               pub fn ios_stage(message: &str) {
                   if let Some(home) = std::env::var_os("HOME") {
                       let dir = PathBuf::from(home).join("Documents");
                       let _ = std::fs::create_dir_all(&dir);
-
-                      if let Ok(mut file) = std::fs::OpenOptions::new()
-                          .create(true)
-                          .append(true)
-                          .open(dir.join("loading.log"))
-                      {
+                      if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("loading.log")) {
                           use std::io::Write;
                           let elapsed = STARTED.get_or_init(Instant::now).elapsed().as_secs_f64();
                           let _ = writeln!(file, "{elapsed:.3} | {message}");
@@ -198,34 +166,6 @@ jobs:
                       }
                   }
               }
-
-              pub fn all_bug(category: &str, message: &str) {
-                  let key = format!("[{category}] {message}");
-                  let set = BUG_SEEN.get_or_init(|| Mutex::new(HashSet::new()));
-
-                  if let Ok(mut seen) = set.lock() {
-                      if !seen.insert(key.clone()) {
-                          return;
-                      }
-                  }
-
-                  if let Some(home) = std::env::var_os("HOME") {
-                      let dir = PathBuf::from(home).join("Documents");
-                      let _ = std::fs::create_dir_all(&dir);
-
-                      if let Ok(mut file) = std::fs::OpenOptions::new()
-                          .create(true)
-                          .append(true)
-                          .open(dir.join("all_bugs.log"))
-                      {
-                          use std::io::Write;
-                          let elapsed = STARTED.get_or_init(Instant::now).elapsed().as_secs_f64();
-                          let _ = writeln!(file, "{elapsed:.3} | [{category}] {message}");
-                          let _ = file.flush();
-                      }
-                  }
-              }
-
               fn file_path() -> Option<PathBuf> {
                   #[cfg(target_os = "ios")]
                   {
@@ -239,27 +179,18 @@ jobs:
 
           patch(main, '    install_panic_hook();', '''
               install_panic_hook();
-              p2_engine::diagnostics::ios_stage("V10.9.3.1 ALL BUG LOG + SMALL EQUIP START");
-              p2_engine::diagnostics::all_bug("BOOT", "Engine boot started");
+              p2_engine::diagnostics::ios_stage("V10.9.3.2 EQUIP MENU LOG START");
+              p2_engine::diagnostics::ios_stage("METAL AND TERRAIN MULTIPASS CONFIGURED");
           ''')
 
           maps = 'crates/p2-engine/src/map/mod.rs'
 
-          for value, message in [
-              ('0.5', 'Starting UnrealScript VM'),
-              ('0.8', 'BeginPlay finished'),
-              ('0.9', 'VM ready. Building 3D scene')
-          ]:
+          for value, message in [('0.5', 'Starting UnrealScript VM'), ('0.8', 'BeginPlay finished'), ('0.9', 'VM ready. Building 3D scene')]:
               needle = f'progress.set({value});'
-              patch(
-                  maps,
-                  needle,
-                  f'crate::diagnostics::ios_stage("{message}");\\n    crate::diagnostics::all_bug("MAP", "{message}");\\n    {needle}'
-              )
+              patch(maps, needle, f'crate::diagnostics::ios_stage("{message}");\n    {needle}')
 
           patch(maps, '    vm.prewarm();', '''
               crate::diagnostics::ios_stage("VM prewarm started");
-              crate::diagnostics::all_bug("VM", "VM prewarm started");
               vm.prewarm();
               crate::diagnostics::ios_stage("VM prewarm completed");
           ''')
@@ -270,38 +201,31 @@ jobs:
               crate::diagnostics::ios_stage("Scene presentation returned");
           ''')
 
-          patch(
-              'crates/p2-engine/src/map/scene.rs',
-              'let mut phase = |name: &str| {',
-              '''
+          patch('crates/p2-engine/src/map/scene.rs', 'let mut phase = |name: &str| {', '''
               crate::diagnostics::ios_stage("Building map geometry");
               let mut phase = |name: &str| {
                   crate::diagnostics::ios_stage(&format!("Map phase: {name}"));
-              '''
-          )
+          ''')
 
           load = 'crates/p2-engine/src/map/load.rs'
+
           patch(load, '    match session.begin_load(&package, url, &mut t) {', '''
               crate::diagnostics::ios_stage(&format!("Loading level: {package}"));
-              crate::diagnostics::all_bug("MAP", &format!("Loading level: {package}"));
               match session.begin_load(&package, url, &mut t) {
           ''')
 
           patch(load, 'Some(Ok(_)) => next.set(MapState::Shown),', '''
               Some(Ok(_)) => {
                   crate::diagnostics::ios_stage("LEVEL LOADED SUCCESSFULLY");
-                  crate::diagnostics::all_bug("MAP", "Level loaded successfully");
                   next.set(MapState::Shown);
               },
           ''')
 
-          patch(
-              'crates/p2-package/src/ini.rs',
-              'Ok(Self::parse(&String::from_utf8_lossy(&std::fs::read(path)?)))',
-              'Ok(Self::from_bytes(&std::fs::read(path)?))'
-          )
+          patch('crates/p2-package/src/ini.rs',
+                'Ok(Self::parse(&String::from_utf8_lossy(&std::fs::read(path)?)))',
+                'Ok(Self::from_bytes(&std::fs::read(path)?))')
 
-          patch(maps, 'for (name, ini) in configs {\\n                vm.add_config(name, ini);', '''
+          patch(maps, 'for (name, ini) in configs {\n                vm.add_config(name, ini);', '''
               for (name, mut ini) in configs {
                   if name.eq_ignore_ascii_case("System") || name.eq_ignore_ascii_case("Settings") {
                       if let Some(home) = std::env::var_os("HOME") {
@@ -327,14 +251,9 @@ jobs:
 
           fn import_russian(documents: &Path, game: &Path) -> std::io::Result<()> {
               use std::fs;
-
               let source = documents.join("Russian");
               let marker = documents.join("russian-import-v1.done");
-
-              if !source.is_dir() || marker.exists() {
-                  return Ok(());
-              }
-
+              if !source.is_dir() || marker.exists() { return Ok(()); }
               let backup = documents.join("RussianBackup");
               let mut total = 0usize;
               let mut language = None;
@@ -342,26 +261,14 @@ jobs:
               for folder in ["System", "Sounds", "Textures"] {
                   let from = source.join(folder);
                   let to = game.join(folder);
-
-                  if !from.is_dir() {
-                      continue;
-                  }
-
+                  if !from.is_dir() { continue; }
                   fs::create_dir_all(&to)?;
 
                   for entry in fs::read_dir(&from)? {
                       let entry = entry?;
-
-                      if !entry.file_type()?.is_file() {
-                          continue;
-                      }
-
+                      if !entry.file_type()?.is_file() { continue; }
                       let file = entry.path();
-                      let ext = file.extension()
-                          .and_then(|x| x.to_str())
-                          .unwrap_or("")
-                          .to_ascii_lowercase();
-
+                      let ext = file.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
                       let name = entry.file_name();
                       let lower = name.to_string_lossy().to_ascii_lowercase();
 
@@ -372,9 +279,7 @@ jobs:
                           _ => false,
                       };
 
-                      if !allowed {
-                          continue;
-                      }
+                      if !allowed { continue; }
 
                       if folder == "System" {
                           match ext.as_str() {
@@ -396,9 +301,7 @@ jobs:
                       }
 
                       if target.exists() {
-                          let old = backup.join(folder).join(
-                              target.file_name().unwrap_or(name.as_os_str())
-                          );
+                          let old = backup.join(folder).join(target.file_name().unwrap_or(name.as_os_str()));
                           if !old.exists() {
                               fs::create_dir_all(backup.join(folder))?;
                               fs::copy(&target, old)?;
@@ -408,7 +311,6 @@ jobs:
                       let temp = to.join(format!(".{lower}.import"));
                       fs::copy(&file, &temp)?;
                       fs::rename(&temp, &target)?;
-
                       total += 1;
                       crate::diagnostics::ios_stage(&format!("RUSSIAN IMPORT: {folder}/{lower}"));
                   }
@@ -417,11 +319,8 @@ jobs:
               if total > 0 {
                   if let Some(language) = language {
                       let file = documents.join("russian-language.txt");
-                      if !file.exists() {
-                          fs::write(file, language)?;
-                      }
+                      if !file.exists() { fs::write(file, language)?; }
                   }
-
                   fs::write(marker, format!("Imported {total} files"))?;
               }
 
@@ -430,7 +329,7 @@ jobs:
           }
           EOF
 
-      - name: Create universal mobile controls with small EQUIP button
+      - name: Create universal mobile controls
         working-directory: engine
         run: |
           cat > crates/p2-game/src/mobile.rs <<'EOF'
@@ -450,45 +349,28 @@ jobs:
               menu_finger: Option<u64>,
           }
 
-          const BUTTONS: &[(&str, &str, f32, f32, bool)] = &[
-              ("MAP", "F", 0.09, 0.13, false),
-              ("PAUSE", "Escape", 0.91, 0.13, false),
-              ("HEAL", "T", 0.79, 0.13, false),
-              ("CROUCH", "C", 0.10, 0.39, false),
-              ("WALK", "Shift", 0.23, 0.39, false),
-              ("JUMP", "Space", 0.91, 0.80, false),
-              ("FIRE", "LeftMouse", 0.91, 0.43, false),
-              ("ALT", "RightMouse", 0.91, 0.61, false),
-              ("KICK", "Q", 0.79, 0.43, false),
-              ("ZIP", "R", 0.79, 0.61, false),
-              ("HOLSTER", "E", 0.79, 0.80, false),
-              ("USE", "Enter", 0.55, 0.87, false),
-              ("ITEM -", "LeftBracket", 0.37, 0.87, false),
-              ("ITEM +", "RightBracket", 0.46, 0.87, false),
-              ("NEXT", "MouseWheelUp", 0.67, 0.87, false),
-              ("SPACE", "Space", 0.55, 0.13, false),
-              ("EQUIP", "One", 0.67, 0.76, true),
+          const BUTTONS: &[(&str, &str, f32, f32)] = &[
+              ("MAP", "F", 0.09, 0.13),
+              ("PAUSE", "Escape", 0.91, 0.13),
+              ("HEAL", "T", 0.79, 0.13),
+              ("CROUCH", "C", 0.10, 0.39),
+              ("WALK", "Shift", 0.23, 0.39),
+              ("JUMP", "Space", 0.91, 0.80),
+              ("FIRE", "LeftMouse", 0.91, 0.43),
+              ("ALT", "RightMouse", 0.91, 0.61),
+              ("KICK", "Q", 0.79, 0.43),
+              ("ZIP", "R", 0.79, 0.61),
+              ("HOLSTER", "E", 0.79, 0.80),
+              ("USE", "Enter", 0.55, 0.87),
+              ("ITEM -", "LeftBracket", 0.37, 0.87),
+              ("ITEM +", "RightBracket", 0.46, 0.87),
+              ("NEXT", "MouseWheelUp", 0.67, 0.87),
+              ("SPACE", "Space", 0.55, 0.13),
           ];
 
-          fn button_radius(height: f32, small: bool) -> f32 {
-              if small {
-                  height * 0.039
-              } else {
-                  height * 0.065
-              }
-          }
-
-          pub fn update(
-              touches: &Touches,
-              size: Vec2,
-              captured: bool,
-              state: &mut MobileState,
-              input: &mut PlayerInput,
-          ) {
-              if size.x <= 0.0 || size.y <= 0.0 {
-                  return;
-              }
-
+          pub fn update(touches: &Touches, size: Vec2, captured: bool, state: &mut MobileState, input: &mut PlayerInput) {
+              if size.x <= 0.0 || size.y <= 0.0 { return; }
+              let radius = size.y * 0.065;
               let jr = size.y * 0.16;
               let joy = Vec2::new(size.x * 0.16, size.y * 0.72);
               let space = Vec2::new(size.x * 0.55, size.y * 0.13);
@@ -496,26 +378,14 @@ jobs:
 
               if state.mode != Some(captured) {
                   if state.mode.is_some() {
-                      for &key in &state.previous {
-                          input.key_events.push((key, false));
-                      }
-
+                      for &key in &state.previous { input.key_events.push((key, false)); }
                       state.previous.clear();
-                      state.blocked.extend(
-                          state.positions.keys()
-                              .filter(|id| current.contains(*id))
-                              .copied()
-                      );
+                      state.blocked.extend(state.positions.keys().filter(|id| current.contains(*id)).copied());
                       state.positions.clear();
                       state.menu_finger = None;
                       state.menu_cursor = None;
-
-                      p2_engine::diagnostics::ios_stage(
-                          if captured { "TOUCH MODE: GAMEPLAY" }
-                          else { "TOUCH MODE: MENU" }
-                      );
+                      p2_engine::diagnostics::ios_stage(if captured { "TOUCH MODE: GAMEPLAY" } else { "TOUCH MODE: MENU" });
                   }
-
                   state.mode = Some(captured);
               }
 
@@ -528,35 +398,26 @@ jobs:
                       let pos = touch.position();
                       let start = touch.start_position();
                       positions.insert(touch.id(), pos);
-
                       let mut used = false;
 
-                      for &(_, key, x, y, small) in BUTTONS {
+                      for &(_, key, x, y) in BUTTONS {
                           let center = Vec2::new(size.x * x, size.y * y);
-                          let radius = button_radius(size.y, small);
-
                           if start.distance(center) <= radius {
-                              if pos.distance(center) <= radius * 1.5 {
-                                  active.insert(key);
-                              }
+                              if pos.distance(center) <= radius * 1.5 { active.insert(key); }
                               used = true;
                               break;
                           }
                       }
 
-                      if used {
-                          continue;
-                      }
+                      if used { continue; }
 
                       if start.distance(joy) <= jr * 1.25 {
                           let offset = pos - joy;
                           let dead = jr * 0.18;
-
                           if offset.y < -dead { active.insert("W"); }
                           if offset.y > dead { active.insert("S"); }
                           if offset.x < -dead { active.insert("A"); }
                           if offset.x > dead { active.insert("D"); }
-
                           continue;
                       }
 
@@ -569,33 +430,22 @@ jobs:
                       }
                   }
               } else {
-                  let space_radius = button_radius(size.y, false);
-
                   for touch in touches.iter().filter(|t| !state.blocked.contains(&t.id())) {
                       positions.insert(touch.id(), touch.position());
-                      if touch.start_position().distance(space) <= space_radius {
-                          active.insert("Space");
-                      }
+                      if touch.start_position().distance(space) <= radius { active.insert("Space"); }
                   }
 
-                  let released = state.menu_finger.and_then(|id|
-                      touches.iter_just_released().find(|t| t.id() == id)
-                  );
+                  let released = state.menu_finger.and_then(|id| touches.iter_just_released().find(|t| t.id() == id));
 
                   if let Some(touch) = released {
                       state.menu_cursor = Some(touch.position().to_array());
                       state.menu_finger = None;
                   } else {
-                      let finger = state.menu_finger.and_then(|id|
-                          touches.iter().find(|t| t.id() == id)
-                      );
+                      let finger = state.menu_finger.and_then(|id| touches.iter().find(|t| t.id() == id));
 
-                      let touch = finger.or_else(|| {
-                          touches.iter().filter(|t| {
-                              !state.blocked.contains(&t.id())
-                              && t.start_position().distance(space) > space_radius
-                          }).min_by_key(|t| t.id())
-                      });
+                      let touch = finger.or_else(|| touches.iter().filter(|t| {
+                          !state.blocked.contains(&t.id()) && t.start_position().distance(space) > radius
+                      }).min_by_key(|t| t.id()));
 
                       if let Some(touch) = touch {
                           state.menu_finger = Some(touch.id());
@@ -606,8 +456,7 @@ jobs:
 
                           if !state.previous.contains("LeftMouse") {
                               if let Some(touch) = touches.iter_just_released().find(|t| {
-                                  !state.blocked.contains(&t.id())
-                                  && t.start_position().distance(space) > space_radius
+                                  !state.blocked.contains(&t.id()) && t.start_position().distance(space) > radius
                               }) {
                                   state.menu_cursor = Some(touch.position().to_array());
                                   input.key_events.extend([("LeftMouse", true), ("LeftMouse", false)]);
@@ -616,19 +465,12 @@ jobs:
                       }
                   }
 
-                  if let Some(cursor) = state.menu_cursor {
-                      input.cursor = Some(cursor);
-                  }
-
+                  if let Some(cursor) = state.menu_cursor { input.cursor = Some(cursor); }
                   input.mouse = [0.0, 0.0];
               }
 
-              let space_radius = button_radius(size.y, false);
-
               for touch in touches.iter_just_released() {
-                  if !state.blocked.contains(&touch.id())
-                      && touch.start_position().distance(space) <= space_radius
-                  {
+                  if !state.blocked.contains(&touch.id()) && touch.start_position().distance(space) <= radius {
                       pulse_space = true;
                   }
               }
@@ -637,16 +479,10 @@ jobs:
                   input.key_events.extend([("Space", true), ("Space", false)]);
               }
 
-              for &key in active.difference(&state.previous) {
-                  input.key_events.push((key, true));
-              }
-
-              for &key in state.previous.difference(&active) {
-                  input.key_events.push((key, false));
-              }
+              for &key in active.difference(&state.previous) { input.key_events.push((key, true)); }
+              for &key in state.previous.difference(&active) { input.key_events.push((key, false)); }
 
               input.held.extend(active.iter().copied());
-
               state.previous = active;
               state.positions = positions;
               state.blocked.retain(|id| current.contains(id));
@@ -656,14 +492,7 @@ jobs:
               let rect = ctx.viewport_rect();
               let w = rect.width();
               let h = rect.height();
-
-              let painter = ctx.layer_painter(
-                  egui::LayerId::new(
-                      egui::Order::Foreground,
-                      egui::Id::new("mobile_controls")
-                  )
-              );
-
+              let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("mobile_controls")));
               let fill = egui::Color32::from_black_alpha(95);
               let border = egui::Stroke::new(1.3, egui::Color32::from_white_alpha(170));
 
@@ -674,34 +503,16 @@ jobs:
                   painter.circle_filled(joy, h * 0.06, egui::Color32::from_white_alpha(100));
               }
 
-              for &(label, _, x, y, small) in BUTTONS {
-                  if !captured && label != "SPACE" {
-                      continue;
-                  }
+              for &(label, _, x, y) in BUTTONS {
+                  if !captured && label != "SPACE" { continue; }
 
-                  let center = egui::pos2(
-                      rect.left() + w * x,
-                      rect.top() + h * y
-                  );
+                  let center = egui::pos2(rect.left() + w * x, rect.top() + h * y);
 
-                  let radius = button_radius(h, small);
+                  painter.circle_filled(center, h * 0.065, fill);
+                  painter.circle_stroke(center, h * 0.065, border);
 
-                  painter.circle_filled(center, radius, fill);
-                  painter.circle_stroke(center, radius, border);
-
-                  let font = if small {
-                      (h * 0.020).clamp(7.0, 10.0)
-                  } else {
-                      (h * 0.028).clamp(8.0, 13.0)
-                  };
-
-                  painter.text(
-                      center,
-                      egui::Align2::CENTER_CENTER,
-                      label,
-                      egui::FontId::proportional(font),
-                      egui::Color32::WHITE
-                  );
+                  painter.text(center, egui::Align2::CENTER_CENTER, label,
+                      egui::FontId::proportional((h * 0.028).clamp(8.0, 13.0)), egui::Color32::WHITE);
               }
           }
           EOF
@@ -715,7 +526,6 @@ jobs:
 
           p = Path('crates/p2-game/src/input.rs')
           s = p.read_text()
-
           needle = 'mut input: ResMut<PlayerInput>,'
           assert needle in s
 
@@ -726,26 +536,11 @@ jobs:
           ''', 1)
 
           mobile = '''
-              let captured = play.world().is_some_and(|world|
-                  matches!(world.pointer(), p2_engine::play::Pointer::Captured)
-              );
-
-              crate::mobile::update(
-                  &touches,
-                  bevy::math::Vec2::new(window.width(), window.height()),
-                  captured,
-                  &mut mobile_state,
-                  &mut input
-              );
+              let captured = play.world().is_some_and(|world| matches!(world.pointer(), p2_engine::play::Pointer::Captured));
+              crate::mobile::update(&touches, bevy::math::Vec2::new(window.width(), window.height()), captured, &mut mobile_state, &mut input);
           '''
 
-          s, n = re.subn(
-              r'(?m)^[ \\t]*input\\.mouse\\s*=.*?;[ \\t]*$',
-              lambda m: m.group(0) + '\\n' + mobile,
-              s,
-              count=1
-          )
-
+          s, n = re.subn(r'(?m)^[ \t]*input\.mouse\s*=.*?;[ \t]*$', lambda m: m.group(0) + '\n' + mobile, s, count=1)
           assert n == 1
           p.write_text(s)
           PY
@@ -766,15 +561,12 @@ jobs:
 
           maps = 'crates/p2-engine/src/map/mod.rs'
 
-          patch(
-              maps,
-              '        let (game, id) = self.library.open(&self.root, package)?;\\n        let prepare = scene_preparer(game, id, package, t);',
-              '        let (game, id) = self.library.open(&self.root, package)?;\\n        let game = game.clone();\\n        let prepare = scene_preparer(&game, id, package, t);'
-          )
+          patch(maps,
+              '        let (game, id) = self.library.open(&self.root, package)?;\n        let prepare = scene_preparer(game, id, package, t);',
+              '        let (game, id) = self.library.open(&self.root, package)?;\n        let game = game.clone();\n        let prepare = scene_preparer(&game, id, package, t);')
 
-          patch(
-              maps,
-              '        let previous = url.as_ref().and_then(|_| t.play.take_vm());\\n        let played = previous.as_ref().map(|vm| Loader::clone(vm.loader()));',
+          patch(maps,
+              '        let previous = url.as_ref().and_then(|_| t.play.take_vm());\n        let played = previous.as_ref().map(|vm| Loader::clone(vm.loader()));',
               '''        let previous = url.as_ref().and_then(|_| t.play.take_vm());
                   if cfg!(target_os = "ios") && previous.is_some()
                       && self.map.as_deref().is_some_and(|map| !map.eq_ignore_ascii_case("Maps/Startup.fuk"))
@@ -788,48 +580,41 @@ jobs:
                       t.scenes.write(crate::mesh_view::SceneChange::Clear);
                       crate::diagnostics::ios_stage("TRAVEL: old scene clear queued");
                   }
-                  let played = previous.as_ref().map(|vm| Loader::clone(vm.loader()));'''
-          )
+                  let played = previous.as_ref().map(|vm| Loader::clone(vm.loader()));''')
 
           library = 'crates/p2-engine/src/library.rs'
-          patch(
-              library,
+          patch(library,
               '                let loader = match played {',
               '''                if cfg!(target_os = "ios") && played.is_some() {
                               std::thread::sleep(std::time::Duration::from_millis(750));
                               crate::diagnostics::ios_stage("TRAVEL: beginning new package load after cleanup window");
                           }
-                          let loader = match played {'''
-          )
+                          let loader = match played {''')
 
           scene = 'crates/p2-engine/src/map/scene.rs'
-          patch(
-              scene,
+
+          patch(scene,
               '        let vm_animations = VmAnimations::of(&played.0, &played.1);',
               '''        crate::diagnostics::ios_stage("PAWNS: VM animation collection start");
                   let vm_animations = VmAnimations::of(&played.0, &played.1);
-                  crate::diagnostics::ios_stage("PAWNS: VM animation collection complete");'''
-          )
+                  crate::diagnostics::ios_stage("PAWNS: VM animation collection complete");''')
 
-          patch(
-              scene,
+          patch(scene,
               '        let pawn_parts = pawn_models(game, t, &mut texture, &mut animations, &vm_animations, pawns, &attachments);',
               '''        crate::diagnostics::ios_stage("PAWNS: skeletal mesh build start");
                   let pawn_parts = pawn_models(game, t, &mut texture, &mut animations, &vm_animations, pawns, &attachments);
-                  crate::diagnostics::ios_stage("PAWNS: skeletal mesh build complete");'''
-          )
+                  crate::diagnostics::ios_stage("PAWNS: skeletal mesh build complete");''')
 
           pawns = 'crates/p2-engine/src/map/scene/pawns.rs'
-          patch(
-              pawns,
+
+          patch(pawns,
               '    for ((mesh_path, skins), actors) in pawns {',
               '''    for ((mesh_path, skins), actors) in pawns {
-                  crate::diagnostics::ios_stage(&format!("PAWNS: building {mesh_path}, instances={}", actors.len()));'''
-          )
+                  crate::diagnostics::ios_stage(&format!("PAWNS: building {mesh_path}, instances={}", actors.len()));''')
 
           coronas = 'crates/p2-engine/src/map/coronas.rs'
-          patch(
-              coronas,
+
+          patch(coronas,
               '            commands.entity(parent.parent()).insert((ZoneCulled { zones: p2_collision::box_zones(model, at.into(), at.into()), min: at, max: at, only_from: None }, LayeredByZone));',
               """            let entity = parent.parent();
                       let zone = ZoneCulled { zones: p2_collision::box_zones(model, at.into(), at.into()), min: at, max: at, only_from: None };
@@ -837,19 +622,16 @@ jobs:
                           if let Ok(mut target) = world.get_entity_mut(entity) {
                               target.insert((zone, LayeredByZone));
                           }
-                      });"""
-          )
+                      });""")
 
-          patch(
-              coronas,
+          patch(coronas,
               '    let world = play.world();',
               """    let world = play.world();
-                  if cfg!(target_os = "ios") && world.is_none() { return; }"""
-          )
+                  if cfg!(target_os = "ios") && world.is_none() { return; }""")
 
           bounds = 'crates/p2-engine/src/map/particles/bounds.rs'
-          patch(
-              bounds,
+
+          patch(bounds,
               '        writes.commands.entity(p.parent).insert((ZoneCulled { zones: p2_collision::box_zones(model, min.into(), max.into()), min, max, only_from: None }, LayeredByZone));',
               """        let entity = p.parent;
                   let zone = ZoneCulled { zones: p2_collision::box_zones(model, min.into(), max.into()), min, max, only_from: None };
@@ -857,45 +639,32 @@ jobs:
                       if let Ok(mut target) = world.get_entity_mut(entity) {
                           target.insert((zone, LayeredByZone));
                       }
-                  });"""
-          )
+                  });""")
 
-          for old_insert, value in [
-              ('writes.commands.entity(*entity).insert(grid_place(min, max));', 'grid_place(min, max)'),
-              ('writes.commands.entity(*entity).insert(occlusion_aabb(min, max));', 'occlusion_aabb(min, max)')
-          ]:
-              patch(
-                  bounds,
-                  old_insert,
-                  f"""let entity = *entity;
+          for old_insert, value in [('writes.commands.entity(*entity).insert(grid_place(min, max));', 'grid_place(min, max)'), ('writes.commands.entity(*entity).insert(occlusion_aabb(min, max));', 'occlusion_aabb(min, max)')]:
+              patch(bounds, old_insert, f"""let entity = *entity;
                   let value = {value};
                   writes.commands.queue(move |world: &mut bevy::ecs::world::World| {{
                       if let Ok(mut target) = world.get_entity_mut(entity) {{
                           target.insert(value);
                       }}
-                  }});"""
-              )
+                  }});""")
 
           zones = 'crates/p2-engine/src/mesh_view/zone_culling.rs'
-          patch(
-              zones,
-              'commands.entity(root).insert(zone);',
+
+          patch(zones, 'commands.entity(root).insert(zone);',
               """commands.queue(move |world: &mut bevy::ecs::world::World| {
                       if let Ok(mut target) = world.get_entity_mut(root) {
                           target.insert(zone);
                       }
-                  });"""
-          )
+                  });""")
 
-          patch(
-              zones,
-              'commands.entity(draw).insert(next);',
+          patch(zones, 'commands.entity(draw).insert(next);',
               """commands.queue(move |world: &mut bevy::ecs::world::World| {
                       if let Ok(mut target) = world.get_entity_mut(draw) {
                           target.insert(next);
                       }
-                  });"""
-          )
+                  });""")
 
           print('SAFE DEFERRED ECS INSERTIONS APPLIED')
           print('MAP TRANSITION MEMORY PATCH APPLIED')
@@ -919,26 +688,18 @@ jobs:
                       let stale = matches!(&ctx, bevy::ecs::error::ErrorContext::Command { .. })
                           && ctx.name().to_string().contains("entity_command")
                           && err.to_string().starts_with("Entity despawned:");
-
                       if stale {
                           static COUNT: std::sync::atomic::AtomicUsize =
                               std::sync::atomic::AtomicUsize::new(0);
-
                           let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
                           if n < 20 || n % 100 == 0 {
                               p2_engine::diagnostics::ios_stage(&format!(
-                                  "ECS STALE COMMAND SKIPPED #{}: {}",
-                                  n + 1,
-                                  err
+                                  "ECS STALE COMMAND SKIPPED #{}: {}", n + 1, err
                               ));
-                              p2_engine::diagnostics::all_bug("ECS", &format!("Stale command skipped: {err}"));
                               bevy::ecs::error::warn(err, ctx);
                           }
-
                           return;
                       }
-
                       bevy::ecs::error::match_severity(err, ctx);
                   }
               ));
@@ -962,21 +723,14 @@ jobs:
 
           scene = 'crates/p2-engine/src/map/scene.rs'
 
-          patch(
-              scene,
-              'let handle = t.add_image(image);\\n                        let glow = glow.map(|glow| t.add_image(glow));',
-              '''let low = cfg!(target_os = "ios") && wet.is_none() && source.switch.is_none();
+          patch(scene, 'let handle = t.add_image(image);\n                        let glow = glow.map(|glow| t.add_image(glow));', '''let low = cfg!(target_os = "ios") && wet.is_none() && source.switch.is_none();
                         let handle = if low { t.add_low_world_image(image) } else { t.add_image(image) };
-                        let glow = glow.map(|glow| if low { t.add_low_world_image(glow) } else { t.add_image(glow) });'''
-          )
+                        let glow = glow.map(|glow| if low { t.add_low_world_image(glow) } else { t.add_image(glow) });''')
 
-          patch(
-              scene,
-              'game.detail_image(source).map(|detail| t.add_image(detail))',
-              'game.detail_image(source).map(|detail| if cfg!(target_os = "ios") { t.add_low_world_image(detail) } else { t.add_image(detail) })'
-          )
+          patch(scene, 'game.detail_image(source).map(|detail| t.add_image(detail))', 'game.detail_image(source).map(|detail| if cfg!(target_os = "ios") { t.add_low_world_image(detail) } else { t.add_image(detail) })')
 
           assets = Path('crates/p2-engine/src/map/scene/assets.rs')
+
           with assets.open('a') as f:
               f.write(r'''
           impl PendingAssets {
@@ -999,12 +753,8 @@ jobs:
 
                   const CAP: u32 = 256;
 
-                  if desc.dimension == TextureDimension::D2
-                      && desc.size.depth_or_array_layers == 1
-                      && w > 0
-                      && h > 0
-                      && w.max(h) > CAP
-                      && (1..=32).contains(&levels)
+                  if desc.dimension == TextureDimension::D2 && desc.size.depth_or_array_layers == 1
+                      && w > 0 && h > 0 && w.max(h) > CAP && (1..=32).contains(&levels)
                       && let (Some((block, bytes)), Some(data)) = (layout, image.data.as_mut())
                   {
                       let mip_bytes = |level: u32| {
@@ -1022,10 +772,7 @@ jobs:
                               skip += 1;
                           }
 
-                          while block > 1 && skip > 0 &&
-                              (((w >> skip).max(1) as usize % block != 0) ||
-                               ((h >> skip).max(1) as usize % block != 0))
-                          {
+                          while block > 1 && skip > 0 && (((w >> skip).max(1) as usize % block != 0) || ((h >> skip).max(1) as usize % block != 0)) {
                               skip -= 1;
                           }
 
@@ -1037,9 +784,7 @@ jobs:
                           if nw.max(nh) > CAP && block == 1 {
                               let mut extra = 0u32;
 
-                              while (nw >> extra).max(nh >> extra) > CAP {
-                                  extra += 1;
-                              }
+                              while (nw >> extra).max(nh >> extra) > CAP { extra += 1; }
 
                               let (tw, th) = ((nw >> extra).max(1), (nh >> extra).max(1));
                               let mut reduced = Vec::with_capacity(tw as usize * th as usize * 4);
@@ -1054,9 +799,7 @@ jobs:
                               }
 
                               *data = reduced;
-                              nw = tw;
-                              nh = th;
-                              remaining = 1;
+                              nw = tw; nh = th; remaining = 1;
                           } else if skip > 0 {
                               data.drain(..offset);
                               data.shrink_to_fit();
@@ -1105,26 +848,14 @@ jobs:
 
           new = r"""#[cfg(target_os = "ios")]
           fn ios_case_path(path: &Path) -> Option<PathBuf> {
-              if path.exists() {
-                  return Some(path.to_path_buf());
-              }
-
+              if path.exists() { return Some(path.to_path_buf()); }
               let name = path.file_name()?.to_str()?;
               let parent = ios_case_path(path.parent()?)?;
-
               let mut found = std::fs::read_dir(parent).ok()?
                   .filter_map(Result::ok)
-                  .filter(|entry| {
-                      entry.file_name().to_str()
-                          .is_some_and(|n| n.eq_ignore_ascii_case(name))
-                  });
-
+                  .filter(|entry| entry.file_name().to_str().is_some_and(|n| n.eq_ignore_ascii_case(name)));
               let entry = found.next()?;
-
-              if found.next().is_some() {
-                  return None;
-              }
-
+              if found.next().is_some() { return None; }
               Some(entry.path())
           }
 
@@ -1132,23 +863,12 @@ jobs:
               #[cfg(target_os = "ios")]
               {
                   use std::os::unix::fs::MetadataExt;
-
-                  let Some(actual) = ios_case_path(b) else {
-                      crate::diagnostics::all_bug("MAP", &format!("Path not found on iOS: {:?}", b));
-                      return false;
-                  };
-
+                  let Some(actual) = ios_case_path(b) else { return false; };
                   return match (std::fs::metadata(a), std::fs::metadata(&actual)) {
-                      (Ok(a), Ok(b)) => {
-                          a.is_file()
-                          && b.is_file()
-                          && a.dev() == b.dev()
-                          && a.ino() == b.ino()
-                      },
+                      (Ok(a), Ok(b)) => a.is_file() && b.is_file() && a.dev() == b.dev() && a.ino() == b.ino(),
                       _ => false,
                   };
               }
-
               #[cfg(not(target_os = "ios"))]
               match (a.canonicalize(), b.canonicalize()) {
                   (Ok(a), Ok(b)) => a == b,
@@ -1160,6 +880,7 @@ jobs:
           s = s.replace(old, new, 1)
 
           old = '        if !found.is_some_and(|found| same_file(&found, &path)) {'
+
           new = """        #[cfg(target_os = "ios")]
                   crate::diagnostics::ios_stage(&format!("MAP PATH requested={:?}; resolved={:?}", path, found));
                   if !found.is_some_and(|found| same_file(&found, &path)) {"""
@@ -1171,7 +892,145 @@ jobs:
           print('iOS map path identity fix applied')
           PY
 
-      - name: Verify source and export logs
+      - name: Add small EQUIP, menu fit and all bugs log
+        working-directory: engine
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+
+          def patch(path, old, new):
+              p = Path(path)
+              s = p.read_text()
+              assert s.count(old) == 1, f'Unexpected source: {path}: {old}'
+              p.write_text(s.replace(old, new, 1))
+
+          mobile = 'crates/p2-game/src/mobile.rs'
+
+          patch(mobile, '    ("SPACE", "Space", 0.55, 0.13),', '''    ("SPACE", "Space", 0.55, 0.13),
+              ("EQUIP", "MobileEquip", 0.67, 0.74),''')
+
+          patch(mobile, 'let center = Vec2::new(size.x * x, size.y * y);', '''let center = Vec2::new(size.x * x, size.y * y);
+                          let radius = if key == "MobileEquip" { size.y * 0.039 } else { radius };''')
+
+          patch(mobile, 'if pos.distance(center) <= radius * 1.5 { active.insert(key); }', '''if key != "MobileEquip" && pos.distance(center) <= radius * 1.5 { active.insert(key); }''')
+
+          patch(mobile, '    if pulse_space && !state.previous.contains("Space") && !active.contains("Space") {', '''    if captured && touches.iter_just_released().any(|touch| {
+                  let center = Vec2::new(size.x * 0.67, size.y * 0.74);
+                  !state.blocked.contains(&touch.id())
+                      && touch.start_position().distance(center) <= size.y * 0.039
+                      && touch.position().distance(center) <= size.y * 0.0585
+              }) {
+                  input.key_events.extend([("MobileEquip", true), ("MobileEquip", false)]);
+              }
+              if pulse_space && !state.previous.contains("Space") && !active.contains("Space") {''')
+
+          patch(mobile, 'painter.circle_filled(center, h * 0.065, fill);', '''let small = label == "EQUIP";
+                  let radius = h * if small { 0.039 } else { 0.065 };
+                  painter.circle_filled(center, radius, if small { egui::Color32::from_black_alpha(75) } else { fill });''')
+
+          patch(mobile, 'painter.circle_stroke(center, h * 0.065, border);', 'painter.circle_stroke(center, radius, border);')
+
+          patch(mobile, 'egui::FontId::proportional((h * 0.028).clamp(8.0, 13.0))', 'egui::FontId::proportional(if small { (h * 0.020).clamp(7.0, 10.0) } else { (h * 0.028).clamp(8.0, 13.0) })')
+
+          vm = 'crates/p2-vm/src/input.rs'
+
+          patch(vm, '    pub fn key_event(&mut self, key: &str, pressed: bool) -> Result<(), Error> {', r'''    pub fn key_event(&mut self, key: &str, pressed: bool) -> Result<(), Error> {
+                  if cfg!(target_os = "ios") && key.eq_ignore_ascii_case("MobileEquip") {
+                      if pressed {
+                          self.mobile_equip()?;
+                      }
+                      return Ok(());
+                  }''')
+
+          patch(vm, '    fn input_event(&mut self, key: &str, action: Action, delta: f32) -> Result<(), Error> {', r'''    fn mobile_equip(&mut self) -> Result<(), Error> {
+                  let Some(player) = self.host.input.player else { return Ok(()) };
+                  if let Some(Value::Object(Some(selector))) = self.store.get(player, "WeaponSelector")
+                      && let Some(class) = self.store.object(selector).class
+                      && let Some(function) = self.find_object_function(selector, "SwitchWeaponByIndex")?
+                  {
+                      let result = self.call(&function, Some(selector), class, vec![Value::Bool(false)])?;
+                      if matches!(result, Some(Value::Bool(true))) {
+                          self.diagnostics.log.push("MOBILE EQUIP: selected weapon requested".into());
+                          return Ok(());
+                      }
+                  }
+                  let handled = self.player_console_exec("SwitchToBestWeapon")?;
+                  self.diagnostics.log.push(format!("MOBILE EQUIP: fallback SwitchToBestWeapon handled={handled}"));
+                  Ok(())
+              }
+
+              fn input_event(&mut self, key: &str, action: Action, delta: f32) -> Result<(), Error> {''')
+
+          main = 'crates/p2-game/src/main.rs'
+
+          patch(main, 'session.frame(&ctx, rect, &mut contexts, &mut t);', '''let menu_rect = if cfg!(target_os = "ios") && t.play.world().is_some_and(|world| world.shows_mouse()) {
+                      egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width().min(rect.height() * 1.3333333), rect.height()))
+                  } else { rect };
+                  session.frame(&ctx, menu_rect, &mut contexts, &mut t);''')
+
+          inputs = 'crates/p2-game/src/input.rs'
+
+          patch(inputs, 'crate::mobile::update(&touches, bevy::math::Vec2::new(window.width(), window.height()), captured, &mut mobile_state, &mut input);', '''crate::mobile::update(&touches, bevy::math::Vec2::new(window.width(), window.height()), captured, &mut mobile_state, &mut input);
+              if cfg!(target_os = "ios") && play.world().is_some_and(|world| world.shows_mouse()) {
+                  let offset = (window.width() - window.width().min(window.height() * 1.3333333)) * 0.5;
+                  if let Some(cursor) = input.cursor.as_mut() {
+                      cursor[0] -= offset;
+                  }
+              }''')
+
+          diagnostics = 'crates/p2-engine/src/diagnostics.rs'
+
+          patch(diagnostics, '    pub fn ios_stage(message: &str) {'.lstrip(), r'''pub fn ios_stage(message: &str) {
+                  if let Some(map) = message.strip_prefix("Loading level: ") {
+                      if let Ok(mut state) = BUG_STATE.get_or_init(Default::default).lock() {
+                          state.0 = map.to_owned();
+                      }
+                  }''')
+
+          patch(diagnostics, 'fn file_path() -> Option<PathBuf> {', r'''static BUG_STATE: OnceLock<Mutex<(String, std::collections::HashSet<String>)>> = OnceLock::new();
+
+          pub fn all_bug(level: &str, target: &str, message: &str) {
+              if !cfg!(target_os = "ios") { return; }
+              let Some(home) = std::env::var_os("HOME") else { return };
+              let dir = PathBuf::from(home).join("Documents");
+              let _ = std::fs::create_dir_all(&dir);
+              let path = dir.join("all_bugs.log");
+              let Ok(mut state) = BUG_STATE.get_or_init(Default::default).lock() else { return };
+              let message: String = message.chars().take(2000).collect();
+              let key = format!("{} | {level} | {target} | {}", state.0, message.replace('\n', " ").replace('\r', " "));
+              if state.1.len() >= 2048 || !state.1.insert(key.clone()) { return; }
+              if std::fs::metadata(&path).is_ok_and(|m| m.len() >= 2 * 1024 * 1024) { return; }
+              if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                  use std::io::Write;
+                  let elapsed = STARTED.get_or_init(Instant::now).elapsed().as_secs_f64();
+                  let _ = writeln!(file, "{elapsed:.3} | {key}");
+              }
+          }
+
+          fn file_path() -> Option<PathBuf> {''')
+
+          patch(diagnostics, '        self.0.record(*meta.level(), target, &fields.text);', '''        self.0.record(*meta.level(), target, &fields.text);
+                  if *meta.level() <= Level::WARN {
+                      all_bug(meta.level().as_str(), target, &fields.text);
+                  } else if fields.text.contains("MOBILE EQUIP:") {
+                      all_bug("INPUT", target, &fields.text);
+                  } else if fields.text.contains("vm:") {
+                      let lower = fields.text.to_ascii_lowercase();
+                      if ["unsupported", "not implemented", "bad or missing", "accessed none", "failed", "not found", "error"].iter().any(|word| lower.contains(*word)) {
+                          all_bug("SCRIPT", target, &fields.text);
+                      }
+                  }''')
+
+          patch(diagnostics, 'pub fn append_now(target: &str, message: &str) {', '''pub fn append_now(target: &str, message: &str) {
+              all_bug("ERROR", target, message);''')
+
+          patch(main, 'p2_engine::diagnostics::ios_stage("V10.9.3.2 EQUIP MENU LOG START");', '''p2_engine::diagnostics::ios_stage("V10.9.3.2 EQUIP MENU LOG START");
+              p2_engine::diagnostics::all_bug("BOOT", "iOS", "V10.9.3.2 EQUIP MENU LOG START");''')
+
+          print('EQUIP, MENU FIT AND BOUNDED BUG LOG PATCHES APPLIED')
+          PY
+
+      - name: Clean and verify source patches
         working-directory: engine
         run: |
           set -e
@@ -1180,53 +1039,35 @@ jobs:
           from pathlib import Path
           import subprocess
 
-          names = subprocess.check_output(
-              ['git','diff','--name-only','-z']
-          ).decode().split('\0')
-
+          names = subprocess.check_output(['git','diff','--name-only','-z']).decode().split('\0')
           names.append('crates/p2-game/src/mobile.rs')
 
           for name in names:
-              if not name:
-                  continue
-
+              if not name: continue
               p = Path(name)
-
               if p.is_file() and p.suffix in ('.rs','.toml'):
                   s = p.read_text()
-                  p.write_text(
-                      '\n'.join(
-                          line.rstrip(' \t')
-                          for line in s.splitlines()
-                      ).rstrip('\n') + '\n'
-                  )
+                  p.write_text('\n'.join(line.rstrip(' \t') for line in s.splitlines()).rstrip('\n') + '\n')
           PY
 
           grep -n 'Backends::METAL' crates/p2-game/src/main.rs
           grep -n 'TEXTURE_BINDING_ARRAY' crates/p2-game/src/main.rs
-          grep -n 'ios_case_path' crates/p2-engine/src/library.rs
-          grep -n 'all_bug' crates/p2-engine/src/diagnostics.rs
-          grep -n '"EQUIP"' crates/p2-game/src/mobile.rs
+          grep -n 'cfg!(target_os = "ios")' crates/p2-engine/src/render/terrain_material.rs
+          grep -n '"SPACE"' crates/p2-game/src/mobile.rs
 
           git diff --check
           git diff > ../logs/ios.patch
 
           cp crates/p2-game/src/mobile.rs ../logs/mobile.rs
-          cp crates/p2-engine/src/diagnostics.rs ../logs/diagnostics.rs
-          cp crates/p2-engine/src/library.rs ../logs/library.rs
+          cp crates/p2-engine/src/play/vm_thread/run.rs ../logs/vm-run.rs
+          cp crates/p2-engine/src/game_dir.rs ../logs/game_dir.rs
 
       - name: Compile ARM64 RELEASE
         working-directory: engine
         run: |
           set -o pipefail
           export SDKROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
-
-          cargo build \
-            -p p2-game \
-            --target aarch64-apple-ios \
-            --release \
-            --jobs 3 \
-            2>&1 | tee ../logs/build.log
+          cargo build -p p2-game --target aarch64-apple-ios --release --jobs 3 2>&1 | tee ../logs/build.log
 
       - name: Create IPA
         run: |
@@ -1259,7 +1100,7 @@ jobs:
               'CFBundleExecutable': 'Postal2',
               'CFBundlePackageType': 'APPL',
               'CFBundleShortVersionString': '10.9.3',
-              'CFBundleVersion': '10931',
+              'CFBundleVersion': '10932',
               'MinimumOSVersion': '16.0',
               'CFBundleSupportedPlatforms': ['iPhoneOS'],
               'UIDeviceFamily': [1],
@@ -1267,33 +1108,30 @@ jobs:
               'LSSupportsOpeningDocumentsInPlace': True,
               'UIRequiresFullScreen': True,
               'UILaunchScreen': {},
-              'UISupportedInterfaceOrientations': [
-                  'UIInterfaceOrientationLandscapeLeft',
-                  'UIInterfaceOrientationLandscapeRight'
-              ],
+              'UISupportedInterfaceOrientations': ['UIInterfaceOrientationLandscapeLeft', 'UIInterfaceOrientationLandscapeRight'],
           }
 
           with open('Payload/Postal2.app/Info.plist', 'wb') as f:
               plistlib.dump(info, f)
           PY
 
-          if [ -f engine/LICENSE ]; then
-            cp engine/LICENSE "$APP/Engine-LICENSE.txt"
-          fi
+          if [ -f engine/LICENSE ]; then cp engine/LICENSE "$APP/Engine-LICENSE.txt"; fi
 
           plutil -lint "$APP/Info.plist"
 
-          zip -qry POSTAL2-V10.9.3.1-ALL-BUG-LOG-EQUIP.ipa Payload
+          zip -qry POSTAL2-V10.9.3.2-EQUIP-MENU-LOG.ipa Payload
 
-          unzip -tq POSTAL2-V10.9.3.1-ALL-BUG-LOG-EQUIP.ipa
-          test -s POSTAL2-V10.9.3.1-ALL-BUG-LOG-EQUIP.ipa
-          ls -lh POSTAL2-V10.9.3.1-ALL-BUG-LOG-EQUIP.ipa
+          unzip -tq POSTAL2-V10.9.3.2-EQUIP-MENU-LOG.ipa
+
+          test -s POSTAL2-V10.9.3.2-EQUIP-MENU-LOG.ipa
+
+          ls -lh POSTAL2-V10.9.3.2-EQUIP-MENU-LOG.ipa
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: POSTAL2-V10.9.3.1-ALL-BUG-LOG-EQUIP
-          path: POSTAL2-V10.9.3.1-ALL-BUG-LOG-EQUIP.ipa
+          name: POSTAL2-V10.9.3.2-EQUIP-MENU-LOG
+          path: POSTAL2-V10.9.3.2-EQUIP-MENU-LOG.ipa
           compression-level: 0
           if-no-files-found: error
 
@@ -1301,5 +1139,5 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: POSTAL2-V10.9.3.1-LOGS
+          name: POSTAL2-V10.9.3.2-LOGS
           path: logs/
