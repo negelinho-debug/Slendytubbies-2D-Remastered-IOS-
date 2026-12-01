@@ -1,5 +1,5 @@
 
-name: POSTAL 2 iOS - V10.9.3.2 EQUIP MENU LOG
+name: POSTAL 2 iOS - V10.9.3.3 EQUIP MENU LOG
 
 on:
   workflow_dispatch:
@@ -59,9 +59,7 @@ jobs:
               print('Patched:', path)
 
           main = 'crates/p2-game/src/main.rs'
-
           patch(main, 'Backends::VULKAN', 'Backends::METAL')
-
           patch(main, 'backends: Some(Backends::METAL),', '''
               backends: Some(Backends::METAL),
               disabled_features: Some(
@@ -147,7 +145,7 @@ jobs:
           ''')
 
           p = Path(launcher)
-          s = p.read_text().replace('No POSTAL 2 install was found. Pick its folder with Browse.', 'POSTAL 2 iOS V10.9.3.2')
+          s = p.read_text().replace('No POSTAL 2 install was found. Pick its folder with Browse.', 'POSTAL 2 iOS V10.9.3.3')
           s = s.replace('ui.label("Game folder:");', 'ui.label("Imported game files:");')
           s = s.replace('egui::vec2(220.0, 52.0)', 'egui::vec2(180.0, 32.0)').replace('.size(28.0)', '.size(18.0)')
           p.write_text(s)
@@ -179,7 +177,7 @@ jobs:
 
           patch(main, '    install_panic_hook();', '''
               install_panic_hook();
-              p2_engine::diagnostics::ios_stage("V10.9.3.2 EQUIP MENU LOG START");
+              p2_engine::diagnostics::ios_stage("V10.9.3.3 EQUIP MENU LOG START");
               p2_engine::diagnostics::ios_stage("METAL AND TERRAIN MULTIPASS CONFIGURED");
           ''')
 
@@ -505,12 +503,9 @@ jobs:
 
               for &(label, _, x, y) in BUTTONS {
                   if !captured && label != "SPACE" { continue; }
-
                   let center = egui::pos2(rect.left() + w * x, rect.top() + h * y);
-
                   painter.circle_filled(center, h * 0.065, fill);
                   painter.circle_stroke(center, h * 0.065, border);
-
                   painter.text(center, egui::Align2::CENTER_CENTER, label,
                       egui::FontId::proportional((h * 0.028).clamp(8.0, 13.0)), egui::Color32::WHITE);
               }
@@ -568,6 +563,7 @@ jobs:
           patch(maps,
               '        let previous = url.as_ref().and_then(|_| t.play.take_vm());\n        let played = previous.as_ref().map(|vm| Loader::clone(vm.loader()));',
               '''        let previous = url.as_ref().and_then(|_| t.play.take_vm());
+                  // Startup -> Monday retains the known-working loading path.
                   if cfg!(target_os = "ios") && previous.is_some()
                       && self.map.as_deref().is_some_and(|map| !map.eq_ignore_ascii_case("Maps/Startup.fuk"))
                   {
@@ -583,6 +579,7 @@ jobs:
                   let played = previous.as_ref().map(|vm| Loader::clone(vm.loader()));''')
 
           library = 'crates/p2-engine/src/library.rs'
+
           patch(library,
               '                let loader = match played {',
               '''                if cfg!(target_os = "ios") && played.is_some() {
@@ -641,7 +638,8 @@ jobs:
                       }
                   });""")
 
-          for old_insert, value in [('writes.commands.entity(*entity).insert(grid_place(min, max));', 'grid_place(min, max)'), ('writes.commands.entity(*entity).insert(occlusion_aabb(min, max));', 'occlusion_aabb(min, max)')]:
+          for old_insert, value in [('writes.commands.entity(*entity).insert(grid_place(min, max));', 'grid_place(min, max)'), ('writes.commands.entity(*entity).insert(occlusion_aabb(min, max));', 'occlusion_aabb(min, max))')]:
+              value = value.removesuffix(')') if value == 'occlusion_aabb(min, max))' else value
               patch(bounds, old_insert, f"""let entity = *entity;
                   let value = {value};
                   writes.commands.queue(move |world: &mut bevy::ecs::world::World| {{
@@ -688,18 +686,23 @@ jobs:
                       let stale = matches!(&ctx, bevy::ecs::error::ErrorContext::Command { .. })
                           && ctx.name().to_string().contains("entity_command")
                           && err.to_string().starts_with("Entity despawned:");
+
                       if stale {
                           static COUNT: std::sync::atomic::AtomicUsize =
                               std::sync::atomic::AtomicUsize::new(0);
+
                           let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
                           if n < 20 || n % 100 == 0 {
                               p2_engine::diagnostics::ios_stage(&format!(
                                   "ECS STALE COMMAND SKIPPED #{}: {}", n + 1, err
                               ));
                               bevy::ecs::error::warn(err, ctx);
                           }
+
                           return;
                       }
+
                       bevy::ecs::error::match_severity(err, ctx);
                   }
               ));
@@ -723,11 +726,15 @@ jobs:
 
           scene = 'crates/p2-engine/src/map/scene.rs'
 
-          patch(scene, 'let handle = t.add_image(image);\n                        let glow = glow.map(|glow| t.add_image(glow));', '''let low = cfg!(target_os = "ios") && wet.is_none() && source.switch.is_none();
+          patch(scene,
+              'let handle = t.add_image(image);\n                        let glow = glow.map(|glow| t.add_image(glow));',
+              '''let low = cfg!(target_os = "ios") && wet.is_none() && source.switch.is_none();
                         let handle = if low { t.add_low_world_image(image) } else { t.add_image(image) };
                         let glow = glow.map(|glow| if low { t.add_low_world_image(glow) } else { t.add_image(glow) });''')
 
-          patch(scene, 'game.detail_image(source).map(|detail| t.add_image(detail))', 'game.detail_image(source).map(|detail| if cfg!(target_os = "ios") { t.add_low_world_image(detail) } else { t.add_image(detail) })')
+          patch(scene,
+              'game.detail_image(source).map(|detail| t.add_image(detail))',
+              'game.detail_image(source).map(|detail| if cfg!(target_os = "ios") { t.add_low_world_image(detail) } else { t.add_image(detail) })')
 
           assets = Path('crates/p2-engine/src/map/scene/assets.rs')
 
@@ -784,7 +791,9 @@ jobs:
                           if nw.max(nh) > CAP && block == 1 {
                               let mut extra = 0u32;
 
-                              while (nw >> extra).max(nh >> extra) > CAP { extra += 1; }
+                              while (nw >> extra).max(nh >> extra) > CAP {
+                                  extra += 1;
+                              }
 
                               let (tw, th) = ((nw >> extra).max(1), (nh >> extra).max(1));
                               let mut reduced = Vec::with_capacity(tw as usize * th as usize * 4);
@@ -799,7 +808,9 @@ jobs:
                               }
 
                               *data = reduced;
-                              nw = tw; nh = th; remaining = 1;
+                              nw = tw;
+                              nh = th;
+                              remaining = 1;
                           } else if skip > 0 {
                               data.drain(..offset);
                               data.shrink_to_fit();
@@ -851,11 +862,15 @@ jobs:
               if path.exists() { return Some(path.to_path_buf()); }
               let name = path.file_name()?.to_str()?;
               let parent = ios_case_path(path.parent()?)?;
+
               let mut found = std::fs::read_dir(parent).ok()?
                   .filter_map(Result::ok)
                   .filter(|entry| entry.file_name().to_str().is_some_and(|n| n.eq_ignore_ascii_case(name)));
+
               let entry = found.next()?;
+
               if found.next().is_some() { return None; }
+
               Some(entry.path())
           }
 
@@ -863,12 +878,15 @@ jobs:
               #[cfg(target_os = "ios")]
               {
                   use std::os::unix::fs::MetadataExt;
+
                   let Some(actual) = ios_case_path(b) else { return false; };
+
                   return match (std::fs::metadata(a), std::fs::metadata(&actual)) {
                       (Ok(a), Ok(b)) => a.is_file() && b.is_file() && a.dev() == b.dev() && a.ino() == b.ino(),
                       _ => false,
                   };
               }
+
               #[cfg(not(target_os = "ios"))]
               match (a.canonicalize(), b.canonicalize()) {
                   (Ok(a), Ok(b)) => a == b,
@@ -944,18 +962,22 @@ jobs:
 
           patch(vm, '    fn input_event(&mut self, key: &str, action: Action, delta: f32) -> Result<(), Error> {', r'''    fn mobile_equip(&mut self) -> Result<(), Error> {
                   let Some(player) = self.host.input.player else { return Ok(()) };
+
                   if let Some(Value::Object(Some(selector))) = self.store.get(player, "WeaponSelector")
                       && let Some(class) = self.store.object(selector).class
                       && let Some(function) = self.find_object_function(selector, "SwitchWeaponByIndex")?
                   {
                       let result = self.call(&function, Some(selector), class, vec![Value::Bool(false)])?;
+
                       if matches!(result, Some(Value::Bool(true))) {
                           self.diagnostics.log.push("MOBILE EQUIP: selected weapon requested".into());
                           return Ok(());
                       }
                   }
+
                   let handled = self.player_console_exec("SwitchToBestWeapon")?;
                   self.diagnostics.log.push(format!("MOBILE EQUIP: fallback SwitchToBestWeapon handled={handled}"));
+
                   Ok(())
               }
 
@@ -964,7 +986,7 @@ jobs:
           main = 'crates/p2-game/src/main.rs'
 
           patch(main, 'session.frame(&ctx, rect, &mut contexts, &mut t);', '''let menu_rect = if cfg!(target_os = "ios") && t.play.world().is_some_and(|world| world.shows_mouse()) {
-                      egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width().min(rect.height() * 1.3333333), rect.height()))
+                      bevy_egui::egui::Rect::from_center_size(rect.center(), bevy_egui::egui::vec2(rect.width().min(rect.height() * 1.3333333), rect.height()))
                   } else { rect };
                   session.frame(&ctx, menu_rect, &mut contexts, &mut t);''')
 
@@ -991,15 +1013,26 @@ jobs:
 
           pub fn all_bug(level: &str, target: &str, message: &str) {
               if !cfg!(target_os = "ios") { return; }
+
               let Some(home) = std::env::var_os("HOME") else { return };
               let dir = PathBuf::from(home).join("Documents");
               let _ = std::fs::create_dir_all(&dir);
               let path = dir.join("all_bugs.log");
+
               let Ok(mut state) = BUG_STATE.get_or_init(Default::default).lock() else { return };
+
               let message: String = message.chars().take(2000).collect();
+
               let key = format!("{} | {level} | {target} | {}", state.0, message.replace('\n', " ").replace('\r', " "));
-              if state.1.len() >= 2048 || !state.1.insert(key.clone()) { return; }
-              if std::fs::metadata(&path).is_ok_and(|m| m.len() >= 2 * 1024 * 1024) { return; }
+
+              if state.1.len() >= 2048 || !state.1.insert(key.clone()) {
+                  return;
+              }
+
+              if std::fs::metadata(&path).is_ok_and(|m| m.len() >= 2 * 1024 * 1024) {
+                  return;
+              }
+
               if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
                   use std::io::Write;
                   let elapsed = STARTED.get_or_init(Instant::now).elapsed().as_secs_f64();
@@ -1016,6 +1049,7 @@ jobs:
                       all_bug("INPUT", target, &fields.text);
                   } else if fields.text.contains("vm:") {
                       let lower = fields.text.to_ascii_lowercase();
+
                       if ["unsupported", "not implemented", "bad or missing", "accessed none", "failed", "not found", "error"].iter().any(|word| lower.contains(*word)) {
                           all_bug("SCRIPT", target, &fields.text);
                       }
@@ -1024,8 +1058,8 @@ jobs:
           patch(diagnostics, 'pub fn append_now(target: &str, message: &str) {', '''pub fn append_now(target: &str, message: &str) {
               all_bug("ERROR", target, message);''')
 
-          patch(main, 'p2_engine::diagnostics::ios_stage("V10.9.3.2 EQUIP MENU LOG START");', '''p2_engine::diagnostics::ios_stage("V10.9.3.2 EQUIP MENU LOG START");
-              p2_engine::diagnostics::all_bug("BOOT", "iOS", "V10.9.3.2 EQUIP MENU LOG START");''')
+          patch(main, 'p2_engine::diagnostics::ios_stage("V10.9.3.3 EQUIP MENU LOG START");', '''p2_engine::diagnostics::ios_stage("V10.9.3.3 EQUIP MENU LOG START");
+              p2_engine::diagnostics::all_bug("BOOT", "iOS", "V10.9.3.3 EQUIP MENU LOG START");''')
 
           print('EQUIP, MENU FIT AND BOUNDED BUG LOG PATCHES APPLIED')
           PY
@@ -1067,7 +1101,13 @@ jobs:
         run: |
           set -o pipefail
           export SDKROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
-          cargo build -p p2-game --target aarch64-apple-ios --release --jobs 3 2>&1 | tee ../logs/build.log
+
+          cargo build \
+            -p p2-game \
+            --target aarch64-apple-ios \
+            --release \
+            --jobs 3 \
+            2>&1 | tee ../logs/build.log
 
       - name: Create IPA
         run: |
@@ -1083,6 +1123,7 @@ jobs:
           chmod +x "$APP/Postal2"
 
           ARCHS="$(xcrun lipo -archs "$APP/Postal2")"
+
           echo "$ARCHS" > logs/architecture.txt
 
           case " $ARCHS " in
@@ -1100,7 +1141,7 @@ jobs:
               'CFBundleExecutable': 'Postal2',
               'CFBundlePackageType': 'APPL',
               'CFBundleShortVersionString': '10.9.3',
-              'CFBundleVersion': '10932',
+              'CFBundleVersion': '10933',
               'MinimumOSVersion': '16.0',
               'CFBundleSupportedPlatforms': ['iPhoneOS'],
               'UIDeviceFamily': [1],
@@ -1108,30 +1149,35 @@ jobs:
               'LSSupportsOpeningDocumentsInPlace': True,
               'UIRequiresFullScreen': True,
               'UILaunchScreen': {},
-              'UISupportedInterfaceOrientations': ['UIInterfaceOrientationLandscapeLeft', 'UIInterfaceOrientationLandscapeRight'],
+              'UISupportedInterfaceOrientations': [
+                  'UIInterfaceOrientationLandscapeLeft',
+                  'UIInterfaceOrientationLandscapeRight'
+              ],
           }
 
           with open('Payload/Postal2.app/Info.plist', 'wb') as f:
               plistlib.dump(info, f)
           PY
 
-          if [ -f engine/LICENSE ]; then cp engine/LICENSE "$APP/Engine-LICENSE.txt"; fi
+          if [ -f engine/LICENSE ]; then
+              cp engine/LICENSE "$APP/Engine-LICENSE.txt"
+          fi
 
           plutil -lint "$APP/Info.plist"
 
-          zip -qry POSTAL2-V10.9.3.2-EQUIP-MENU-LOG.ipa Payload
+          zip -qry POSTAL2-V10.9.3.3-EQUIP-MENU-LOG.ipa Payload
 
-          unzip -tq POSTAL2-V10.9.3.2-EQUIP-MENU-LOG.ipa
+          unzip -tq POSTAL2-V10.9.3.3-EQUIP-MENU-LOG.ipa
 
-          test -s POSTAL2-V10.9.3.2-EQUIP-MENU-LOG.ipa
+          test -s POSTAL2-V10.9.3.3-EQUIP-MENU-LOG.ipa
 
-          ls -lh POSTAL2-V10.9.3.2-EQUIP-MENU-LOG.ipa
+          ls -lh POSTAL2-V10.9.3.3-EQUIP-MENU-LOG.ipa
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: POSTAL2-V10.9.3.2-EQUIP-MENU-LOG
-          path: POSTAL2-V10.9.3.2-EQUIP-MENU-LOG.ipa
+          name: POSTAL2-V10.9.3.3-EQUIP-MENU-LOG
+          path: POSTAL2-V10.9.3.3-EQUIP-MENU-LOG.ipa
           compression-level: 0
           if-no-files-found: error
 
@@ -1139,5 +1185,5 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: POSTAL2-V10.9.3.2-LOGS
+          name: POSTAL2-V10.9.3.3-LOGS
           path: logs/
