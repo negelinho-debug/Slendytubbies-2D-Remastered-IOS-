@@ -1,5 +1,5 @@
 
-name: POSTAL 2 iOS - V10.9.3.5 ORIGINAL PL MENU
+name: POSTAL 2 iOS - V10.9.4.0 MODS BETA
 
 on:
   workflow_dispatch:
@@ -16,6 +16,7 @@ jobs:
   build:
     runs-on: macos-15-intel
     timeout-minutes: 180
+
     env:
       ENGINE_REF: ${{ inputs.engine_ref }}
       IPHONEOS_DEPLOYMENT_TARGET: "16.0"
@@ -23,378 +24,630 @@ jobs:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "8"
       CARGO_TERM_COLOR: never
       BASE_BLOB: "0a2fe810d9864c11b40509d6ca9460ab5454f5dd"
+      PL_BLOB: "9229f1f2a9bc6f0e37735510403f8701059e775e"
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Restore stable campaign builds
+        uses: actions/checkout@v4
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Restore verified V10.9.3.3 source
+      - name: Verify working base
         run: |
           set -e
+
           git cat-file blob "$BASE_BLOB" > "$RUNNER_TEMP/base.yml"
+          git cat-file blob "$PL_BLOB" > "$RUNNER_TEMP/pl.yml"
+
           test "$(git hash-object "$RUNNER_TEMP/base.yml")" = "$BASE_BLOB"
+          test "$(git hash-object "$RUNNER_TEMP/pl.yml")" = "$PL_BLOB"
 
           python3 -m venv "$RUNNER_TEMP/build-env"
+
           "$RUNNER_TEMP/build-env/bin/python" -m pip install PyYAML
 
           mkdir -p logs
 
-      - name: Prepare original menu DLC patch
+          echo "POSTAL 2 BASE VERIFIED"
+          echo "PARADISE LOST BASE VERIFIED"
+
+      - name: Prepare local mods support
         run: |
-          cat > "$RUNNER_TEMP/pl_fix.py" <<'PY'
+          cat > "$RUNNER_TEMP/mod_fix.py" <<'PY'
           from pathlib import Path
 
           def patch(path, old, new):
               p = Path(path)
               s = p.read_text()
-              assert s.count(old) == 1, f'Unexpected source: {path}: {old}'
+
+              assert s.count(old) == 1, (
+                  f"Unexpected source: {path}: {old}"
+              )
+
               p.write_text(s.replace(old, new, 1))
-              print('Patched:', path)
+              print("Patched:", path)
 
-          vm = 'crates/p2-vm/src/util_natives.rs'
+          main = "crates/p2-game/src/main.rs"
 
-          patch(vm,
-              'Native::IsSteamDeck | Native::IsWorkshopBuild | Native::SteamGetAchievement | Native::LaunchDLC => Value::Bool(false),',
-              r'''Native::LaunchDLC => {
-                  let id = args.first().map_or(0, int);
+          patch(
+              main,
+              "mod mobile;",
+              "mod mobile;\nmod local_mods;"
+          )
 
-                  if cfg!(target_os = "ios") && id == 360960 {
+          patch(
+              main,
+              "    mut failed: MessageReader<MapFailed>,",
+              """    mut failed: MessageReader<MapFailed>,
+              mut mod_ui: bevy::ecs::prelude::Local<local_mods::ModUi>,
+              mut mod_loads: MessageWriter<p2_engine::map::LoadMap>,"""
+          )
 
-                      let system = std::env::var_os("HOME").map(|home| {
-                          PathBuf::from(home).join("Documents/GameData/Paradise Lost/System")
+          patch(
+              main,
+              "session.frame(&ctx, menu_rect, &mut contexts, &mut t);",
+              r'''session.frame(&ctx, menu_rect, &mut contexts, &mut t);
+
+              if cfg!(target_os = "ios")
+                  && session.map().is_some_and(|m|
+                      m.eq_ignore_ascii_case("Maps/Startup.fuk")
+                  )
+                  && t.play.world().is_some_and(|world|
+                      world.shows_mouse()
+                  )
+              {
+                  if let Some(package) = local_mods::draw(&ctx, &mut mod_ui) {
+
+                      mod_loads.write(p2_engine::map::LoadMap {
+                          package,
+                          url: None
                       });
-
-                      let available = system.as_ref().is_some_and(|dir| {
-                          ["ParadiseLost.ini", "Postal2.ini", "Default.ini"].iter()
-                              .any(|name| dir.join(name).is_file())
-                      });
-
-                      if available {
-                          self.host.commands.push(
-                              crate::HostCommand::Travel("__IOS_PARADISE_LOST__".into())
-                          );
-
-                          self.diagnostics.log.push(
-                              "PL LAUNCH: requested from original menu".into()
-                          );
-                      } else {
-                          self.diagnostics.log.push(
-                              "PL LAUNCH ERROR: DLC System configuration not found".into()
-                          );
-                      }
-
-                      Value::Bool(available)
-
-                  } else {
-                      Value::Bool(false)
                   }
+
+              } else {
+                  local_mods::close(&mut mod_ui);
+              }'''
+          )
+
+          Path("crates/p2-game/src/local_mods.rs").write_text(r'''
+          use bevy_egui::egui;
+          use std::path::PathBuf;
+          use std::sync::atomic::{AtomicBool, Ordering};
+
+          #[derive(Default)]
+          pub struct ModUi {
+              open: bool,
+              entries: Vec<(String, Vec<String>)>,
+              error: Option<String>,
+          }
+
+          static OPEN: AtomicBool = AtomicBool::new(false);
+
+          pub fn captures_input() -> bool {
+              OPEN.load(Ordering::Relaxed)
+          }
+
+          pub fn close(state: &mut ModUi) {
+              state.open = false;
+              OPEN.store(false, Ordering::Relaxed);
+          }
+
+          fn valid_name(name: &str) -> bool {
+
+              !name.is_empty()
+                  && name != "."
+                  && name != ".."
+                  && !name.contains([
+                      '/', '\\', '|', '\n', '\r'
+                  ])
+          }
+
+          fn refresh(state: &mut ModUi) {
+
+              state.entries.clear();
+              state.error = None;
+
+              let Some(home) = std::env::var_os("HOME") else {
+                  return;
+              };
+
+              let root = PathBuf::from(home)
+                  .join("Documents/GameData/Mods");
+
+              if let Err(error) = std::fs::create_dir_all(&root) {
+                  state.error = Some(error.to_string());
+                  return;
               }
 
-              Native::IsSteamDeck | Native::IsWorkshopBuild | Native::SteamGetAchievement => Value::Bool(false),''')
+              let dirs = match std::fs::read_dir(root) {
 
-          resolve = 'crates/p2-package/src/resolve.rs'
+                  Ok(dirs) => dirs,
 
-          patch(resolve,
-              '        let ini = ["Postal2.ini", "Default.ini"]',
-              r'''        let dlc = cfg!(target_os = "ios") && system_dir.parent()
-                      .and_then(Path::file_name)
-                      .and_then(|s| s.to_str())
-                      .is_some_and(|s| s.eq_ignore_ascii_case("Paradise Lost"));
+                  Err(error) => {
+                      state.error = Some(error.to_string());
+                      return;
+                  }
+              };
 
-                  let names: &[&str] = if dlc {
-                      &["ParadiseLost.ini", "Postal2.ini", "Default.ini"]
-                  } else {
-                      &["Postal2.ini", "Default.ini"]
+              for entry in dirs.flatten() {
+
+                  if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                      continue;
+                  }
+
+                  let Ok(name) = entry.file_name().into_string() else {
+                      continue;
                   };
 
-                  let ini = names''')
+                  if !valid_name(&name) {
+                      continue;
+                  }
 
-          patch(resolve,
-              '        let mut paths = search_paths(&String::from_utf8_lossy(&text));',
-              r'''        let mut paths = if dlc {
-                      Ini::from_bytes(&text)
-                          .get_all("Core.System", "Paths")
-                          .map(str::to_owned)
-                          .collect()
-                  } else {
-                      search_paths(&String::from_utf8_lossy(&text))
-                  };''')
+                  let mut maps = Vec::new();
 
-          patch(resolve,
-              "            let dir = system_dir.join(dir.replace('\\\\', \"/\"));",
-              r'''            let dir = system_dir.join(dir.replace('\\', "/"));
+                  for map in std::fs::read_dir(
+                      entry.path().join("Maps")
+                  ).into_iter().flatten().flatten() {
 
-                      #[cfg(target_os = "ios")]
-                      let dir = if system_dir.parent()
-                          .and_then(Path::file_name)
-                          .and_then(|s| s.to_str())
-                          .is_some_and(|s| s.eq_ignore_ascii_case("Paradise Lost"))
+                      if !map.file_type().is_ok_and(|t| t.is_file()) {
+                          continue;
+                      }
+
+                      let Ok(file) = map.file_name().into_string() else {
+                          continue;
+                      };
+
+                      if valid_name(&file)
+                          && file.to_ascii_lowercase().ends_with(".fuk")
                       {
-                          ios_pl_case_path(&dir).unwrap_or(dir)
-                      } else {
-                          dir
-                      };''')
+                          maps.push(file);
+                      }
+                  }
 
-          patch(resolve,
-              'pub fn search_paths(ini: &str) -> Vec<String> {',
-              r'''#[cfg(target_os = "ios")]
-          fn ios_pl_case_path(path: &Path) -> Option<PathBuf> {
+                  maps.sort_by_key(|s| s.to_ascii_lowercase());
 
-              if path.exists() {
-                  return Some(path.to_path_buf());
+                  state.entries.push((name, maps));
               }
 
-              let name = path.file_name()?.to_str()?;
-              let parent = ios_pl_case_path(path.parent()?)?;
+              state.entries.sort_by_key(|(s, _)|
+                  s.to_ascii_lowercase()
+              );
+          }
 
-              let mut entries = std::fs::read_dir(parent)
-                  .ok()?
-                  .filter_map(Result::ok)
-                  .filter(|e| {
-                      e.file_name()
-                          .to_str()
-                          .is_some_and(|n| n.eq_ignore_ascii_case(name))
+          pub fn draw(
+              ctx: &egui::Context,
+              state: &mut ModUi
+          ) -> Option<String> {
+
+              egui::Area::new(egui::Id::new("ios_mods_button"))
+                  .anchor(egui::Align2::RIGHT_TOP, [-8.0, 8.0])
+                  .order(egui::Order::Foreground)
+                  .show(ctx, |ui| {
+
+                      if ui.button("MODS").clicked() {
+
+                          state.open = !state.open;
+
+                          if state.open {
+                              refresh(state);
+                          }
+                      }
                   });
 
-              let first = entries.next()?.path();
+              OPEN.store(state.open, Ordering::Relaxed);
 
-              if entries.next().is_some() {
+              if !state.open {
                   return None;
               }
 
-              Some(first)
-          }
+              let mut opened = state.open;
+              let mut chosen = None;
 
-          pub fn search_paths(ini: &str) -> Vec<String> {''')
+              egui::Window::new("Local Mods - Beta")
+                  .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                  .default_width(280.0)
+                  .max_height(230.0)
+                  .vscroll(true)
+                  .open(&mut opened)
+                  .show(ctx, |ui| {
 
-          library = 'crates/p2-engine/src/library.rs'
+                      ui.heading("POSTAL 2 MODS");
 
-          patch(library,
-              '        let path = root.join(package);',
-              r'''        let mut path = root.join(package);
+                      ui.label("GameData/Mods/<mod>/Maps/*.fuk");
 
-                  #[cfg(target_os = "ios")]
-                  if root.file_name()
-                      .and_then(|n| n.to_str())
-                      .is_some_and(|n| n.eq_ignore_ascii_case("Paradise Lost"))
-                      && ios_case_path(&path).is_none()
-                  {
-                      if let Some(parent) = root.parent() {
-                          let shared = parent.join(package);
-
-                          if ios_case_path(&shared).is_some() {
-                              path = shared;
-                          }
+                      if ui.button("Refresh").clicked() {
+                          refresh(state);
                       }
-                  }''')
 
-          patch(library,
-              '        [("System", read(&["Postal2.ini", "Default.ini"])), ("User", read(&["User.ini", "DefUser.ini"]))',
-              r'''        let dlc = cfg!(target_os = "ios") && self.system.parent()
-                      .and_then(Path::file_name)
-                      .and_then(|n| n.to_str())
-                      .is_some_and(|n| n.eq_ignore_ascii_case("Paradise Lost"));
+                      if let Some(error) = &state.error {
+                          ui.label(error);
+                      }
 
-                  let system = if dlc {
-                      read(&["ParadiseLost.ini", "Postal2.ini", "Default.ini"])
-                  } else {
-                      read(&["Postal2.ini", "Default.ini"])
-                  };
+                      if state.entries.is_empty() {
+                          ui.label("No local mods found.");
+                      }
 
-                  let user = if dlc {
-                      read(&["PLUser.ini", "User.ini", "DefUser.ini"])
-                  } else {
-                      read(&["User.ini", "DefUser.ini"])
-                  };
+                      for (name, maps) in &state.entries {
 
-                  [("System", system), ("User", user)''')
+                          ui.collapsing(name.as_str(), |ui| {
 
-          saves = 'crates/p2-engine/src/saves.rs'
+                              if maps.is_empty() {
+                                  ui.label("No .fuk maps found");
+                              }
 
-          patch(saves,
-              'pub fn save_dir() -> Option<PathBuf> {\n    Some(crate::game_dir::config_folder()?.join("Save"))\n}',
-              r'''static PL_MODE: std::sync::atomic::AtomicBool =
-                  std::sync::atomic::AtomicBool::new(false);
+                              for map in maps {
 
-          pub fn select_paradise_lost(enabled: bool) {
+                                  if ui.button(map.as_str()).clicked() {
+
+                                      chosen = Some(format!(
+                                          "__IOS_MOD__|{name}|{map}"
+                                      ));
+                                  }
+                              }
+                          });
+                      }
+                  });
+
+              state.open = opened && chosen.is_none();
+
+              OPEN.store(state.open, Ordering::Relaxed);
+
+              chosen
+          }
+          ''')
+
+          inputs = "crates/p2-game/src/input.rs"
+
+          patch(
+              inputs,
+              'crate::mobile::update(&touches, bevy::math::Vec2::new(window.width(), window.height()), captured, &mut mobile_state, &mut input);',
+              r'''crate::mobile::update(&touches, bevy::math::Vec2::new(window.width(), window.height()), captured, &mut mobile_state, &mut input);
+
+              if cfg!(target_os = "ios")
+                  && !captured
+                  && crate::local_mods::captures_input()
+              {
+                  input.cursor = Some([-1000.0, -1000.0]);
+                  input.key_events.retain(|(_, pressed)| !*pressed);
+                  input.held.clear();
+              }'''
+          )
+
+          resolve = "crates/p2-package/src/resolve.rs"
+
+          patch(
+              resolve,
+              '        let dlc = cfg!(target_os = "ios") && system_dir.parent()',
+              r'''        if cfg!(target_os = "ios")
+                  && let Some(mod_root) = system_dir.parent()
+                  && let Some(mods) = mod_root.parent()
+                  && mods.file_name().is_some_and(|n| n == "Mods")
+                  && let Some(base) = mods.parent()
+              {
+                  let base_system = base.join("System");
+
+                  let mut paths = Vec::new();
+
+                  for (folder, ext) in [
+                      ("System", "u"),
+                      ("Maps", "fuk"),
+                      ("Textures", "utx"),
+                      ("Sounds", "uax"),
+                      ("StaticMeshes", "usx"),
+                      ("Animations", "ukx")
+                  ] {
+                      paths.push(
+                          mod_root.join(folder)
+                              .join(format!("*.{ext}"))
+                              .to_string_lossy()
+                              .into_owned()
+                      );
+                  }
+
+                  let ini = ["Postal2.ini", "Default.ini"]
+                      .iter()
+                      .map(|name| base_system.join(name))
+                      .find(|path| path.is_file())
+                      .unwrap_or_else(|| base_system.join("Default.ini"));
+
+                  let bytes = std::fs::read(&ini)
+                      .map_err(|source| ResolveError::Io {
+                          path: ini,
+                          source
+                      })?;
+
+                  let config = Ini::from_bytes(&bytes);
+
+                  for pattern in config.get_all(
+                      "Core.System", "Paths"
+                  ) {
+                      paths.push(
+                          base_system.join(pattern.replace('\\', "/"))
+                              .to_string_lossy()
+                              .into_owned()
+                      );
+                  }
+
+                  paths.extend_from_slice(extra);
+
+                  return Self::new(system_dir, &paths);
+              }
+
+              let dlc = cfg!(target_os = "ios") && system_dir.parent()'''
+          )
+
+          library = "crates/p2-engine/src/library.rs"
+
+          patch(
+              library,
+              '        let found = game.loader.find(name).map(Path::to_path_buf);',
+              r'''        let found = game.loader.find(name).map(Path::to_path_buf);
+
+              #[cfg(target_os = "ios")]
+              if root.parent()
+                  .and_then(Path::file_name)
+                  .is_some_and(|n| n == "Mods")
+              {
+                  if let Some(found) = &found {
+
+                      if found.extension().is_some_and(|ext|
+                          ext.eq_ignore_ascii_case("fuk")
+                      ) {
+                          path = found.clone();
+                      }
+                  }
+              }'''
+          )
+
+          patch(
+              library,
+              'let read = |names: &[&str]| {',
+              r'''let mod_base = self.system.parent()
+                  .and_then(Path::parent)
+                  .filter(|p|
+                      cfg!(target_os = "ios")
+                          && p.file_name().is_some_and(|n| n == "Mods")
+                  )
+                  .and_then(Path::parent)
+                  .map(|p| p.join("System"));
+
+              let read = |names: &[&str]| {'''
+          )
+
+          patch(
+              library,
+              'names.iter().find_map(|name| std::fs::read(self.system.join(name)).ok()).map(|bytes| Ini::from_bytes(&bytes))',
+              r'''names.iter()
+                  .find_map(|name| std::fs::read(self.system.join(name)).ok())
+                  .or_else(|| {
+                      mod_base.as_ref().and_then(|base| {
+                          names.iter().find_map(|name|
+                              std::fs::read(base.join(name)).ok()
+                          )
+                      })
+                  })
+                  .map(|bytes| Ini::from_bytes(&bytes))'''
+          )
+
+          saves = "crates/p2-engine/src/saves.rs"
+
+          patch(
+              saves,
+              'static PL_MODE: std::sync::atomic::AtomicBool',
+              r'''static MOD_SAVE: std::sync::Mutex<Option<String>> =
+                  std::sync::Mutex::new(None);
+
+          pub fn select_local_mod(name: &str) {
 
               finish_writes();
 
               PL_MODE.store(
-                  enabled,
+                  false,
                   std::sync::atomic::Ordering::Relaxed
               );
+
+              *MOD_SAVE.lock()
+                  .unwrap_or_else(PoisonError::into_inner) =
+                  Some(name.to_owned());
           }
 
-          pub fn is_paradise_lost() -> bool {
-              PL_MODE.load(std::sync::atomic::Ordering::Relaxed)
-          }
+          static PL_MODE: std::sync::atomic::AtomicBool'''
+          )
 
-          pub fn save_dir() -> Option<PathBuf> {
+          patch(
+              saves,
+              'pub fn select_paradise_lost(enabled: bool) {',
+              r'''pub fn select_paradise_lost(enabled: bool) {
 
-              let folder = if is_paradise_lost() {
-                  "Save-ParadiseLost"
-              } else {
-                  "Save"
-              };
+              finish_writes();
 
-              Some(crate::game_dir::config_folder()?.join(folder))
-          }''')
+              *MOD_SAVE.lock()
+                  .unwrap_or_else(PoisonError::into_inner) = None;'''
+          )
 
-          launcher = 'crates/p2-game/src/launcher.rs'
+          patch(
+              saves,
+              'pub fn save_dir() -> Option<PathBuf> {',
+              r'''pub fn save_dir() -> Option<PathBuf> {
 
-          patch(launcher,
-              'Ok((package, session)) => {',
-              '''Ok((package, session)) => {
-                  p2_engine::saves::select_paradise_lost(false);''')
-
-          maps = 'crates/p2-engine/src/map/mod.rs'
-
-          patch(maps,
-              'None => vm.find_class("GameTypes", "AWPGameInfo").or_else(|_| vm.find_class("Engine", "GameInfo")),',
-              r'''None if cfg!(target_os = "ios") && crate::saves::is_paradise_lost() => vm.find_class("PLGame", "PLGameInfo"),
-                  None => vm.find_class("GameTypes", "AWPGameInfo").or_else(|_| vm.find_class("Engine", "GameInfo")),''')
-
-          load = 'crates/p2-engine/src/map/load.rs'
-
-          patch(load,
-              '    // A URL that names no map restarts the one shown.',
-              r'''    if cfg!(target_os = "ios") && url == "__IOS_PARADISE_LOST__" {
-                  loads.write(LoadMap {
-                      package: url,
-                      url: None
-                  });
-
-                  return;
-              }
-
-              // A URL that names no map restarts the one shown.''')
-
-          patch(load,
-              'fn begin_loads(',
-              r'''fn pl_start(root: &std::path::Path) -> std::result::Result<(std::path::PathBuf, String), String> {
-
-              let dlc = root.join("Paradise Lost");
-              let system = dlc.join("System");
-
-              let ini = ["ParadiseLost.ini", "Postal2.ini", "Default.ini"]
-                  .iter()
-                  .map(|name| system.join(name))
-                  .find(|p| p.is_file())
-                  .ok_or_else(|| "Paradise Lost: missing System INI".to_owned())?;
-
-              let config = p2_package::Ini::read(&ini)
-                  .map_err(|e| e.to_string())?;
-
-              let local = config.get("URL", "LocalMap")
-                  .unwrap_or("Startup.fuk");
-
-              let name = local.split(['?', '#'])
-                  .next()
-                  .unwrap_or(local)
-                  .trim()
-                  .rsplit(['/', '\\'])
-                  .next()
-                  .unwrap_or(local);
-
-              let package = map_package(name);
-
-              let stem = std::path::Path::new(&package)
-                  .file_stem()
-                  .and_then(|s| s.to_str())
-                  .ok_or_else(|| "Paradise Lost: invalid startup map".to_owned())?;
-
-              let loader = p2_package::Loader::open(&system)
-                  .map_err(|e| e.to_string())?;
-
-              let found = loader.find(stem)
-                  .ok_or_else(|| format!(
-                      "Paradise Lost: map {stem} missing from search paths"
-                  ))?;
-
-              if loader.find("PLGame").is_none() {
-                  return Err("Paradise Lost: missing PLGame package".into());
-              }
-
-              crate::diagnostics::ios_stage(
-                  &format!(
-                      "PL START: ini={ini:?}; map={found:?}; dialog={:?}",
-                      loader.find("PL-Dialog")
-                  )
-              );
-
-              if loader.find("PL-Dialog").is_none() {
-                  crate::diagnostics::all_bug(
-                      "WARN",
-                      "ParadiseLost",
-                      "PL-Dialog package missing from DLC paths"
+              if let Some(name) = MOD_SAVE.lock()
+                  .unwrap_or_else(PoisonError::into_inner)
+                  .as_ref()
+              {
+                  return Some(
+                      crate::game_dir::config_folder()?
+                          .join(format!("Save-Mod-{name}"))
                   );
-              }
+              }'''
+          )
 
-              Ok((dlc, package))
-          }
+          load = "crates/p2-engine/src/map/load.rs"
 
-          fn begin_loads(''')
+          patch(
+              load,
+              'let Some(LoadMap { mut package, url }) = loads.read().last().cloned() else { return };',
+              r'''let Some(LoadMap { mut package, mut url }) = loads.read().last().cloned() else { return };
 
-          patch(load,
-              '    let Some(LoadMap { package, url }) = loads.read().last().cloned() else { return };',
-              r'''    let Some(LoadMap { mut package, url }) = loads.read().last().cloned() else { return };
+              if cfg!(target_os = "ios")
+                  && package.starts_with("__IOS_MOD__|")
+              {
+                  let request = (|| -> std::result::Result<_, String> {
 
-              if cfg!(target_os = "ios") && package == "__IOS_PARADISE_LOST__" {
+                      let (_, request) = package.split_once('|')
+                          .ok_or("Bad mod request")?;
 
-                  let (root, start) = match pl_start(session.root()) {
+                      let (name, map) = request.split_once('|')
+                          .ok_or("Bad map request")?;
 
-                      Ok(result) => result,
+                      let valid = |s: &str| {
+                          !s.is_empty()
+                              && s != "."
+                              && s != ".."
+                              && !s.contains([
+                                  '/', '\\', '|', '\n', '\r'
+                              ])
+                      };
+
+                      if !valid(name)
+                          || !valid(map)
+                          || !map.to_ascii_lowercase().ends_with(".fuk")
+                      {
+                          return Err("Invalid mod or map name".into());
+                      }
+
+                      let home = std::env::var_os("HOME")
+                          .ok_or("HOME missing")?;
+
+                      let root = PathBuf::from(home)
+                          .join("Documents/GameData/Mods")
+                          .join(name);
+
+                      let path = root.join("Maps").join(map);
+
+                      if !path.is_file() {
+                          return Err("Mod map missing".into());
+                      }
+
+                      let system = root.join("System");
+
+                      std::fs::create_dir_all(&system)
+                          .map_err(|e| e.to_string())?;
+
+                      let loader = Loader::open(&system)
+                          .map_err(|e| e.to_string())?;
+
+                      let stem = Path::new(map)
+                          .file_stem()
+                          .and_then(|s| s.to_str())
+                          .ok_or("Bad map name")?;
+
+                      if !loader.find(stem).is_some_and(|found| {
+                          found.canonicalize().ok()
+                              .zip(path.canonicalize().ok())
+                              .is_some_and(|(a, b)| a == b)
+                      }) {
+                          return Err(
+                              "Mod map missing or package collision".into()
+                          );
+                      }
+
+                      let game = Ini::read(&root.join("mod.ini"))
+                          .ok()
+                          .and_then(|ini| {
+                              ini.get("URL", "Game").map(str::to_owned)
+                          });
+
+                      let game = game.filter(|s| {
+                          s.contains('.')
+                              && s.chars().all(|c| {
+                                  c.is_ascii_alphanumeric()
+                                      || c == '_'
+                                      || c == '.'
+                              })
+                      });
+
+                      Ok((
+                          root,
+                          name.to_owned(),
+                          map_package(map),
+                          game.map(|g| format!("?Game={g}"))
+                      ))
+
+                  })();
+
+                  match request {
+
+                      Ok((root, name, start, options)) => {
+
+                          crate::saves::finish_writes();
+
+                          drop(t.play.take_vm());
+
+                          session.clear(&mut t);
+
+                          *t.hud = Hud::default();
+
+                          *t.switches = MaterialSwitches::default();
+
+                          t.scenes.write(
+                              crate::mesh_view::SceneChange::Clear
+                          );
+
+                          *session = Session::new(root);
+
+                          crate::saves::select_local_mod(&name);
+
+                          crate::diagnostics::ios_stage(
+                              &format!(
+                                  "MOD START: {name}; {start}; {options:?}"
+                              )
+                          );
+
+                          package = start;
+                          url = options;
+                      }
 
                       Err(error) => {
+
                           crate::diagnostics::all_bug(
                               "ERROR",
-                              "ParadiseLost",
+                              "LocalMods",
                               &error
                           );
 
                           failed.write(MapFailed(error));
+
                           next.set(MapState::Empty);
 
                           return;
                       }
-                  };
+                  }
+              }'''
+          )
 
-                  crate::saves::finish_writes();
+          game_dir = "crates/p2-engine/src/game_dir.rs"
 
-                  drop(t.play.take_vm());
+          patch(
+              game_dir,
+              'let path = documents.join("GameData");',
+              '''let path = documents.join("GameData");
 
-                  session.clear(&mut t);
+                  let _ = std::fs::create_dir_all(
+                      path.join("Mods")
+                  );'''
+          )
 
-                  *t.hud = Hud::default();
-                  *t.switches = MaterialSwitches::default();
-
-                  t.scenes.write(
-                      crate::mesh_view::SceneChange::Clear
-                  );
-
-                  *session = Session::new(root);
-
-                  crate::saves::select_paradise_lost(true);
-
-                  crate::diagnostics::ios_stage(
-                      "PL LAUNCH: new session; separate save directory"
-                  );
-
-                  package = start;
-              }''')
-
-          print('ORIGINAL MENU PARADISE LOST PATCH APPLIED')
-          print('ORIGINAL POSTAL 2 MENU PRESERVED')
-          print('NATIVE DLC SWITCH ENABLED')
-          print('SEPARATE DLC SAVE SLOTS ENABLED')
+          print("LOCAL MODS BETA PATCH COMPLETE")
+          print("PARADISE LOST PRESERVED")
+          print("BASE CAMPAIGN PRESERVED")
+          print("APOCALYPSE WEEKEND PRESERVED")
+          print("MULTIPLAYER NOT MODIFIED")
           PY
 
-          python3 -m py_compile "$RUNNER_TEMP/pl_fix.py"
+          python3 -m py_compile "$RUNNER_TEMP/mod_fix.py"
 
-      - name: Build native iOS IPA
+      - name: Compile complete POSTAL 2 iOS
         run: |
           set -euo pipefail
 
@@ -404,29 +657,54 @@ jobs:
           import yaml
           from pathlib import Path
 
-          root = Path.cwd()
-          temp = Path(os.environ['RUNNER_TEMP'])
+          workspace = Path.cwd()
+          temp = Path(os.environ["RUNNER_TEMP"])
 
           base = yaml.safe_load(
-              (temp / 'base.yml').read_text()
+              (temp / "base.yml").read_text()
+          )
+
+          pl = yaml.safe_load(
+              (temp / "pl.yml").read_text()
+          )
+
+          pl_step = next(
+              step for step in pl["jobs"]["build"]["steps"]
+              if step.get("name") == "Prepare original menu DLC patch"
+          )
+
+          subprocess.run(
+              ["bash", "-eo", "pipefail", "-c", pl_step["run"]],
+              cwd=workspace,
+              check=True
           )
 
           patched = False
 
-          for step in base['jobs']['build']['steps']:
+          for step in base["jobs"]["build"]["steps"]:
 
-              if 'run' not in step:
+              if "run" not in step:
                   continue
 
-              name = step.get('name', 'Build')
+              name = step.get("name", "Build")
 
-              if name == 'Clean and verify source patches':
+              if name == "Clean and verify source patches":
 
-                  print("::group::Original menu DLC fix", flush=True)
+                  print("::group::Restore Paradise Lost", flush=True)
 
                   subprocess.run(
-                      ['python3', str(temp / 'pl_fix.py')],
-                      cwd=root / 'engine',
+                      ["python3", str(temp / "pl_fix.py")],
+                      cwd=workspace / "engine",
+                      check=True
+                  )
+
+                  print("::endgroup::", flush=True)
+
+                  print("::group::Install local mods patch", flush=True)
+
+                  subprocess.run(
+                      ["python3", str(temp / "mod_fix.py")],
+                      cwd=workspace / "engine",
                       check=True
                   )
 
@@ -434,64 +712,69 @@ jobs:
 
                   print("::endgroup::", flush=True)
 
-              script = step['run']
+              script = step["run"]
 
               script = script.replace(
-                  'V10.9.3.3',
-                  'V10.9.3.5'
+                  "V10.9.3.3",
+                  "V10.9.4.0"
               )
 
               script = script.replace(
-                  '10933',
-                  '10935'
+                  "10933",
+                  "10940"
               )
 
               script = script.replace(
-                  'EQUIP-MENU-LOG',
-                  'ORIGINAL-PL-MENU'
+                  "'10.9.3'",
+                  "'10.9.4'"
               )
 
               script = script.replace(
-                  'EQUIP MENU LOG',
-                  'ORIGINAL PL MENU'
+                  "EQUIP-MENU-LOG",
+                  "LOCAL-MODS-BETA"
               )
 
-              print(f'::group::{name}', flush=True)
+              script = script.replace(
+                  "EQUIP MENU LOG",
+                  "LOCAL MODS BETA"
+              )
+
+              print(f"::group::{name}", flush=True)
 
               subprocess.run(
-                  ['bash', '-eo', 'pipefail', '-c', script],
-                  cwd=root / step.get('working-directory', '.'),
+                  ["bash", "-eo", "pipefail", "-c", script],
+                  cwd=workspace / step.get("working-directory", "."),
                   env=os.environ.copy(),
                   check=True
               )
 
-              print('::endgroup::', flush=True)
+              print("::endgroup::", flush=True)
 
-          assert patched, 'DLC patch was not applied'
+          assert patched, "Mods patch was not applied"
 
-          ipa = root / 'POSTAL2-V10.9.3.5-ORIGINAL-PL-MENU.ipa'
+          ipa = workspace / "POSTAL2-V10.9.4.0-LOCAL-MODS-BETA.ipa"
 
           assert ipa.is_file()
           assert ipa.stat().st_size > 0
 
-          print('POSTAL 2 V10.9.3.5 BUILD SUCCESS')
+          print("POSTAL 2 IOS V10.9.4.0 BUILD SUCCESS")
           PY
 
-      - name: Verify final IPA
+      - name: Verify IPA
         run: |
           set -e
 
-          test -s POSTAL2-V10.9.3.5-ORIGINAL-PL-MENU.ipa
+          test -s POSTAL2-V10.9.4.0-LOCAL-MODS-BETA.ipa
 
-          unzip -tq POSTAL2-V10.9.3.5-ORIGINAL-PL-MENU.ipa
+          unzip -tq POSTAL2-V10.9.4.0-LOCAL-MODS-BETA.ipa
 
-          ls -lh POSTAL2-V10.9.3.5-ORIGINAL-PL-MENU.ipa
+          ls -lh POSTAL2-V10.9.4.0-LOCAL-MODS-BETA.ipa
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: POSTAL2-V10.9.3.5-ORIGINAL-PL-MENU
-          path: POSTAL2-V10.9.3.5-ORIGINAL-PL-MENU.ipa
+          name: POSTAL2-V10.9.4.0-LOCAL-MODS-BETA
+          path: POSTAL2-V10.9.4.0-LOCAL-MODS-BETA.ipa
           compression-level: 0
           if-no-files-found: error
 
@@ -499,5 +782,5 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: POSTAL2-V10.9.3.5-LOGS
+          name: POSTAL2-V10.9.4.0-LOGS
           path: logs/
