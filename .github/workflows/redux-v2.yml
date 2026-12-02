@@ -1,0 +1,408 @@
+
+name: POSTAL Redux iOS - V0.0.2 AUTO DOWNLOAD
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  download-and-scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    env:
+      APP_ID: "401680"
+      GAME_DIR: ${{ github.workspace }}/original/Redux
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check repository privacy
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+
+          PRIVATE=$(gh api \
+            "repos/$GITHUB_REPOSITORY" \
+            --jq '.private')
+
+          if [ "$PRIVATE" != "true" ]; then
+            echo "ERROR: Private repository required."
+            exit 1
+          fi
+
+          mkdir -p logs original output
+
+          echo "POSTAL REDUX IOS"
+          echo "VERSION: 0.0.2"
+          echo "TARGET: IPHONE 12"
+          echo "ARCHITECTURE: ARM64"
+          echo "MODE: ORIGINAL GAME DOWNLOAD"
+
+      - name: Install SteamCMD
+        run: |
+          set -e
+
+          sudo apt-get update -qq
+
+          sudo apt-get install -y \
+            lib32gcc-s1 \
+            libc6-i386 \
+            curl \
+            zip \
+            unzip
+
+          mkdir -p "$HOME/steamcmd"
+
+          curl -fL --retry 3 \
+            https://steamcdn-a.akamaihd.net/client/installer/steamcmd_linux.tar.gz \
+            -o "$RUNNER_TEMP/steamcmd.tar.gz"
+
+          tar -xzf "$RUNNER_TEMP/steamcmd.tar.gz" \
+            -C "$HOME/steamcmd"
+
+          "$HOME/steamcmd/steamcmd.sh" +quit
+
+      - name: Download original POSTAL Redux
+        env:
+          STEAM_USER: ${{ secrets.STEAM_USER }}
+          STEAM_PASSWORD: ${{ secrets.STEAM_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$GAME_DIR"
+
+          if [ -n "${STEAM_USER:-}" ] && \
+             [ -n "${STEAM_PASSWORD:-}" ]; then
+
+            echo "Using licensed Steam account"
+
+            LOGIN=("$STEAM_USER" "$STEAM_PASSWORD")
+
+          else
+
+            echo "Trying anonymous download"
+
+            LOGIN=(anonymous)
+
+          fi
+
+          set +e
+
+          timeout 2400 "$HOME/steamcmd/steamcmd.sh" \
+            +@ShutdownOnFailedCommand 1 \
+            +@NoPromptForPassword 1 \
+            +@sSteamCmdForcePlatformType windows \
+            +force_install_dir "$GAME_DIR" \
+            +login "${LOGIN[@]}" \
+            +app_update "$APP_ID" validate \
+            +quit \
+            </dev/null \
+            > "$RUNNER_TEMP/steam-download.log" 2>&1
+
+          RESULT=$?
+
+          set -e
+
+          if [ "$RESULT" -ne 0 ]; then
+
+            echo "DOWNLOAD FAILED" \
+              | tee logs/download-status.txt
+
+            if grep -qi "No subscription" \
+              "$RUNNER_TEMP/steam-download.log"; then
+
+              echo "Steam ownership authentication required" \
+                | tee -a logs/download-status.txt
+
+            fi
+
+            if grep -Eqi "Steam Guard|Two.factor|confirmation" \
+              "$RUNNER_TEMP/steam-download.log"; then
+
+              echo "Steam Guard authentication required" \
+                | tee -a logs/download-status.txt
+
+            fi
+
+            exit 1
+
+          fi
+
+          if ! grep -Fq \
+            "Success! App '$APP_ID' fully installed" \
+            "$RUNNER_TEMP/steam-download.log"; then
+
+            echo "Installation not confirmed by Steam" \
+              | tee logs/download-status.txt
+
+            exit 1
+
+          fi
+
+          if ! find "$GAME_DIR" -type f -iname '*.pak' \
+            | grep -q .; then
+
+            echo "ERROR: Unreal game packages missing" \
+              | tee logs/download-status.txt
+
+            exit 1
+
+          fi
+
+          du -sh "$GAME_DIR"
+
+          echo "POSTAL REDUX DOWNLOAD SUCCESS" \
+            | tee logs/download-status.txt
+
+      - name: Create Unreal Engine scanner
+        run: |
+          cat > scan.py <<'PY'
+          import os
+          import re
+          import struct
+          from pathlib import Path
+
+          root = Path(os.environ["GAME_DIR"])
+
+          files = [
+              p for p in root.rglob("*")
+              if p.is_file()
+          ]
+
+          total = sum(p.stat().st_size for p in files)
+
+          print("=" * 50)
+          print("POSTAL REDUX IOS V0.0.2")
+          print("ORIGINAL ENGINE CHECK")
+          print("=" * 50)
+
+          print("Game directory:", root)
+          print("Files:", len(files))
+          print("Size MiB:", round(total / 1048576, 2))
+          print("Engine family: Unreal Engine 4")
+          print("Target: iPhone 12")
+          print("Target architecture: ARM64")
+
+          extensions = {
+              "PAK PACKAGES": ".pak",
+              "UNREAL ASSETS": ".uasset",
+              "UNREAL MAPS": ".umap",
+              "PROJECT FILES": ".uproject",
+              "WINDOWS EXECUTABLES": ".exe",
+              "WINDOWS LIBRARIES": ".dll",
+              "CONFIGURATION": ".ini",
+              "SHADERS": ".ushaderbytecode",
+              "CPP SOURCE FILES": ".cpp",
+              "BUILD RULES": ".build.cs",
+              "UNREAL PLUGINS": ".uplugin"
+          }
+
+          for label, ext in extensions.items():
+
+              found = [
+                  p for p in files
+                  if p.name.lower().endswith(ext)
+              ]
+
+              print()
+              print(label, ":", len(found))
+
+              for p in found[:100]:
+                  print(
+                      p.relative_to(root),
+                      round(p.stat().st_size / 1048576, 2),
+                      "MiB"
+                  )
+
+          versions = set()
+          architectures = set()
+
+          print()
+          print("BINARY ANALYSIS")
+
+          for p in files:
+
+              if p.suffix.lower() not in (".exe", ".dll"):
+                  continue
+
+              with p.open("rb") as f:
+
+                  header = f.read(64)
+
+                  if len(header) >= 64 and header[:2] == b"MZ":
+
+                      offset = struct.unpack_from(
+                          "<I", header, 60
+                      )[0]
+
+                      f.seek(offset)
+                      pe = f.read(6)
+
+                      if len(pe) == 6 and pe[:4] == b"PE\x00\x00":
+
+                          machine = struct.unpack_from(
+                              "<H", pe, 4
+                          )[0]
+
+                          arch = {
+                              0x8664: "x86_64",
+                              0x014c: "x86",
+                              0xaa64: "ARM64"
+                          }.get(machine, hex(machine))
+
+                          architectures.add(arch)
+
+                          print(p.relative_to(root), arch)
+
+              if "shipping" not in p.name.lower():
+                  continue
+
+              with p.open("rb") as f:
+
+                  tail = b""
+
+                  while True:
+
+                      chunk = f.read(1048576)
+
+                      if not chunk:
+                          break
+
+                      data = tail + chunk
+
+                      for match in re.findall(
+                          rb"UE4[+_-]Release[+-]4\.\d+(?:\.\d+)?",
+                          data
+                      ):
+                          versions.add(
+                              match.decode(errors="replace")
+                          )
+
+                      tail = data[-256:]
+
+          paks = [
+              p for p in files
+              if p.suffix.lower() == ".pak"
+          ]
+
+          print()
+          print("PAK ANALYSIS")
+
+          for p in paks:
+
+              with p.open("rb") as f:
+
+                  f.seek(max(0, p.stat().st_size - 4096))
+
+                  tail = f.read()
+
+              magic = struct.pack("<I", 0x5A6F12E1)
+
+              index = tail.rfind(magic)
+
+              version = "UNKNOWN"
+
+              if index >= 0 and index + 8 <= len(tail):
+
+                  version = struct.unpack_from(
+                      "<I", tail, index + 4
+                  )[0]
+
+              print("PACKAGE:", p.relative_to(root))
+              print("PAK VERSION CANDIDATE:", version)
+              print("SIZE MiB:", round(
+                  p.stat().st_size / 1048576, 2
+              ))
+
+          projects = [
+              p for p in files
+              if p.suffix.lower() == ".uproject"
+          ]
+
+          sources = [
+              p for p in files
+              if p.suffix.lower() == ".cpp"
+          ]
+
+          print()
+          print("=" * 50)
+          print("FINAL PORT REPORT")
+          print("=" * 50)
+
+          print("UE4 VERSION CANDIDATES:",
+                sorted(versions) or "UNKNOWN")
+
+          print("ARCHITECTURES:",
+                sorted(architectures) or "UNKNOWN")
+
+          print("PAK FILES:", len(paks))
+          print("PROJECT FILES:", len(projects))
+          print("SOURCE FILES:", len(sources))
+
+          if projects and sources:
+
+              print("STATUS: SOURCE PROJECT CANDIDATE")
+
+          elif paks:
+
+              print("STATUS: COOKED ORIGINAL GAME DATA")
+              print("NATIVE REBUILD: NOT YET AVAILABLE")
+              print("ENGINE ADAPTATION REQUIRED")
+
+          else:
+
+              print("STATUS: MANUAL ANALYSIS REQUIRED")
+
+          print("ORIGINAL GAME DOWNLOADED")
+          print("IOS COMPATIBILITY: NOT VERIFIED")
+          print("IPA BUILD: NOT STARTED")
+          print("SCAN COMPLETE")
+          PY
+
+      - name: Analyze original game
+        run: |
+          set -o pipefail
+
+          python3 scan.py | tee logs/redux-engine.txt
+
+      - name: Create original game archive
+        run: |
+          set -e
+
+          cd original
+
+          zip -q -r -1 \
+            ../output/Redux.zip \
+            Redux
+
+          cd ..
+
+          test -s output/Redux.zip
+
+          unzip -tq output/Redux.zip
+
+          sha256sum output/Redux.zip \
+            > logs/game-sha256.txt
+
+          ls -lh output/Redux.zip
+
+      - name: Upload original game files
+        uses: actions/upload-artifact@v4
+        with:
+          name: POSTAL-REDUX-GAME-DATA
+          path: output/Redux.zip
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload engine report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: POSTAL-REDUX-V0.0.2-ENGINE-CHECK
+          path: logs/
+          retention-days: 7
