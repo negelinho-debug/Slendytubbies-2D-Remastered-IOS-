@@ -1,5 +1,5 @@
 
-name: POSTAL Redux iOS - V0.0.3 PUBLIC FIX
+name: POSTAL Redux iOS - V0.0.4 STARTUP FIX
 
 on:
   workflow_dispatch:
@@ -8,30 +8,35 @@ permissions:
   contents: read
 
 jobs:
-  engine-check:
+  download-and-scan:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
 
     env:
       APP_ID: "401680"
-      GAME_DIR: ${{ runner.temp }}/Redux
+      GAME_DIR: ${{ github.workspace }}/original/Redux
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Prepare project
         run: |
+          set -e
+
           mkdir -p logs "$GAME_DIR"
 
           echo "POSTAL REDUX IOS"
-          echo "VERSION: 0.0.3"
+          echo "VERSION: 0.0.4"
           echo "PUBLIC REPOSITORY SUPPORTED"
-          echo "TARGET: IPHONE 12"
-          echo "ARCHITECTURE: ARM64"
+          echo "TARGET DEVICE: IPHONE 12"
+          echo "TARGET ARCHITECTURE: ARM64"
+          echo "STARTUP FIX APPLIED"
 
       - name: Install SteamCMD
         run: |
-          set -e
+          set -euo pipefail
 
           sudo apt-get update -qq
 
@@ -51,11 +56,12 @@ jobs:
 
           "$HOME/steamcmd/steamcmd.sh" +quit
 
-      - name: Download POSTAL Redux
+      - name: Download original POSTAL Redux
         run: |
           set -euo pipefail
 
-          echo "Downloading POSTAL Redux"
+          echo "STEAM APP ID: $APP_ID"
+          echo "Downloading original Windows version"
 
           set +e
 
@@ -74,12 +80,13 @@ jobs:
 
           set -e
 
-          if [ "$RESULT" -ne 0 ] || \
-             [ -z "$(find "$GAME_DIR" -type f \
-             -iname '*.pak' -print -quit)" ]; then
+          tail -n 60 "$RUNNER_TEMP/download.log" \
+            > logs/download-status.txt
+
+          if [ "$RESULT" -ne 0 ]; then
 
             echo "DOWNLOAD FAILED" \
-              | tee logs/download-status.txt
+              | tee -a logs/download-status.txt
 
             if grep -Eqi \
               "No subscription|Missing license" \
@@ -90,19 +97,37 @@ jobs:
 
             fi
 
-            tail -n 40 "$RUNNER_TEMP/download.log" \
-              >> logs/download-status.txt
+            exit 1
+
+          fi
+
+          if ! grep -Fq \
+            "Success! App '$APP_ID' fully installed" \
+            "$RUNNER_TEMP/download.log"; then
+
+            echo "INSTALLATION NOT CONFIRMED" \
+              | tee -a logs/download-status.txt
+
+            exit 1
+
+          fi
+
+          if [ -z "$(find "$GAME_DIR" \
+              -type f -iname '*.pak' -print -quit)" ]; then
+
+            echo "GAME PACKAGES NOT FOUND" \
+              | tee -a logs/download-status.txt
 
             exit 1
 
           fi
 
           echo "DOWNLOAD SUCCESS" \
-            | tee logs/download-status.txt
+            | tee -a logs/download-status.txt
 
           du -sh "$GAME_DIR"
 
-      - name: Analyze original game
+      - name: Analyze Unreal Engine
         run: |
           set -o pipefail
 
@@ -123,25 +148,26 @@ jobs:
               p.stat().st_size for p in files
           )
 
-          print("=" * 45)
-          print("POSTAL REDUX ENGINE CHECK")
-          print("=" * 45)
+          print("=" * 50)
+          print("POSTAL REDUX IOS ENGINE CHECK")
+          print("=" * 50)
 
-          print("VERSION: 0.0.3")
+          print("VERSION: 0.0.4")
           print("FILES:", len(files))
           print("SIZE MiB:", round(total / 1048576, 2))
-          print("TARGET: IOS ARM64")
+          print("TARGET: IPHONE 12")
+          print("ARCHITECTURE TARGET: ARM64")
 
           extensions = {
-              "PAK": ".pak",
-              "MAPS": ".umap",
-              "ASSETS": ".uasset",
-              "PROJECTS": ".uproject",
-              "EXECUTABLES": ".exe",
-              "LIBRARIES": ".dll",
-              "CONFIGS": ".ini",
-              "SOURCES": ".cpp",
-              "PLUGINS": ".uplugin"
+              "PAK PACKAGES": ".pak",
+              "UNREAL MAPS": ".umap",
+              "UNREAL ASSETS": ".uasset",
+              "PROJECT FILES": ".uproject",
+              "WINDOWS EXECUTABLES": ".exe",
+              "WINDOWS LIBRARIES": ".dll",
+              "CONFIGURATION": ".ini",
+              "SOURCE FILES": ".cpp",
+              "UNREAL PLUGINS": ".uplugin"
           }
 
           for label, ext in extensions.items():
@@ -169,7 +195,7 @@ jobs:
           architectures = set()
 
           print()
-          print("BINARY ANALYSIS")
+          print("EXECUTABLE ANALYSIS")
 
           for p in files:
 
@@ -182,33 +208,45 @@ jobs:
 
                   header = f.read(64)
 
-                  if len(header) >= 64 and header[:2] == b"MZ":
+                  if (
+                      len(header) >= 64
+                      and header[:2] == b"MZ"
+                  ):
 
                       offset = struct.unpack_from(
-                          "<I", header, 60
+                          "<I",
+                          header,
+                          60
                       )[0]
 
-                      f.seek(offset)
-                      pe = f.read(6)
+                      if offset + 6 <= p.stat().st_size:
 
-                      if len(pe) == 6 and pe[:4] == b"PE\x00\x00":
+                          f.seek(offset)
+                          pe = f.read(6)
 
-                          machine = struct.unpack_from(
-                              "<H", pe, 4
-                          )[0]
+                          if pe[:4] == b"PE\x00\x00":
 
-                          arch = {
-                              0x8664: "x86_64",
-                              0x014c: "x86",
-                              0xaa64: "ARM64"
-                          }.get(machine, hex(machine))
+                              machine = struct.unpack_from(
+                                  "<H",
+                                  pe,
+                                  4
+                              )[0]
 
-                          architectures.add(arch)
+                              arch = {
+                                  0x8664: "x86_64",
+                                  0x014c: "x86",
+                                  0xaa64: "ARM64"
+                              }.get(
+                                  machine,
+                                  hex(machine)
+                              )
 
-                          print(
-                              p.relative_to(root),
-                              arch
-                          )
+                              architectures.add(arch)
+
+                              print(
+                                  p.relative_to(root),
+                                  arch
+                              )
 
               if "shipping" not in p.name.lower():
                   continue
@@ -242,7 +280,7 @@ jobs:
                       tail = data[-256:]
 
           print()
-          print("PAK ANALYSIS")
+          print("UNREAL PAK ANALYSIS")
 
           paks = [
               p for p in files
@@ -266,6 +304,7 @@ jobs:
               )
 
               index = tail.rfind(magic)
+
               version = "UNKNOWN"
 
               if index >= 0 and index + 8 <= len(tail):
@@ -281,7 +320,10 @@ jobs:
 
               print(
                   "SIZE MiB:",
-                  round(p.stat().st_size / 1048576, 2)
+                  round(
+                      p.stat().st_size / 1048576,
+                      2
+                  )
               )
 
           projects = [
@@ -295,12 +337,12 @@ jobs:
           ]
 
           print()
-          print("=" * 45)
+          print("=" * 50)
           print("FINAL PORT REPORT")
-          print("=" * 45)
+          print("=" * 50)
 
           print(
-              "UE4 VERSION:",
+              "UE4 VERSION CANDIDATES:",
               sorted(versions) or "UNKNOWN"
           )
 
@@ -315,30 +357,35 @@ jobs:
 
           if projects and sources:
 
-              print("STATUS: SOURCE PROJECT CANDIDATE")
+              print("SOURCE PROJECT CANDIDATE")
+
+          elif paks:
+
+              print("COOKED ORIGINAL GAME DATA")
+              print("ENGINE REIMPLEMENTATION OR SOURCE REQUIRED")
 
           else:
 
-              print("STATUS: COOKED GAME DATA")
-              print("NATIVE REBUILD: NOT VERIFIED")
+              print("MANUAL ANALYSIS REQUIRED")
 
           print("ORIGINAL GAME SCANNED")
-          print("IOS TARGET: ARM64")
+          print("IOS COMPATIBILITY: NOT VERIFIED")
           print("IPA: NOT BUILT")
           print("SCAN COMPLETE")
           PY
 
-      - name: Upload engine report
+      - name: Upload diagnostic report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: POSTAL-REDUX-V0.0.3-ENGINE-CHECK
+          name: POSTAL-REDUX-V0.0.4-ENGINE-CHECK
           path: logs/
           retention-days: 7
+          if-no-files-found: warn
 
       - name: Clean downloaded game
         if: always()
         run: |
-          rm -rf "$GAME_DIR"
+          rm -rf -- "$GAME_DIR"
 
           echo "CLEANUP COMPLETE"
