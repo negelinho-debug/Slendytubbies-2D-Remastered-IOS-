@@ -1,0 +1,280 @@
+
+name: POSTAL Redux iOS - V0.0.1 ENGINE CHECK
+
+on:
+  workflow_dispatch:
+    inputs:
+      archive_tag:
+        description: "Optional private release containing Redux.zip"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  engine-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      APP_ID: "401680"
+      TARGET_DEVICE: "iPhone 12"
+      TARGET_ARCH: "arm64"
+      TARGET_OS: "iOS"
+      ARCHIVE_TAG: ${{ inputs.archive_tag }}
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare scanner
+        run: |
+          mkdir -p logs
+          mkdir -p original
+
+          echo "POSTAL REDUX IOS PROJECT"
+          echo "VERSION: 0.0.1"
+          echo "TARGET: ARM64 IOS"
+          echo "JIT: DISABLED"
+
+      - name: Check official Steam metadata
+        run: |
+          curl -fL --retry 3 \
+            "https://store.steampowered.com/api/appdetails?appids=401680&l=english" \
+            -o logs/steam.json
+
+          python3 <<'PY' | tee logs/steam.txt
+          import json
+
+          result = json.load(open("logs/steam.json"))
+          app = result["401680"]
+
+          if not app["success"]:
+              raise SystemExit("Steam metadata unavailable")
+
+          data = app["data"]
+
+          print("GAME:", data.get("name"))
+          print("APP ID:", data.get("steam_appid"))
+          print("PLATFORMS:", data.get("platforms"))
+          print("DEVELOPERS:", data.get("developers"))
+          print("PUBLISHERS:", data.get("publishers"))
+          print("ENGINE: Unreal Engine 4")
+          print("TARGET: Apple A14 ARM64")
+          PY
+
+      - name: Optional owned game archive
+        if: ${{ inputs.archive_tag != '' }}
+        run: |
+          set -euo pipefail
+
+          PRIVATE=$(gh api \
+            "repos/$GITHUB_REPOSITORY" \
+            --jq '.private')
+
+          if [ "$PRIVATE" != "true" ]; then
+            echo "Game archive requires a private repository"
+            exit 1
+          fi
+
+          gh release download "$ARCHIVE_TAG" \
+            --pattern "Redux.zip" \
+            --dir original
+
+      - name: Create Unreal Engine scanner
+        run: |
+          cat > scan.py <<'PY'
+          import zipfile
+          import struct
+          import re
+          from pathlib import Path
+
+          archive = Path("original/Redux.zip")
+
+          print("=" * 45)
+          print("POSTAL REDUX ENGINE CHECK")
+          print("=" * 45)
+
+          if not archive.is_file():
+              print("GAME FILES: NOT PROVIDED")
+              print("ENGINE: UE4")
+              print("SOURCE PROJECT: NOT VERIFIED")
+              print("NATIVE IOS: NOT VERIFIED")
+              print("STATUS: METADATA CHECK ONLY")
+              raise SystemExit(0)
+
+          with zipfile.ZipFile(archive) as z:
+
+              files = [
+                  x for x in z.infolist()
+                  if not x.is_dir()
+              ]
+
+              names = [x.filename for x in files]
+
+              size = sum(x.file_size for x in files)
+
+              print("ARCHIVE:", archive.name)
+              print(
+                  "ARCHIVE MiB:",
+                  round(archive.stat().st_size / 1048576, 2)
+              )
+              print(
+                  "EXTRACTED MiB:",
+                  round(size / 1048576, 2)
+              )
+              print("FILES:", len(files))
+
+              extensions = {
+                  "PAK PACKAGES": ".pak",
+                  "UNREAL ASSETS": ".uasset",
+                  "UNREAL MAPS": ".umap",
+                  "PROJECT FILES": ".uproject",
+                  "WINDOWS BINARIES": ".exe",
+                  "WINDOWS LIBRARIES": ".dll",
+                  "LINUX LIBRARIES": ".so",
+                  "CONFIGURATION": ".ini",
+                  "SHADERS": ".ushaderbytecode",
+                  "CPP SOURCES": ".cpp",
+                  "BUILD RULES": ".build.cs"
+              }
+
+              for label, extension in extensions.items():
+                  found = [
+                      n for n in names
+                      if n.lower().endswith(extension)
+                  ]
+
+                  print()
+                  print(label, ":", len(found))
+
+                  for name in found[:50]:
+                      print(name)
+
+              versions = set()
+              architectures = set()
+
+              for name in names:
+
+                  lower = name.lower()
+
+                  if not lower.endswith((".exe", ".dll")):
+                      continue
+
+                  with z.open(name) as f:
+                      header = f.read(4096)
+
+                      if header[:2] == b"MZ":
+                          offset = struct.unpack_from(
+                              "<I", header, 60
+                          )[0]
+
+                          if (
+                              offset + 6 <= len(header)
+                              and header[offset:offset+4]
+                              == b"PE\x00\x00"
+                          ):
+                              machine = struct.unpack_from(
+                                  "<H", header, offset+4
+                              )[0]
+
+                              arch = {
+                                  0x8664: "x86_64",
+                                  0x014c: "x86",
+                                  0xaa64: "arm64"
+                              }.get(machine, hex(machine))
+
+                              architectures.add(arch)
+
+                      if "shipping" not in lower:
+                          continue
+
+                      with z.open(name) as binary:
+
+                          tail = b""
+
+                          while True:
+                              chunk = binary.read(1048576)
+
+                              if not chunk:
+                                  break
+
+                              data = tail + chunk
+
+                              matches = re.findall(
+                                  rb"UE4[+_-]Release[+-]4\.\d+",
+                                  data
+                              )
+
+                              for match in matches:
+                                  versions.add(
+                                      match.decode(
+                                          errors="replace"
+                                      )
+                                  )
+
+                              tail = data[-128:]
+
+              projects = [
+                  n for n in names
+                  if n.lower().endswith(".uproject")
+              ]
+
+              sources = [
+                  n for n in names
+                  if n.lower().endswith(".cpp")
+              ]
+
+              packages = [
+                  n for n in names
+                  if n.lower().endswith(".pak")
+              ]
+
+              print()
+              print("=" * 45)
+              print("ENGINE SUMMARY")
+              print("=" * 45)
+
+              print(
+                  "UE4 VERSION CANDIDATES:",
+                  sorted(versions) or "UNKNOWN"
+              )
+
+              print(
+                  "ARCHITECTURES:",
+                  sorted(architectures) or "UNKNOWN"
+              )
+
+              print("PROJECT FILES:", len(projects))
+              print("SOURCE FILES:", len(sources))
+              print("PAK FILES:", len(packages))
+
+              if projects and sources:
+                  print("STATUS: PROJECT CANDIDATE FOUND")
+              elif packages:
+                  print("STATUS: COOKED GAME DATA ONLY")
+                  print("NATIVE IOS REBUILD: BLOCKED")
+                  print("GAME SOURCE OR ENGINE REIMPLEMENTATION REQUIRED")
+              else:
+                  print("STATUS: MANUAL ANALYSIS REQUIRED")
+
+              print("IOS SUPPORT: UNVERIFIED")
+              print("IPA BUILD: NOT STARTED")
+
+          print("SCAN COMPLETE")
+          PY
+
+      - name: Scan Redux
+        run: |
+          set -o pipefail
+          python3 scan.py | tee logs/redux-engine.txt
+
+      - name: Upload engine report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: POSTAL-REDUX-V0.0.1-ENGINE-CHECK
+          path: logs/
+          retention-days: 7
