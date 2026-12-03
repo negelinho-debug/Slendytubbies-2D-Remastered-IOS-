@@ -1,0 +1,220 @@
+
+name: MANHUNT iOS - V0.0.1 NATIVE RECOMP
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 90
+
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+      RECOMP_REF: "e563698"
+
+    steps:
+      - name: Prepare project
+        run: |
+          set -e
+
+          mkdir -p logs output
+
+          echo "MANHUNT IOS V0.0.1"
+          echo "TARGET: IPHONE 12"
+          echo "ARCHITECTURE: ARM64"
+          echo "STATIC RECOMPILATION"
+          echo "TARGET MODE: NO JIT"
+
+          uname -m
+          xcodebuild -version
+          cmake --version
+
+      - name: Download Manhunt recompilation project
+        run: |
+          set -euo pipefail
+
+          git clone \
+            --depth 1 \
+            https://github.com/jokdgboia/manhunt-recomp.git \
+            manhunt
+
+          git -C manhunt rev-parse HEAD \
+            > logs/manhunt-revision.txt
+
+          test -s \
+            manhunt/patches/ps2recomp-manhunt.patch
+
+          echo "MANHUNT PATCH FOUND"
+
+      - name: Download original PS2Recomp engine
+        run: |
+          set -euo pipefail
+
+          git clone \
+            https://github.com/ran-j/PS2Recomp.git \
+            engine
+
+          git -C engine checkout "$RECOMP_REF"
+
+          git -C engine submodule update \
+            --init --recursive
+
+          git -C engine rev-parse HEAD \
+            > logs/engine-revision.txt
+
+      - name: Apply original Manhunt engine fixes
+        run: |
+          set -euo pipefail
+
+          PATCH="$PWD/manhunt/patches/ps2recomp-manhunt.patch"
+
+          git -C engine apply --check "$PATCH"
+
+          git -C engine apply "$PATCH"
+
+          git -C engine diff --stat \
+            | tee logs/manhunt-patch.txt
+
+          echo "MANHUNT ENGINE PATCH APPLIED"
+
+      - name: Configure ARM64 static recompiler
+        run: |
+          set -euo pipefail
+
+          cmake \
+            -S engine \
+            -B build-host \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DPS2X_BUILD_RECOMP=ON \
+            -DPS2X_BUILD_RUNTIME=OFF \
+            -DPS2X_BUILD_ANALYZER=OFF \
+            -DPS2X_BUILD_TEST=OFF \
+            -DPS2X_BUILD_STUDIO=OFF \
+            2>&1 | tee logs/configure-host.txt
+
+      - name: Compile Manhunt recompiler
+        run: |
+          set -euo pipefail
+
+          cmake --build build-host \
+            --target ps2_recomp \
+            --parallel 3 \
+            2>&1 | tee logs/recompiler-build.txt
+
+          RECOMP=$(find build-host \
+            -type f \
+            -name ps2_recomp \
+            -print -quit)
+
+          test -n "$RECOMP"
+          test -x "$RECOMP"
+
+          file "$RECOMP" \
+            | tee logs/recompiler-architecture.txt
+
+          lipo -verify_arch arm64 "$RECOMP"
+
+          cp "$RECOMP" output/ps2_recomp
+
+          echo "ARM64 RECOMPILER COMPILED"
+
+      - name: Check native iOS SDK
+        run: |
+          set -euo pipefail
+
+          SDK=$(xcrun \
+            --sdk iphoneos \
+            --show-sdk-path)
+
+          echo "$SDK" \
+            | tee logs/ios-sdk.txt
+
+          xcrun --sdk iphoneos clang++ \
+            --version
+
+      - name: Configure iOS IOP runtime
+        run: |
+          set -euo pipefail
+
+          cmake \
+            -S engine/ps2xIOP \
+            -B build-ios \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+            -DPS2X_IOP_BUILD_TESTS=OFF \
+            2>&1 | tee logs/configure-ios.txt
+
+      - name: Compile native iOS runtime component
+        run: |
+          set -euo pipefail
+
+          cmake --build build-ios \
+            --target ps2_iop \
+            --parallel 3 \
+            2>&1 | tee logs/ios-runtime-build.txt
+
+          LIB=$(find build-ios \
+            -type f \
+            -name libps2_iop.a \
+            -print -quit)
+
+          test -n "$LIB"
+          test -s "$LIB"
+
+          lipo -verify_arch arm64 "$LIB"
+
+          file "$LIB" \
+            | tee logs/ios-library.txt
+
+          cp "$LIB" output/libps2_iop.a
+
+          echo "NATIVE IOS IOP CORE COMPILED"
+
+      - name: Generate final report
+        run: |
+          cat > logs/status.txt <<'EOF'
+          MANHUNT IOS V0.0.1
+
+          MANHUNT PATCH: APPLIED
+          HOST RECOMPILER: COMPILED
+          HOST ARCHITECTURE: ARM64
+
+          IOS IOP COMPONENT: COMPILED
+          IOS TARGET: ARM64
+
+          ORIGINAL PS2 ISO: NOT PROVIDED
+          GAME CODE TRANSLATION: NOT STARTED
+          FULL GAME RUNTIME: NOT BUILT
+          MOBILE GRAPHICS: NOT IMPLEMENTED
+          TOUCH CONTROLS: NOT IMPLEMENTED
+          GAMEPLAY: NOT TESTED
+          IPA: NOT BUILT
+
+          STATUS: NATIVE CORE CHECK PASSED
+          EOF
+
+          cat logs/status.txt
+
+      - name: Upload native components
+        uses: actions/upload-artifact@v4
+        with:
+          name: MANHUNT-V0.0.1-ARM64-CORE
+          path: output/
+          if-no-files-found: error
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MANHUNT-V0.0.1-LOGS
+          path: logs/
+          retention-days: 7
