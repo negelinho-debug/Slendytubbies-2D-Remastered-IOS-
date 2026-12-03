@@ -1,5 +1,5 @@
 
-name: RECORDS iOS V7 - CHECKOUT FIX
+name: RECORDS iOS V8 - PROJECT FINDER + IPA
 
 on:
   workflow_dispatch:
@@ -16,57 +16,147 @@ jobs:
       UNITY_VERSION: '6000.3.10f1'
 
     steps:
-      - name: Checkout current branch
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          lfs: true
-          fetch-depth: 1
+          fetch-depth: 0
+          lfs: false
 
-      - name: Verify Records project
+      - name: Find recovered Records project
         shell: bash
         run: |
           set -euo pipefail
 
-          mkdir -p output
+          mkdir -p "$RUNNER_TEMP/records-output"
 
-          git branch --show-current \
-            | tee output/branch.txt
+          python3 - <<'PY'
+          import subprocess
+          import os
+          from pathlib import Path
 
-          if [ ! -d Assets ]; then
-            echo "ERROR: Unity Assets folder missing" \
-              | tee output/error.txt
-            exit 1
-          fi
+          def git(*args):
+              return subprocess.check_output(
+                  ["git", *args], text=True
+              ).strip()
 
-          test -f ProjectSettings/ProjectVersion.txt
-          test -f ProjectSettings/EditorBuildSettings.asset
+          refs = git(
+              "for-each-ref",
+              "--format=%(refname)",
+              "refs/remotes/origin"
+          ).splitlines()
+
+          candidates = []
+
+          for ref in refs:
+              if ref.endswith("/HEAD"):
+                  continue
+
+              files = git(
+                  "ls-tree", "-r", "--name-only", ref
+              ).splitlines()
+
+              names = set(files)
+
+              for f in files:
+                  if not f.endswith(
+                      "ProjectSettings/ProjectVersion.txt"
+                  ):
+                      continue
+
+                  root = f.removesuffix(
+                      "ProjectSettings/ProjectVersion.txt"
+                  )
+
+                  version = git("show", ref + ":" + f)
+
+                  if "m_EditorVersion: 6000.3.10f1" not in version:
+                      continue
+
+                  if root + "Packages/manifest.json" not in names:
+                      continue
+
+                  if root + "ProjectSettings/EditorBuildSettings.asset" not in names:
+                      continue
+
+                  scenes = [
+                      x for x in files
+                      if x.startswith(root + "Assets/")
+                      and x.endswith(".unity")
+                  ]
+
+                  if not scenes:
+                      continue
+
+                  candidates.append((ref, root, len(scenes)))
+
+          report = Path(os.environ["RUNNER_TEMP"]) / "records-output/projects.txt"
+
+          report.write_text(
+              "\n".join(str(x) for x in candidates)
+              or "NO UNITY PROJECT FOUND"
+          )
+
+          print(report.read_text())
+
+          if not candidates:
+              raise SystemExit(
+                  "ERROR: Recovered Unity project not found"
+              )
+
+          current = "refs/remotes/origin/" + os.environ["GITHUB_REF_NAME"]
+          preferred = [x for x in candidates if x[0] == current]
+
+          choices = preferred or candidates
+
+          if len(choices) != 1:
+              raise SystemExit(
+                  "Multiple projects found. Check projects.txt"
+              )
+
+          ref, root, count = choices[0]
+
+          subprocess.run(
+              ["git", "checkout", "--detach", ref],
+              check=True
+          )
+
+          project = os.path.abspath(root or ".")
+
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write("PROJECT_PATH=" + project + "\n")
+
+          print("FOUND:", project)
+          print("SCENES:", count)
+          PY
+
+          git lfs pull
+
+      - name: Verify game files
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$PROJECT_PATH"
+
+          test -d Assets
           test -f Packages/manifest.json
 
-          cat ProjectSettings/ProjectVersion.txt \
-            | tee output/version.txt
-
-          grep -q '^m_EditorVersion: 6000.3.10f1$' \
-            ProjectSettings/ProjectVersion.txt
-
           find Assets -name '*.unity' \
-            > output/scenes.txt
+            > "$RUNNER_TEMP/records-output/scenes.txt"
 
           find Assets -name '*.cs' \
-            > output/scripts.txt
+            > "$RUNNER_TEMP/records-output/scripts.txt"
 
           find Assets -iname '*fmod*' \
-            > output/fmod.txt
-
-          test -s output/scenes.txt
+            > "$RUNNER_TEMP/records-output/fmod.txt"
 
           mkdir -p Assets/Editor
 
-      - name: Create iOS builder
+      - name: Create Records iOS builder
         shell: bash
         run: |
-          cat > Assets/Editor/RecordsV7.cs <<'CS'
+          cat > "$PROJECT_PATH/Assets/Editor/RecordsV8.cs" <<'CS'
           using System;
-          using System.IO;
           using System.Linq;
           using UnityEngine;
           using UnityEditor;
@@ -74,7 +164,7 @@ jobs:
           using UnityEditor.Build.Reporting;
           using UnityEngine.Rendering;
 
-          public static class RecordsV7
+          public static class RecordsV8
           {
               public static void Build()
               {
@@ -85,9 +175,7 @@ jobs:
                       .ToArray();
 
                   if (scenes.Length == 0)
-                      throw new Exception(
-                          "No enabled original scenes"
-                      );
+                      throw new Exception("No enabled scenes");
 
                   foreach (string scene in scenes)
                   {
@@ -96,14 +184,14 @@ jobs:
                               "Missing scene: " + scene
                           );
 
-                      Debug.Log("RECORDS SCENE: " + scene);
+                      Debug.Log("SCENE: " + scene);
                   }
 
                   PlayerSettings.productName =
                       "Slendytubbies 0 Records";
 
                   PlayerSettings.bundleVersion =
-                      "1.0.7";
+                      "1.0.8";
 
                   PlayerSettings.SetApplicationIdentifier(
                       NamedBuildTarget.iOS,
@@ -146,7 +234,7 @@ jobs:
                           StringComparison.OrdinalIgnoreCase))
                           continue;
 
-                      PluginImporter plugin =
+                      var plugin =
                           AssetImporter.GetAtPath(path)
                           as PluginImporter;
 
@@ -162,14 +250,17 @@ jobs:
                       plugin.SaveAndReimport();
                   }
 
-                  Directory.CreateDirectory("build");
+                  string output =
+                      Environment.GetEnvironmentVariable(
+                          "RUNNER_TEMP"
+                      ) + "/RecordsXcode";
 
                   BuildReport report =
                       BuildPipeline.BuildPlayer(
                           new BuildPlayerOptions
                           {
                               scenes = scenes,
-                              locationPathName = "build/iOS",
+                              locationPathName = output,
                               target = BuildTarget.iOS,
                               options = BuildOptions.None
                           }
@@ -179,17 +270,9 @@ jobs:
                       "RESULT: " + report.summary.result
                   );
 
-                  Debug.Log(
-                      "ERRORS: " + report.summary.totalErrors
-                  );
-
-                  Debug.Log(
-                      "SCENES: " + scenes.Length
-                  );
-
                   if (report.summary.result !=
                       BuildResult.Succeeded)
-                      throw new Exception("iOS export failed");
+                      throw new Exception("Build failed");
               }
           }
           CS
@@ -199,7 +282,7 @@ jobs:
         with:
           node-version: '24'
 
-      - name: Install Unity and iOS module
+      - name: Install Unity iOS
         shell: bash
         run: |
           set -euo pipefail
@@ -207,10 +290,10 @@ jobs:
           npm install -g @rage-against-the-pixel/unity-cli@4
 
           unity-cli setup-unity \
-            --unity-project "$GITHUB_WORKSPACE" \
+            --unity-project "$PROJECT_PATH" \
             --unity-version "$UNITY_VERSION" \
             --modules ios \
-            2>&1 | tee output/install.log
+            2>&1 | tee "$RUNNER_TEMP/records-output/install.log"
 
       - name: Activate Unity Personal
         shell: bash
@@ -218,38 +301,37 @@ jobs:
           UNITY_USERNAME: ${{ secrets.UNITY_USERNAME || secrets.UNITY_EMAIL }}
           UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
         run: |
-          set -euo pipefail
+          unity-cli activate-license --license personal
 
-          unity-cli activate-license \
-            --license personal
-
-      - name: Export Records to Xcode
+      - name: Export original Records
         shell: bash
         run: |
           set -euo pipefail
 
           unity-cli run \
-            --unity-project "$GITHUB_WORKSPACE" \
+            --unity-project "$PROJECT_PATH" \
             -batchmode \
             -nographics \
             -quit \
             -buildTarget iOS \
-            -executeMethod RecordsV7.Build \
-            -logFile "$GITHUB_WORKSPACE/output/unity.log"
+            -executeMethod RecordsV8.Build \
+            -logFile "$RUNNER_TEMP/records-output/unity.log"
 
-          test -d build/iOS/Unity-iPhone.xcodeproj
+          test -d "$RUNNER_TEMP/RecordsXcode/Unity-iPhone.xcodeproj"
 
-      - name: Build iPhone 12 ARM64
+      - name: Compile ARM64 iOS app
         shell: bash
         run: |
           set -euo pipefail
+
+          cd "$RUNNER_TEMP/RecordsXcode"
 
           ARGS=(
             -scheme Unity-iPhone
             -configuration Release
             -sdk iphoneos
             -destination 'generic/platform=iOS'
-            -derivedDataPath "$GITHUB_WORKSPACE/DerivedData"
+            -derivedDataPath "$RUNNER_TEMP/DerivedData"
             ARCHS=arm64
             ONLY_ACTIVE_ARCH=NO
             CODE_SIGNING_ALLOWED=NO
@@ -258,20 +340,16 @@ jobs:
             DEVELOPMENT_TEAM=
           )
 
-          if [ -d build/iOS/Unity-iPhone.xcworkspace ]; then
-
+          if [ -d Unity-iPhone.xcworkspace ]; then
             xcodebuild \
-              -workspace build/iOS/Unity-iPhone.xcworkspace \
+              -workspace Unity-iPhone.xcworkspace \
               "${ARGS[@]}" build \
-              2>&1 | tee output/xcode.log
-
+              2>&1 | tee "$RUNNER_TEMP/records-output/xcode.log"
           else
-
             xcodebuild \
-              -project build/iOS/Unity-iPhone.xcodeproj \
+              -project Unity-iPhone.xcodeproj \
               "${ARGS[@]}" build \
-              2>&1 | tee output/xcode.log
-
+              2>&1 | tee "$RUNNER_TEMP/records-output/xcode.log"
           fi
 
       - name: Create real IPA
@@ -280,7 +358,7 @@ jobs:
           set -euo pipefail
 
           APP=$(find \
-            DerivedData/Build/Products/Release-iphoneos \
+            "$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos" \
             -maxdepth 1 \
             -type d \
             -name '*.app' \
@@ -293,40 +371,38 @@ jobs:
             -c 'Print CFBundleExecutable' \
             "$APP/Info.plist")
 
-          test -f "$APP/$EXEC"
-
           lipo -verify_arch arm64 "$APP/$EXEC"
 
-          mkdir -p output/Payload
+          cd "$RUNNER_TEMP/records-output"
 
-          ditto "$APP" output/Payload/Records.app
+          mkdir -p Payload
 
-          cd output
+          ditto "$APP" Payload/Records.app
 
-          zip -qry -1 Records-iPhone12-V7.ipa Payload
+          zip -qry -1 Records-iPhone12-V8.ipa Payload
 
-          unzip -tq Records-iPhone12-V7.ipa
+          unzip -tq Records-iPhone12-V8.ipa
 
           rm -rf Payload
 
-          ls -lh Records-iPhone12-V7.ipa
+          ls -lh Records-iPhone12-V8.ipa
 
       - name: Upload final IPA
         uses: actions/upload-artifact@v4
         with:
-          name: RECORDS-iPhone12-V7-IPA
-          path: output/Records-iPhone12-V7.ipa
+          name: RECORDS-iPhone12-V8-IPA
+          path: ${{ runner.temp }}/records-output/*.ipa
           compression-level: 0
           if-no-files-found: error
 
-      - name: Upload diagnostics
+      - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: RECORDS-V7-LOGS
+          name: RECORDS-V8-LOGS
           path: |
-            output/*.log
-            output/*.txt
+            ${{ runner.temp }}/records-output/*.txt
+            ${{ runner.temp }}/records-output/*.log
           if-no-files-found: ignore
 
       - name: Return license safely
