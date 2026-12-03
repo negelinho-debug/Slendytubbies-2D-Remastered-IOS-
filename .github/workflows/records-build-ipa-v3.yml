@@ -1,13 +1,8 @@
 
-name: RECORDS iOS V6 - IPHONE 12 IPA
+name: RECORDS iOS V7 - CHECKOUT FIX
 
 on:
   workflow_dispatch:
-    inputs:
-      source_branch:
-        description: Records Unity project branch
-        required: true
-        default: records-code-fix3-1-1
 
 permissions:
   contents: read
@@ -21,22 +16,31 @@ jobs:
       UNITY_VERSION: '6000.3.10f1'
 
     steps:
-      - name: Checkout Records
+      - name: Checkout current branch
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.source_branch }}
           lfs: true
+          fetch-depth: 1
 
-      - name: Verify original project
+      - name: Verify Records project
         shell: bash
         run: |
           set -euo pipefail
 
           mkdir -p output
 
-          test -d Assets
+          git branch --show-current \
+            | tee output/branch.txt
+
+          if [ ! -d Assets ]; then
+            echo "ERROR: Unity Assets folder missing" \
+              | tee output/error.txt
+            exit 1
+          fi
+
           test -f ProjectSettings/ProjectVersion.txt
           test -f ProjectSettings/EditorBuildSettings.asset
+          test -f Packages/manifest.json
 
           cat ProjectSettings/ProjectVersion.txt \
             | tee output/version.txt
@@ -53,12 +57,14 @@ jobs:
           find Assets -iname '*fmod*' \
             > output/fmod.txt
 
+          test -s output/scenes.txt
+
           mkdir -p Assets/Editor
 
-      - name: Create native iOS builder
+      - name: Create iOS builder
         shell: bash
         run: |
-          cat > Assets/Editor/RecordsV6Build.cs <<'CS'
+          cat > Assets/Editor/RecordsV7.cs <<'CS'
           using System;
           using System.IO;
           using System.Linq;
@@ -68,22 +74,27 @@ jobs:
           using UnityEditor.Build.Reporting;
           using UnityEngine.Rendering;
 
-          public static class RecordsV6Build
+          public static class RecordsV7
           {
               public static void Build()
               {
-                  string[] scenes = EditorBuildSettings.scenes
+                  string[] scenes =
+                      EditorBuildSettings.scenes
                       .Where(s => s.enabled)
                       .Select(s => s.path)
                       .ToArray();
 
                   if (scenes.Length == 0)
-                      throw new Exception("No original scenes");
+                      throw new Exception(
+                          "No enabled original scenes"
+                      );
 
                   foreach (string scene in scenes)
                   {
                       if (AssetDatabase.LoadAssetAtPath<SceneAsset>(scene) == null)
-                          throw new Exception("Invalid scene: " + scene);
+                          throw new Exception(
+                              "Missing scene: " + scene
+                          );
 
                       Debug.Log("RECORDS SCENE: " + scene);
                   }
@@ -91,7 +102,8 @@ jobs:
                   PlayerSettings.productName =
                       "Slendytubbies 0 Records";
 
-                  PlayerSettings.bundleVersion = "1.0.6";
+                  PlayerSettings.bundleVersion =
+                      "1.0.7";
 
                   PlayerSettings.SetApplicationIdentifier(
                       NamedBuildTarget.iOS,
@@ -116,6 +128,8 @@ jobs:
                   PlayerSettings.defaultInterfaceOrientation =
                       UIOrientation.LandscapeLeft;
 
+                  PlayerSettings.usePlayerLog = true;
+
                   PlayerSettings.SetUseDefaultGraphicsAPIs(
                       BuildTarget.iOS, false
                   );
@@ -125,7 +139,8 @@ jobs:
                       new[] { GraphicsDeviceType.Metal }
                   );
 
-                  foreach (string path in AssetDatabase.GetAllAssetPaths())
+                  foreach (string path in
+                      AssetDatabase.GetAllAssetPaths())
                   {
                       if (!path.EndsWith(".so",
                           StringComparison.OrdinalIgnoreCase))
@@ -139,9 +154,11 @@ jobs:
                           continue;
 
                       plugin.SetCompatibleWithAnyPlatform(false);
+
                       plugin.SetCompatibleWithPlatform(
                           BuildTarget.iOS, false
                       );
+
                       plugin.SaveAndReimport();
                   }
 
@@ -158,12 +175,21 @@ jobs:
                           }
                       );
 
-                  Debug.Log("RESULT: " + report.summary.result);
-                  Debug.Log("ERRORS: " + report.summary.totalErrors);
-                  Debug.Log("SCENES: " + scenes.Length);
+                  Debug.Log(
+                      "RESULT: " + report.summary.result
+                  );
 
-                  if (report.summary.result != BuildResult.Succeeded)
-                      throw new Exception("Unity build failed");
+                  Debug.Log(
+                      "ERRORS: " + report.summary.totalErrors
+                  );
+
+                  Debug.Log(
+                      "SCENES: " + scenes.Length
+                  );
+
+                  if (report.summary.result !=
+                      BuildResult.Succeeded)
+                      throw new Exception("iOS export failed");
               }
           }
           CS
@@ -173,7 +199,7 @@ jobs:
         with:
           node-version: '24'
 
-      - name: Install Unity iOS
+      - name: Install Unity and iOS module
         shell: bash
         run: |
           set -euo pipefail
@@ -192,7 +218,10 @@ jobs:
           UNITY_USERNAME: ${{ secrets.UNITY_USERNAME || secrets.UNITY_EMAIL }}
           UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
         run: |
-          unity-cli activate-license --license personal
+          set -euo pipefail
+
+          unity-cli activate-license \
+            --license personal
 
       - name: Export Records to Xcode
         shell: bash
@@ -205,12 +234,12 @@ jobs:
             -nographics \
             -quit \
             -buildTarget iOS \
-            -executeMethod RecordsV6Build.Build \
+            -executeMethod RecordsV7.Build \
             -logFile "$GITHUB_WORKSPACE/output/unity.log"
 
           test -d build/iOS/Unity-iPhone.xcodeproj
 
-      - name: Compile iPhone 12 ARM64
+      - name: Build iPhone 12 ARM64
         shell: bash
         run: |
           set -euo pipefail
@@ -230,30 +259,39 @@ jobs:
           )
 
           if [ -d build/iOS/Unity-iPhone.xcworkspace ]; then
+
             xcodebuild \
               -workspace build/iOS/Unity-iPhone.xcworkspace \
               "${ARGS[@]}" build \
               2>&1 | tee output/xcode.log
+
           else
+
             xcodebuild \
               -project build/iOS/Unity-iPhone.xcodeproj \
               "${ARGS[@]}" build \
               2>&1 | tee output/xcode.log
+
           fi
 
-      - name: Package real IPA
+      - name: Create real IPA
         shell: bash
         run: |
           set -euo pipefail
 
-          APP=$(find DerivedData/Build/Products/Release-iphoneos \
-            -maxdepth 1 -type d -name '*.app' -print -quit)
+          APP=$(find \
+            DerivedData/Build/Products/Release-iphoneos \
+            -maxdepth 1 \
+            -type d \
+            -name '*.app' \
+            -print -quit)
 
           test -n "$APP"
           test -f "$APP/Info.plist"
 
           EXEC=$(/usr/libexec/PlistBuddy \
-            -c 'Print CFBundleExecutable' "$APP/Info.plist")
+            -c 'Print CFBundleExecutable' \
+            "$APP/Info.plist")
 
           test -f "$APP/$EXEC"
 
@@ -265,27 +303,27 @@ jobs:
 
           cd output
 
-          zip -qry -1 Records-iPhone12-V6.ipa Payload
+          zip -qry -1 Records-iPhone12-V7.ipa Payload
 
-          unzip -tq Records-iPhone12-V6.ipa
+          unzip -tq Records-iPhone12-V7.ipa
 
           rm -rf Payload
 
-          ls -lh Records-iPhone12-V6.ipa
+          ls -lh Records-iPhone12-V7.ipa
 
       - name: Upload final IPA
         uses: actions/upload-artifact@v4
         with:
-          name: RECORDS-iPhone12-V6-IPA
-          path: output/Records-iPhone12-V6.ipa
+          name: RECORDS-iPhone12-V7-IPA
+          path: output/Records-iPhone12-V7.ipa
           compression-level: 0
           if-no-files-found: error
 
-      - name: Upload diagnostic logs
+      - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: RECORDS-V6-LOGS
+          name: RECORDS-V7-LOGS
           path: |
             output/*.log
             output/*.txt
