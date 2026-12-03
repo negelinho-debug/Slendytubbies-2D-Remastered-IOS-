@@ -1,5 +1,5 @@
 
-name: MANHUNT iOS - V0.0.2 SDK FIX
+name: MANHUNT iOS - V0.0.3 ARCH FIX
 
 on:
   workflow_dispatch:
@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 90
 
     env:
@@ -22,14 +22,17 @@ jobs:
 
           mkdir -p logs output
 
-          echo "MANHUNT IOS V0.0.2"
-          echo "SDK SEPARATION FIX"
-          echo "TARGET: IPHONE 12"
-          echo "STATIC RECOMPILATION"
+          echo "MANHUNT IOS V0.0.3"
+          echo "ARCHITECTURE FIX"
+          echo "HOST: INTEL X86_64"
+          echo "TARGET: IOS ARM64"
+          echo "TARGET DEVICE: IPHONE 12"
 
           uname -m
           xcodebuild -version
           cmake --version
+
+          test "$(uname -m)" = "x86_64"
 
       - name: Download Manhunt project
         run: |
@@ -45,7 +48,7 @@ jobs:
           test -s \
             manhunt/patches/ps2recomp-manhunt.patch
 
-      - name: Download PS2Recomp engine
+      - name: Download PS2Recomp
         run: |
           set -euo pipefail
 
@@ -61,7 +64,7 @@ jobs:
           git -C engine rev-parse HEAD \
             > logs/engine-revision.txt
 
-      - name: Apply Manhunt patches
+      - name: Apply Manhunt fixes
         run: |
           set -euo pipefail
 
@@ -75,7 +78,7 @@ jobs:
 
           echo "MANHUNT PATCH APPLIED"
 
-      - name: Configure macOS ARM64 recompiler
+      - name: Configure Intel recompiler
         run: |
           set -euo pipefail
 
@@ -92,9 +95,8 @@ jobs:
           cmake \
             -S engine \
             -B build-host \
-            -DCMAKE_SYSTEM_NAME=Darwin \
             -DCMAKE_OSX_SYSROOT="$SDK" \
-            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
             -DCMAKE_BUILD_TYPE=Release \
             -DPS2X_BUILD_RECOMP=ON \
@@ -104,7 +106,7 @@ jobs:
             -DPS2X_BUILD_STUDIO=OFF \
             2>&1 | tee logs/configure-host.txt
 
-      - name: Compile Manhunt recompiler
+      - name: Compile Intel Manhunt recompiler
         run: |
           set -euo pipefail
 
@@ -114,7 +116,8 @@ jobs:
           export MACOSX_DEPLOYMENT_TARGET=14.0
 
           export SDKROOT="$(xcrun \
-            --sdk macosx --show-sdk-path)"
+            --sdk macosx \
+            --show-sdk-path)"
 
           cmake --build build-host \
             --target ps2_recomp \
@@ -129,7 +132,7 @@ jobs:
           test -n "$RECOMP"
           test -x "$RECOMP"
 
-          lipo -verify_arch arm64 "$RECOMP"
+          lipo -verify_arch x86_64 "$RECOMP"
 
           file "$RECOMP" \
             | tee logs/recompiler-architecture.txt
@@ -142,9 +145,9 @@ jobs:
 
           cp "$RECOMP" output/ps2_recomp
 
-          echo "MACOS ARM64 RECOMPILER SUCCESS"
+          echo "INTEL RECOMPILER SUCCESS"
 
-      - name: Check iOS SDK
+      - name: Prepare native iOS SDK
         run: |
           set -euo pipefail
 
@@ -153,7 +156,7 @@ jobs:
 
           xcrun --sdk iphoneos clang++ --version
 
-      - name: Configure iOS ARM64 runtime
+      - name: Configure iOS ARM64 core
         run: |
           set -euo pipefail
 
@@ -163,7 +166,8 @@ jobs:
           export IPHONEOS_DEPLOYMENT_TARGET=16.0
 
           SDK="$(xcrun \
-            --sdk iphoneos --show-sdk-path)"
+            --sdk iphoneos \
+            --show-sdk-path)"
 
           rm -rf build-ios
 
@@ -171,6 +175,7 @@ jobs:
             -S engine/ps2xIOP \
             -B build-ios \
             -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_SYSTEM_PROCESSOR=arm64 \
             -DCMAKE_OSX_SYSROOT="$SDK" \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 \
@@ -179,7 +184,7 @@ jobs:
             -DPS2X_IOP_BUILD_TESTS=OFF \
             2>&1 | tee logs/configure-ios.txt
 
-      - name: Compile native iOS runtime
+      - name: Compile iOS ARM64 core
         run: |
           set -euo pipefail
 
@@ -188,7 +193,8 @@ jobs:
           export IPHONEOS_DEPLOYMENT_TARGET=16.0
 
           export SDKROOT="$(xcrun \
-            --sdk iphoneos --show-sdk-path)"
+            --sdk iphoneos \
+            --show-sdk-path)"
 
           cmake --build build-ios \
             --target ps2_iop \
@@ -210,18 +216,22 @@ jobs:
 
           cp "$LIB" output/libps2_iop.a
 
-          echo "IOS ARM64 IOP CORE SUCCESS"
+          echo "IOS ARM64 CORE SUCCESS"
 
-      - name: Final report
+      - name: Create build report
         run: |
           cat > logs/status.txt <<'EOF'
-          MANHUNT IOS V0.0.2 SDK FIX
+          MANHUNT IOS V0.0.3 ARCH FIX
 
           MANHUNT PATCH: APPLIED
-          MACOS ARM64 RECOMPILER: COMPILED
-          IOS ARM64 IOP CORE: COMPILED
 
-          SDK CONFLICT: FIXED IN THIS BUILD
+          HOST RECOMPILER: COMPILED
+          HOST ARCHITECTURE: X86_64
+          HOST PLATFORM: MACOS
+
+          IOS IOP CORE: COMPILED
+          IOS ARCHITECTURE: ARM64
+
           ORIGINAL GAME FILES: NOT PROVIDED
           FULL GAME RUNTIME: NOT BUILT
           GRAPHICS: NOT TESTED
@@ -237,7 +247,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: MANHUNT-V0.0.2-ARM64-CORE
+          name: MANHUNT-V0.0.3-NATIVE-CORE
           path: output/
           if-no-files-found: warn
 
@@ -245,6 +255,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: MANHUNT-V0.0.2-LOGS
+          name: MANHUNT-V0.0.3-LOGS
           path: logs/
           retention-days: 7
