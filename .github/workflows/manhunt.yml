@@ -1,5 +1,5 @@
 
-name: MANHUNT iOS - V0.0.1 NATIVE RECOMP
+name: MANHUNT iOS - V0.0.2 SDK FIX
 
 on:
   workflow_dispatch:
@@ -13,7 +13,6 @@ jobs:
     timeout-minutes: 90
 
     env:
-      IPHONEOS_DEPLOYMENT_TARGET: "16.0"
       RECOMP_REF: "e563698"
 
     steps:
@@ -23,22 +22,20 @@ jobs:
 
           mkdir -p logs output
 
-          echo "MANHUNT IOS V0.0.1"
+          echo "MANHUNT IOS V0.0.2"
+          echo "SDK SEPARATION FIX"
           echo "TARGET: IPHONE 12"
-          echo "ARCHITECTURE: ARM64"
           echo "STATIC RECOMPILATION"
-          echo "TARGET MODE: NO JIT"
 
           uname -m
           xcodebuild -version
           cmake --version
 
-      - name: Download Manhunt recompilation project
+      - name: Download Manhunt project
         run: |
           set -euo pipefail
 
-          git clone \
-            --depth 1 \
+          git clone --depth 1 \
             https://github.com/jokdgboia/manhunt-recomp.git \
             manhunt
 
@@ -48,9 +45,7 @@ jobs:
           test -s \
             manhunt/patches/ps2recomp-manhunt.patch
 
-          echo "MANHUNT PATCH FOUND"
-
-      - name: Download original PS2Recomp engine
+      - name: Download PS2Recomp engine
         run: |
           set -euo pipefail
 
@@ -66,30 +61,42 @@ jobs:
           git -C engine rev-parse HEAD \
             > logs/engine-revision.txt
 
-      - name: Apply original Manhunt engine fixes
+      - name: Apply Manhunt patches
         run: |
           set -euo pipefail
 
           PATCH="$PWD/manhunt/patches/ps2recomp-manhunt.patch"
 
           git -C engine apply --check "$PATCH"
-
           git -C engine apply "$PATCH"
 
           git -C engine diff --stat \
             | tee logs/manhunt-patch.txt
 
-          echo "MANHUNT ENGINE PATCH APPLIED"
+          echo "MANHUNT PATCH APPLIED"
 
-      - name: Configure ARM64 static recompiler
+      - name: Configure macOS ARM64 recompiler
         run: |
           set -euo pipefail
+
+          unset IPHONEOS_DEPLOYMENT_TARGET
+          unset IOS_DEPLOYMENT_TARGET
+          unset SDKROOT
+
+          export MACOSX_DEPLOYMENT_TARGET=14.0
+
+          SDK="$(xcrun --sdk macosx --show-sdk-path)"
+
+          rm -rf build-host
 
           cmake \
             -S engine \
             -B build-host \
-            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=Darwin \
+            -DCMAKE_OSX_SYSROOT="$SDK" \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
+            -DCMAKE_BUILD_TYPE=Release \
             -DPS2X_BUILD_RECOMP=ON \
             -DPS2X_BUILD_RUNTIME=OFF \
             -DPS2X_BUILD_ANALYZER=OFF \
@@ -100,6 +107,14 @@ jobs:
       - name: Compile Manhunt recompiler
         run: |
           set -euo pipefail
+
+          unset IPHONEOS_DEPLOYMENT_TARGET
+          unset IOS_DEPLOYMENT_TARGET
+
+          export MACOSX_DEPLOYMENT_TARGET=14.0
+
+          export SDKROOT="$(xcrun \
+            --sdk macosx --show-sdk-path)"
 
           cmake --build build-host \
             --target ps2_recomp \
@@ -114,38 +129,49 @@ jobs:
           test -n "$RECOMP"
           test -x "$RECOMP"
 
+          lipo -verify_arch arm64 "$RECOMP"
+
           file "$RECOMP" \
             | tee logs/recompiler-architecture.txt
 
-          lipo -verify_arch arm64 "$RECOMP"
+          xcrun vtool -show-build "$RECOMP" \
+            | tee logs/recompiler-platform.txt
+
+          grep -q "platform MACOS" \
+            logs/recompiler-platform.txt
 
           cp "$RECOMP" output/ps2_recomp
 
-          echo "ARM64 RECOMPILER COMPILED"
+          echo "MACOS ARM64 RECOMPILER SUCCESS"
 
-      - name: Check native iOS SDK
+      - name: Check iOS SDK
         run: |
           set -euo pipefail
 
-          SDK=$(xcrun \
-            --sdk iphoneos \
-            --show-sdk-path)
-
-          echo "$SDK" \
+          xcrun --sdk iphoneos --show-sdk-path \
             | tee logs/ios-sdk.txt
 
-          xcrun --sdk iphoneos clang++ \
-            --version
+          xcrun --sdk iphoneos clang++ --version
 
-      - name: Configure iOS IOP runtime
+      - name: Configure iOS ARM64 runtime
         run: |
           set -euo pipefail
+
+          unset MACOSX_DEPLOYMENT_TARGET
+          unset SDKROOT
+
+          export IPHONEOS_DEPLOYMENT_TARGET=16.0
+
+          SDK="$(xcrun \
+            --sdk iphoneos --show-sdk-path)"
+
+          rm -rf build-ios
 
           cmake \
             -S engine/ps2xIOP \
             -B build-ios \
             -DCMAKE_SYSTEM_NAME=iOS \
-            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_SYSROOT="$SDK" \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 \
             -DCMAKE_BUILD_TYPE=Release \
@@ -153,9 +179,16 @@ jobs:
             -DPS2X_IOP_BUILD_TESTS=OFF \
             2>&1 | tee logs/configure-ios.txt
 
-      - name: Compile native iOS runtime component
+      - name: Compile native iOS runtime
         run: |
           set -euo pipefail
+
+          unset MACOSX_DEPLOYMENT_TARGET
+
+          export IPHONEOS_DEPLOYMENT_TARGET=16.0
+
+          export SDKROOT="$(xcrun \
+            --sdk iphoneos --show-sdk-path)"
 
           cmake --build build-ios \
             --target ps2_iop \
@@ -177,44 +210,41 @@ jobs:
 
           cp "$LIB" output/libps2_iop.a
 
-          echo "NATIVE IOS IOP CORE COMPILED"
+          echo "IOS ARM64 IOP CORE SUCCESS"
 
-      - name: Generate final report
+      - name: Final report
         run: |
           cat > logs/status.txt <<'EOF'
-          MANHUNT IOS V0.0.1
+          MANHUNT IOS V0.0.2 SDK FIX
 
           MANHUNT PATCH: APPLIED
-          HOST RECOMPILER: COMPILED
-          HOST ARCHITECTURE: ARM64
+          MACOS ARM64 RECOMPILER: COMPILED
+          IOS ARM64 IOP CORE: COMPILED
 
-          IOS IOP COMPONENT: COMPILED
-          IOS TARGET: ARM64
-
-          ORIGINAL PS2 ISO: NOT PROVIDED
-          GAME CODE TRANSLATION: NOT STARTED
+          SDK CONFLICT: FIXED IN THIS BUILD
+          ORIGINAL GAME FILES: NOT PROVIDED
           FULL GAME RUNTIME: NOT BUILT
-          MOBILE GRAPHICS: NOT IMPLEMENTED
-          TOUCH CONTROLS: NOT IMPLEMENTED
-          GAMEPLAY: NOT TESTED
+          GRAPHICS: NOT TESTED
+          MOBILE CONTROLS: NOT IMPLEMENTED
           IPA: NOT BUILT
 
-          STATUS: NATIVE CORE CHECK PASSED
+          STATUS: NATIVE COMPONENTS COMPILED
           EOF
 
           cat logs/status.txt
 
       - name: Upload native components
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: MANHUNT-V0.0.1-ARM64-CORE
+          name: MANHUNT-V0.0.2-ARM64-CORE
           path: output/
-          if-no-files-found: error
+          if-no-files-found: warn
 
       - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: MANHUNT-V0.0.1-LOGS
+          name: MANHUNT-V0.0.2-LOGS
           path: logs/
           retention-days: 7
