@@ -1,148 +1,66 @@
-name: ST3 REWORKED PC - V0.0.2 AUTO DOWNLOAD
+
+name: REWORKED iPhone 12 - V1
 
 on:
   workflow_dispatch:
 
-permissions:
-  contents: read
-
 jobs:
-  build:
+  inspect:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
 
     steps:
-      - name: Prepare tools
+      - name: Download original iOS version
         run: |
-          mkdir -p output original
-          pip install requests
-          sudo apt-get update
-          sudo apt-get install -y p7zip-full
+          URL=$(curl -fsSL \
+            -d 'forceDownload:true' \
+            "https://gamejolt.com/site-api/web/discover/games/builds/get-download-url/2028805" \
+            | jq -er '.payload.url')
 
-      - name: Download ReWorked PC automatically
+          curl -fL --retry 3 "$URL" -o Reworked.ipa
+
+      - name: Inspect IPA
         run: |
-          python3 - <<'PY'
-          import requests
-          import json
+          mkdir -p report
+          python3 - <<'PY' > report/diagnostics.txt
+          import zipfile
+          import plistlib
 
-          s = requests.Session()
-          s.headers["User-Agent"] = "Mozilla/5.0"
+          with zipfile.ZipFile("Reworked.ipa") as z:
+              files = z.infolist()
 
-          base = "https://gamejolt.com/site-api/web/discover/games"
-          r = s.get(
-              base + "/overview/902663",
-              timeout=60
-          )
-          r.raise_for_status()
-          data = r.json()["payload"]
-          builds = data.get("builds", [])
+              print("REWORKED IPHONE 12 REPORT")
+              print("Files:", len(files))
+              print("\nAPP SETTINGS:")
 
-          with open("output/builds.json", "w") as f:
-              json.dump(builds, f, indent=2)
+              for f in files:
+                  if f.filename.count("/") == 2 and f.filename.endswith(".app/Info.plist"):
+                      p = plistlib.loads(z.read(f))
+                      for k, v in p.items():
+                          print(k, v)
 
-          pc = [
-              b for b in builds
-              if b.get("os_windows_64") in (True, 1, "1")
-          ]
+              print("\nUNITY FILES:")
+              for f in files:
+                  if any(x in f.filename.lower() for x in [
+                      "globalgamemanagers",
+                      "boot.config",
+                      "unityframework",
+                      "metadata",
+                      "resources.assets"
+                  ]):
+                      print(f.filename, f.file_size)
 
-          if len(pc) != 1:
-              raise RuntimeError(
-                  "Cannot uniquely identify Windows x64 build"
-              )
+              print("\nLARGEST FILES:")
+              for f in sorted(files, key=lambda x: x.file_size, reverse=True)[:100]:
+                  print(f.filename, round(f.file_size / 1048576, 2), "MB")
 
-          build = pc[0]
-          bid = build["id"]
-
-          print("WINDOWS BUILD:", bid)
-
-          r = s.post(
-              base + "/builds/get-download-url/" + str(bid),
-              json={"forceDownload": True},
-              timeout=60
-          )
-          r.raise_for_status()
-
-          url = r.json()["payload"]["url"]
-
-          print("Downloading PC game")
-
-          with s.get(
-              url, stream=True, timeout=120
-          ) as r:
-              r.raise_for_status()
-
-              with open("game.archive", "wb") as f:
-                  for chunk in r.iter_content(1048576):
-                      if chunk:
-                          f.write(chunk)
-
-          print("DOWNLOAD COMPLETE")
-          PY
-
-      - name: Extract original game
-        run: |
-          7z x game.archive -ooriginal -y
-
-      - name: Check Unity engine
-        run: |
-          python3 - <<'PY' | tee output/engine.txt
-          from pathlib import Path
-          import re
-
-          files = list(Path("original").rglob("*"))
-          files = [p for p in files if p.is_file()]
-
-          print("ST3 REWORKED PC")
-          print("Files:", len(files))
-
-          size = sum(p.stat().st_size for p in files)
-          print("Size MiB:", round(size / 1048576, 2))
-
-          il2cpp = [
-              p for p in files
-              if p.name.lower() == "gameassembly.dll"
-          ]
-
-          mono = [
-              p for p in files
-              if p.name == "Assembly-CSharp.dll"
-          ]
-
-          if il2cpp:
-              print("Backend: IL2CPP")
-          elif mono:
-              print("Backend: Mono")
-          else:
-              print("Backend: Unknown")
-
-          for p in files:
-              if p.name == "globalgamemanagers":
-                  versions = re.findall(
-                      rb"\d{4}\.\d+\.\d+[abfp]\d+",
-                      p.read_bytes()[:4096]
-                  )
-
-                  for v in set(versions):
-                      print("Unity:", v.decode())
-
-          print("\nORIGINAL SCENES")
-
-          for p in files:
-              if re.fullmatch(r"level\d+", p.name):
-                  print(p)
-
-          print("\nMANAGED LIBRARIES")
-
-          for p in files:
-              if p.suffix.lower() == ".dll":
-                  print(p)
-
-          print("\nDOWNLOAD AND EXTRACTION COMPLETE")
+              with open("report/files.txt", "w") as out:
+                  for f in files:
+                      out.write(f"{f.filename} {f.file_size}\n")
           PY
 
       - name: Upload report
-        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: REWORKED-PC-REPORT
-          path: output/
+          name: REWORKED-IPHONE12-REPORT
+          path: report/
