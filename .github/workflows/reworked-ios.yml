@@ -1,66 +1,144 @@
 
-name: REWORKED iPhone 12 - V1
+name: REWORKED iPhone 12 - V2 LOW MEMORY
 
 on:
   workflow_dispatch:
 
 jobs:
-  inspect:
+  build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
-      - name: Download original iOS version
+      - name: Install tools
+        run: |
+          pip install UnityPy
+
+      - name: Download original IPA
         run: |
           URL=$(curl -fsSL \
             -d 'forceDownload:true' \
             "https://gamejolt.com/site-api/web/discover/games/builds/get-download-url/2028805" \
             | jq -er '.payload.url')
 
-          curl -fL --retry 3 "$URL" -o Reworked.ipa
+          curl -fL --retry 3 "$URL" -o original.ipa
 
-      - name: Inspect IPA
+          unzip -tq original.ipa
+          unzip -q original.ipa -d work
+
+      - name: Optimize for iPhone 12
         run: |
           mkdir -p report
-          python3 - <<'PY' > report/diagnostics.txt
-          import zipfile
-          import plistlib
 
-          with zipfile.ZipFile("Reworked.ipa") as z:
-              files = z.infolist()
+          python3 - <<'PY' | tee report/optimization.txt
+          import UnityPy
+          import pathlib
 
-              print("REWORKED IPHONE 12 REPORT")
-              print("Files:", len(files))
-              print("\nAPP SETTINGS:")
+          app = next(pathlib.Path("work/Payload").glob("*.app"))
+          data = app / "Data"
+          total = 0
 
-              for f in files:
-                  if f.filename.count("/") == 2 and f.filename.endswith(".app/Info.plist"):
-                      p = plistlib.loads(z.read(f))
-                      for k, v in p.items():
-                          print(k, v)
+          for filename in [
+              "globalgamemanagers",
+              "globalgamemanagers.assets"
+          ]:
+              path = data / filename
 
-              print("\nUNITY FILES:")
-              for f in files:
-                  if any(x in f.filename.lower() for x in [
-                      "globalgamemanagers",
-                      "boot.config",
-                      "unityframework",
-                      "metadata",
-                      "resources.assets"
-                  ]):
-                      print(f.filename, f.file_size)
+              if not path.exists():
+                  continue
 
-              print("\nLARGEST FILES:")
-              for f in sorted(files, key=lambda x: x.file_size, reverse=True)[:100]:
-                  print(f.filename, round(f.file_size / 1048576, 2), "MB")
+              env = UnityPy.load(str(path))
+              changed = 0
 
-              with open("report/files.txt", "w") as out:
-                  for f in files:
-                      out.write(f"{f.filename} {f.file_size}\n")
+              for obj in env.objects:
+                  if obj.type.name != "QualitySettings":
+                      continue
+
+                  tree = obj.read_typetree()
+
+                  for quality in tree.get("m_QualitySettings", []):
+                      print("PROFILE:", quality.get("name"))
+
+                      limits = {
+                          "pixelLightCount": 1,
+                          "shadowResolution": 0,
+                          "shadowDistance": 20,
+                          "shadowCascades": 1,
+                          "antiAliasing": 0,
+                          "globalTextureMipmapLimit": 1,
+                          "textureQuality": 1,
+                          "anisotropicTextures": 0,
+                          "softParticles": False,
+                          "realtimeReflectionProbes": False
+                      }
+
+                      for key, value in limits.items():
+                          if key not in quality:
+                              continue
+
+                          old = quality[key]
+                          if isinstance(value, bool):
+                              new = value
+                          elif key in [
+                              "globalTextureMipmapLimit",
+                              "textureQuality"
+                          ]:
+                              new = max(old, value)
+                          else:
+                              new = min(old, value)
+
+                          if old != new:
+                              quality[key] = new
+                              changed += 1
+                              print(key, old, "->", new)
+
+                  if changed:
+                      obj.save_typetree(tree)
+
+              if changed:
+                  patched = env.file.save()
+                  check = UnityPy.load(patched)
+                  for obj in check.objects:
+                      if obj.type.name == "QualitySettings":
+                          obj.read_typetree()
+
+                  path.write_bytes(patched)
+                  total += changed
+
+          print("TOTAL CHANGES:", total)
+
+          if total == 0:
+              raise SystemExit(
+                  "No compatible settings modified"
+              )
           PY
 
-      - name: Upload report
+      - name: Pack IPA
+        run: |
+          mkdir -p output
+
+          cd work
+
+          zip -q -r -1 \
+            ../output/REWORKED-iPhone12-V2.ipa \
+            Payload
+
+          cd ..
+
+          unzip -tq output/*.ipa
+          ls -lh output/
+
+      - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: REWORKED-IPHONE12-REPORT
+          name: REWORKED-iPhone12-V2
+          path: output/*.ipa
+          compression-level: 0
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: REWORKED-V2-LOG
           path: report/
+          if-no-files-found: ignore
