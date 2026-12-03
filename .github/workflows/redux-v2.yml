@@ -1,5 +1,5 @@
 
-name: POSTAL Redux iOS - V0.0.5 STEAM LOGIN
+name: POSTAL Redux iOS - V0.0.6 ACCOUNT LOGIN
 
 on:
   workflow_dispatch:
@@ -10,32 +10,26 @@ permissions:
 jobs:
   download-and-scan:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 45
 
     env:
       APP_ID: "401680"
-      GAME_DIR: ${{ github.workspace }}/original/Redux
+      GAME_DIR: ${{ github.workspace }}/Redux
 
     steps:
       - name: Prepare project
         run: |
           mkdir -p logs "$GAME_DIR"
-
-          echo "POSTAL REDUX IOS V0.0.5"
+          echo "POSTAL REDUX V0.0.6"
           echo "TARGET: IPHONE 12"
-          echo "ARCHITECTURE: ARM64"
-          echo "STEAM LOGIN SUPPORT"
 
       - name: Install SteamCMD
         run: |
           set -euo pipefail
 
           sudo apt-get update -qq
-
           sudo apt-get install -y \
-            lib32gcc-s1 \
-            libc6-i386 \
-            curl
+            lib32gcc-s1 libc6-i386 curl
 
           mkdir -p "$HOME/steamcmd"
 
@@ -48,29 +42,29 @@ jobs:
 
           "$HOME/steamcmd/steamcmd.sh" +quit
 
-      - name: Download licensed POSTAL Redux
+      - name: Login and download owned game
         env:
           STEAM_USER: ${{ secrets.STEAM_USER }}
           STEAM_PASSWORD: ${{ secrets.STEAM_PASSWORD }}
 
         run: |
           set -euo pipefail
+          umask 077
 
           if [ -z "${STEAM_USER:-}" ] || \
              [ -z "${STEAM_PASSWORD:-}" ]; then
 
             echo "STEAM SECRETS MISSING" \
-              | tee logs/download-status.txt
+              | tee logs/status.txt
 
             exit 1
           fi
 
-          echo "STEAM SECRETS FOUND"
-          echo "STARTING AUTHORIZED DOWNLOAD"
+          echo "ACCOUNT SECRETS FOUND"
 
           set +e
 
-          timeout 2400 "$HOME/steamcmd/steamcmd.sh" \
+          timeout 900 "$HOME/steamcmd/steamcmd.sh" \
             +@ShutdownOnFailedCommand 1 \
             +@NoPromptForPassword 1 \
             +@sSteamCmdForcePlatformType windows \
@@ -79,7 +73,7 @@ jobs:
             +app_update "$APP_ID" validate \
             +quit \
             </dev/null \
-            > "$RUNNER_TEMP/steam-private.log" 2>&1
+            > "$RUNNER_TEMP/private.log" 2>&1
 
           RESULT=$?
 
@@ -87,44 +81,48 @@ jobs:
 
           unset STEAM_USER STEAM_PASSWORD
 
-          if [ "$RESULT" -ne 0 ] || \
-             ! grep -Fq \
-             "Success! App '$APP_ID' fully installed" \
-             "$RUNNER_TEMP/steam-private.log"; then
+          LOG="$RUNNER_TEMP/private.log"
 
-            echo "DOWNLOAD FAILED" \
-              | tee logs/download-status.txt
+          if [ "$RESULT" -eq 0 ] && \
+             grep -Fq \
+             "Success! App '$APP_ID' fully installed" \
+             "$LOG"; then
+
+            echo "STEAM LOGIN SUCCESS" \
+              | tee logs/status.txt
+
+            echo "REDUX DOWNLOAD SUCCESS" \
+              | tee -a logs/status.txt
+
+          else
 
             if grep -Eqi \
-              "Steam Guard|Two.factor|Authenticator|confirmation" \
-              "$RUNNER_TEMP/steam-private.log"; then
+              "Invalid Password|InvalidPassword" "$LOG"; then
+
+              echo "INCORRECT ACCOUNT NAME OR PASSWORD" \
+                | tee logs/status.txt
+
+            elif grep -Eqi \
+              "Steam Guard|Two.factor|Authenticator" "$LOG"; then
 
               echo "STEAM GUARD REQUIRED" \
-                | tee -a logs/download-status.txt
+                | tee logs/status.txt
 
             elif grep -Eqi \
-              "Invalid Password|InvalidPassword" \
-              "$RUNNER_TEMP/steam-private.log"; then
+              "No subscription|Missing license" "$LOG"; then
 
-              echo "INCORRECT STEAM LOGIN OR PASSWORD" \
-                | tee -a logs/download-status.txt
-
-            elif grep -Eqi \
-              "No subscription|Missing license" \
-              "$RUNNER_TEMP/steam-private.log"; then
-
-              echo "GAME LICENSE NOT FOUND" \
-                | tee -a logs/download-status.txt
+              echo "REDUX NOT OWNED BY THIS ACCOUNT" \
+                | tee logs/status.txt
 
             elif [ "$RESULT" -eq 124 ]; then
 
-              echo "STEAM DOWNLOAD TIMEOUT" \
-                | tee -a logs/download-status.txt
+              echo "STEAM CONNECTION TIMEOUT" \
+                | tee logs/status.txt
 
             else
 
-              echo "STEAM DOWNLOAD ERROR" \
-                | tee -a logs/download-status.txt
+              echo "STEAM LOGIN OR DOWNLOAD FAILED" \
+                | tee logs/status.txt
 
             fi
 
@@ -132,20 +130,15 @@ jobs:
           fi
 
           if [ -z "$(find "$GAME_DIR" \
-              -type f -iname '*.pak' -print -quit)" ]; then
+            -type f -iname '*.pak' -print -quit)" ]; then
 
-            echo "GAME PACKAGES NOT FOUND" \
-              | tee logs/download-status.txt
+            echo "ORIGINAL GAME PACKAGES MISSING" \
+              | tee -a logs/status.txt
 
             exit 1
           fi
 
-          echo "POSTAL REDUX DOWNLOAD SUCCESS" \
-            | tee logs/download-status.txt
-
-          du -sh "$GAME_DIR"
-
-      - name: Scan original Unreal Engine files
+      - name: Analyze original engine
         run: |
           set -o pipefail
 
@@ -162,33 +155,27 @@ jobs:
               if p.is_file()
           ]
 
-          total = sum(
-              p.stat().st_size for p in files
+          print("=" * 45)
+          print("POSTAL REDUX ENGINE CHECK V0.0.6")
+          print("=" * 45)
+
+          print("FILES:", len(files))
+
+          print(
+              "SIZE MiB:",
+              round(
+                  sum(p.stat().st_size for p in files)
+                  / 1048576, 2
+              )
           )
 
-          print("=" * 50)
-          print("POSTAL REDUX IOS ENGINE CHECK")
-          print("=" * 50)
+          extensions = [
+              ".pak", ".exe", ".dll",
+              ".uproject", ".cpp", ".ini",
+              ".uasset", ".umap", ".uplugin"
+          ]
 
-          print("VERSION: 0.0.5")
-          print("STEAM DOWNLOAD: SUCCESS")
-          print("FILES:", len(files))
-          print("SIZE MiB:", round(total / 1048576, 2))
-          print("TARGET: IPHONE 12 ARM64")
-
-          extensions = {
-              "PAK PACKAGES": ".pak",
-              "MAPS": ".umap",
-              "ASSETS": ".uasset",
-              "PROJECT FILES": ".uproject",
-              "EXECUTABLES": ".exe",
-              "LIBRARIES": ".dll",
-              "CONFIGS": ".ini",
-              "CPP SOURCES": ".cpp",
-              "UNREAL PLUGINS": ".uplugin"
-          }
-
-          for label, ext in extensions.items():
+          for ext in extensions:
 
               found = [
                   p for p in files
@@ -196,24 +183,13 @@ jobs:
               ]
 
               print()
-              print(label, ":", len(found))
+              print(ext, "COUNT:", len(found))
 
-              for p in found[:100]:
-
-                  print(
-                      p.relative_to(root),
-                      round(
-                          p.stat().st_size / 1048576,
-                          2
-                      ),
-                      "MiB"
-                  )
+              for p in found[:80]:
+                  print(p.relative_to(root))
 
           versions = set()
           architectures = set()
-
-          print()
-          print("BINARY ANALYSIS")
 
           for p in files:
 
@@ -232,29 +208,22 @@ jobs:
                           "<I", header, 60
                       )[0]
 
-                      if offset + 6 <= p.stat().st_size:
+                      f.seek(offset)
+                      pe = f.read(6)
 
-                          f.seek(offset)
-                          pe = f.read(6)
+                      if len(pe) == 6 and pe[:4] == b"PE\x00\x00":
 
-                          if len(pe) == 6 and pe[:4] == b"PE\x00\x00":
+                          machine = struct.unpack_from(
+                              "<H", pe, 4
+                          )[0]
 
-                              machine = struct.unpack_from(
-                                  "<H", pe, 4
-                              )[0]
+                          arch = {
+                              0x8664: "x86_64",
+                              0x014c: "x86",
+                              0xaa64: "ARM64"
+                          }.get(machine, hex(machine))
 
-                              arch = {
-                                  0x8664: "x86_64",
-                                  0x014c: "x86",
-                                  0xaa64: "ARM64"
-                              }.get(machine, hex(machine))
-
-                              architectures.add(arch)
-
-                              print(
-                                  p.relative_to(root),
-                                  arch
-                              )
+                          architectures.add(arch)
 
               if "shipping" not in p.name.lower():
                   continue
@@ -273,12 +242,11 @@ jobs:
                       data = tail + chunk
 
                       matches = re.findall(
-                          rb"UE4[+_-]Release[+-]4\.\d+(?:\.\d+)?",
+                          rb"UE4[+_-]Release[+-]4\.\d+",
                           data
                       )
 
                       for match in matches:
-
                           versions.add(
                               match.decode(errors="replace")
                           )
@@ -286,105 +254,41 @@ jobs:
                       tail = data[-256:]
 
           print()
-          print("PAK ANALYSIS")
+          print("UE4 VERSION:",
+                sorted(versions) or "UNKNOWN")
 
-          paks = [
-              p for p in files
-              if p.suffix.lower() == ".pak"
-          ]
+          print("ARCHITECTURES:",
+                sorted(architectures) or "UNKNOWN")
 
-          for p in paks:
+          print("PAK PACKAGES:",
+                sum(p.suffix.lower() == ".pak"
+                    for p in files))
 
-              with p.open("rb") as f:
+          print("PROJECT FILES:",
+                sum(p.suffix.lower() == ".uproject"
+                    for p in files))
 
-                  f.seek(max(
-                      0, p.stat().st_size - 4096
-                  ))
-
-                  tail = f.read()
-
-              magic = struct.pack("<I", 0x5A6F12E1)
-
-              index = tail.rfind(magic)
-
-              version = "UNKNOWN"
-
-              if index >= 0 and index + 8 <= len(tail):
-
-                  version = struct.unpack_from(
-                      "<I", tail, index + 4
-                  )[0]
-
-              print("PACKAGE:", p.relative_to(root))
-              print("PAK VERSION CANDIDATE:", version)
-
-              print(
-                  "SIZE MiB:",
-                  round(p.stat().st_size / 1048576, 2)
-              )
-
-          projects = [
-              p for p in files
-              if p.suffix.lower() == ".uproject"
-          ]
-
-          sources = [
-              p for p in files
-              if p.suffix.lower() == ".cpp"
-          ]
-
-          print()
-          print("=" * 50)
-          print("FINAL PORT REPORT")
-          print("=" * 50)
-
-          print(
-              "UE4 VERSION CANDIDATES:",
-              sorted(versions) or "UNKNOWN"
-          )
-
-          print(
-              "ARCHITECTURES:",
-              sorted(architectures) or "UNKNOWN"
-          )
-
-          print("PAK FILES:", len(paks))
-          print("PROJECT FILES:", len(projects))
-          print("SOURCE FILES:", len(sources))
-
-          if projects and sources:
-
-              print("STATUS: SOURCE PROJECT CANDIDATE")
-
-          elif paks:
-
-              print("STATUS: ORIGINAL COOKED GAME DATA")
-              print("NATIVE ENGINE ADAPTATION REQUIRED")
-
-          else:
-
-              print("STATUS: MANUAL ANALYSIS REQUIRED")
+          print("CPP SOURCES:",
+                sum(p.suffix.lower() == ".cpp"
+                    for p in files))
 
           print("ORIGINAL GAME SCANNED")
-          print("IOS COMPATIBILITY: NOT VERIFIED")
-          print("IPA: NOT BUILT")
+          print("IOS ARM64 SUPPORT: NOT VERIFIED")
+          print("IPA BUILD: NOT STARTED")
           print("SCAN COMPLETE")
           PY
-
-      - name: Upload diagnostic report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: POSTAL-REDUX-V0.0.5-ENGINE-CHECK
-          path: logs/
-          retention-days: 7
-          if-no-files-found: warn
 
       - name: Clean private data
         if: always()
         run: |
           rm -rf -- "$GAME_DIR"
           rm -rf -- "$HOME/steamcmd"
-          rm -f -- "$RUNNER_TEMP/steam-private.log"
+          rm -f -- "$RUNNER_TEMP/private.log"
 
-          echo "CLEANUP COMPLETE"
+      - name: Upload diagnostic report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: POSTAL-REDUX-V0.0.6-ENGINE-CHECK
+          path: logs/
+          retention-days: 7
