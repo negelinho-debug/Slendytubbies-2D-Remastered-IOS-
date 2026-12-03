@@ -1,5 +1,5 @@
 
-name: MANHUNT iOS - V0.0.3 ARCH FIX
+name: MANHUNT iOS - V0.0.4 LIPO FIX
 
 on:
   workflow_dispatch:
@@ -22,11 +22,12 @@ jobs:
 
           mkdir -p logs output
 
-          echo "MANHUNT IOS V0.0.3"
-          echo "ARCHITECTURE FIX"
+          echo "MANHUNT IOS V0.0.4"
+          echo "LIPO ARCHITECTURE FIX"
           echo "HOST: INTEL X86_64"
           echo "TARGET: IOS ARM64"
-          echo "TARGET DEVICE: IPHONE 12"
+          echo "DEVICE: IPHONE 12"
+          echo "TARGET MODE: NO JIT"
 
           uname -m
           xcodebuild -version
@@ -48,7 +49,9 @@ jobs:
           test -s \
             manhunt/patches/ps2recomp-manhunt.patch
 
-      - name: Download PS2Recomp
+          echo "MANHUNT PATCH FOUND"
+
+      - name: Download PS2Recomp engine
         run: |
           set -euo pipefail
 
@@ -64,13 +67,14 @@ jobs:
           git -C engine rev-parse HEAD \
             > logs/engine-revision.txt
 
-      - name: Apply Manhunt fixes
+      - name: Apply original Manhunt fixes
         run: |
           set -euo pipefail
 
           PATCH="$PWD/manhunt/patches/ps2recomp-manhunt.patch"
 
           git -C engine apply --check "$PATCH"
+
           git -C engine apply "$PATCH"
 
           git -C engine diff --stat \
@@ -132,18 +136,24 @@ jobs:
           test -n "$RECOMP"
           test -x "$RECOMP"
 
-          lipo -verify_arch x86_64 "$RECOMP"
+          echo "RECOMPILER FILE: $RECOMP"
+
+          cp "$RECOMP" output/ps2_recomp
 
           file "$RECOMP" \
             | tee logs/recompiler-architecture.txt
 
+          xcrun lipo -archs "$RECOMP" \
+            | tee logs/recompiler-arch.txt
+
+          grep -qw x86_64 logs/recompiler-arch.txt
+
           xcrun vtool -show-build "$RECOMP" \
             | tee logs/recompiler-platform.txt
 
-          grep -q "platform MACOS" \
+          grep -Eiq \
+            'platform[[:space:]]+(MACOS|1)([[:space:]]|$)' \
             logs/recompiler-platform.txt
-
-          cp "$RECOMP" output/ps2_recomp
 
           echo "INTEL RECOMPILER SUCCESS"
 
@@ -154,7 +164,10 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-path \
             | tee logs/ios-sdk.txt
 
-          xcrun --sdk iphoneos clang++ --version
+          xcrun --sdk iphoneos clang++ \
+            --version
+
+          echo "IOS SDK READY"
 
       - name: Configure iOS ARM64 core
         run: |
@@ -184,7 +197,7 @@ jobs:
             -DPS2X_IOP_BUILD_TESTS=OFF \
             2>&1 | tee logs/configure-ios.txt
 
-      - name: Compile iOS ARM64 core
+      - name: Compile native iOS ARM64 core
         run: |
           set -euo pipefail
 
@@ -209,19 +222,40 @@ jobs:
           test -n "$LIB"
           test -s "$LIB"
 
-          lipo -verify_arch arm64 "$LIB"
+          echo "IOS LIBRARY: $LIB"
+
+          cp "$LIB" output/libps2_iop.a
 
           file "$LIB" \
             | tee logs/ios-library.txt
 
-          cp "$LIB" output/libps2_iop.a
+          xcrun lipo -archs "$LIB" \
+            | tee logs/ios-architecture.txt
+
+          grep -qw arm64 logs/ios-architecture.txt
 
           echo "IOS ARM64 CORE SUCCESS"
+
+      - name: Verify native components
+        run: |
+          set -euo pipefail
+
+          test -s output/ps2_recomp
+          test -s output/libps2_iop.a
+
+          xcrun lipo -archs output/ps2_recomp
+
+          xcrun lipo -archs output/libps2_iop.a
+
+          ls -lh output/
+
+          echo "NATIVE COMPONENTS VERIFIED"
 
       - name: Create build report
         run: |
           cat > logs/status.txt <<'EOF'
-          MANHUNT IOS V0.0.3 ARCH FIX
+          MANHUNT IOS V0.0.4 LIPO FIX
+          ===============================
 
           MANHUNT PATCH: APPLIED
 
@@ -232,13 +266,20 @@ jobs:
           IOS IOP CORE: COMPILED
           IOS ARCHITECTURE: ARM64
 
+          ARCHITECTURE CHECK: PASSED
+
           ORIGINAL GAME FILES: NOT PROVIDED
+          GAME RECOMPILATION: NOT STARTED
           FULL GAME RUNTIME: NOT BUILT
-          GRAPHICS: NOT TESTED
-          MOBILE CONTROLS: NOT IMPLEMENTED
+          MOBILE GRAPHICS: NOT TESTED
+          TOUCH CONTROLS: NOT IMPLEMENTED
+          CAMPAIGN: NOT TESTED
+          SAVE SYSTEM: NOT TESTED
+
           IPA: NOT BUILT
 
-          STATUS: NATIVE COMPONENTS COMPILED
+          STATUS: NATIVE COMPONENTS READY
+          ===============================
           EOF
 
           cat logs/status.txt
@@ -247,14 +288,15 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: MANHUNT-V0.0.3-NATIVE-CORE
+          name: MANHUNT-V0.0.4-NATIVE-CORE
           path: output/
           if-no-files-found: warn
+          retention-days: 7
 
-      - name: Upload diagnostics
+      - name: Upload all diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: MANHUNT-V0.0.3-LOGS
+          name: MANHUNT-V0.0.4-LOGS
           path: logs/
           retention-days: 7
