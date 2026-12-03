@@ -1,0 +1,154 @@
+
+name: BLUE SHIFT iOS V1 - EXTRACT
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  extract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Prepare
+        run: |
+          mkdir -p tools extracted report
+
+      - name: Download modern innoextract
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          URL=$(gh api \
+            repos/crazy-max/innoextract/releases/tags/v1.13.0 \
+            --jq '.assets[] | select(.name | test("linux"; "i")) | select(.name | test("amd64|x86_64"; "i")) | select(.name | test("sha256|checksum|\\.sig$"; "i") | not) | .browser_download_url' \
+            | head -n 1)
+
+          test -n "$URL"
+
+          FILE="tools/${URL##*/}"
+
+          curl -fL --retry 3 "$URL" -o "$FILE"
+
+          case "$FILE" in
+            *.tar.gz|*.tgz)
+              tar -xzf "$FILE" -C tools
+              ;;
+            *.tar.xz)
+              tar -xJf "$FILE" -C tools
+              ;;
+            *.zip)
+              unzip -q "$FILE" -d tools
+              ;;
+            *)
+              cp "$FILE" tools/innoextract
+              ;;
+          esac
+
+          BIN=$(find tools -type f \
+            -name innoextract -print -quit)
+
+          test -n "$BIN"
+
+          chmod +x "$BIN"
+
+          echo "INNO_BIN=$GITHUB_WORKSPACE/$BIN" \
+            >> "$GITHUB_ENV"
+
+          "$BIN" --version
+
+      - name: Download Blue Shift installer
+        env:
+          GAME_URL: ${{ secrets.BLUE_SHIFT_URL }}
+        run: |
+          set -euo pipefail
+
+          test -n "$GAME_URL" || {
+            echo "Missing BLUE_SHIFT_URL"
+            exit 1
+          }
+
+          curl -fL --retry 3 "$GAME_URL" \
+            -o BlueShift.exe
+
+          file BlueShift.exe \
+            | tee report/installer.txt
+
+          echo "58a470cd70739f51a5739eab23715f95c09dc89c1f1a4dddb8463fa1f3d07ae8  BlueShift.exe" \
+            | sha256sum -c -
+
+      - name: Extract without running EXE
+        run: |
+          set -euo pipefail
+
+          "$INNO_BIN" \
+            -d extracted \
+            BlueShift.exe \
+            2>&1 | tee report/extract.log
+
+      - name: Check original campaign
+        run: |
+          python3 - <<'PY' | tee report/diagnostics.txt
+          from pathlib import Path
+
+          root = Path("extracted")
+
+          print("BLUE SHIFT IOS REPORT")
+          print("=====================")
+
+          valve = [
+              p for p in root.rglob("*")
+              if p.is_dir()
+              and p.name.lower() == "valve"
+          ]
+
+          bshift = [
+              p for p in root.rglob("*")
+              if p.is_dir()
+              and p.name.lower() == "bshift"
+          ]
+
+          print("VALVE:", valve)
+          print("BSHIFT:", bshift)
+
+          maps = []
+
+          for folder in bshift:
+              maps.extend(folder.rglob("*.bsp"))
+
+          print("CAMPAIGN MAPS:", len(maps))
+
+          for path in sorted(maps):
+              print(path)
+
+          files = [
+              p for p in root.rglob("*")
+              if p.is_file()
+          ]
+
+          size = sum(p.stat().st_size for p in files)
+
+          print("FILES:", len(files))
+          print("SIZE MB:", round(size / 1048576, 2))
+
+          with open("report/files.txt", "w") as out:
+              for p in sorted(files):
+                  out.write(str(p) + "\n")
+
+          if valve and bshift and maps:
+              print("GAME DATA: FOUND")
+          else:
+              raise SystemExit("GAME DATA: INCOMPLETE")
+          PY
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: BLUE-SHIFT-V1-REPORT
+          path: report/
+          if-no-files-found: warn
