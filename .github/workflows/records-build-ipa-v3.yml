@@ -1,589 +1,302 @@
 
-name: Records - IPA V4.1 Auto FMOD
+name: RECORDS iOS V6 - IPHONE 12 IPA
 
 on:
   workflow_dispatch:
     inputs:
-      recovery_run:
-        description: "Recovery run ID (optional)"
-        required: false
-        type: string
+      source_branch:
+        description: Records Unity project branch
+        required: true
+        default: records-code-fix3-1-1
 
 permissions:
   contents: read
-  actions: read
 
 jobs:
-  ipa:
-    runs-on: macos-15
-    timeout-minutes: 150
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 180
 
     env:
-      RECOVERY_RUN: ${{ inputs.recovery_run }}
-      UNITY_VERSION: 6000.3.10f1
-      UNITY_CHANGESET: e35f0c77bd8e
+      UNITY_VERSION: '6000.3.10f1'
 
     steps:
-      - uses: actions/checkout@v5
+      - name: Checkout Records
+        uses: actions/checkout@v4
         with:
-          fetch-depth: 0
-          persist-credentials: false
+          ref: ${{ inputs.source_branch }}
+          lfs: true
 
-      - name: Prepare folders
+      - name: Verify original project
+        shell: bash
         run: |
           set -euo pipefail
 
-          mkdir -p incoming reports output fmod build-scripts
+          mkdir -p output
 
-          python3 -m venv "$RUNNER_TEMP/records-python"
+          test -d Assets
+          test -f ProjectSettings/ProjectVersion.txt
+          test -f ProjectSettings/EditorBuildSettings.asset
 
-          "$RUNNER_TEMP/records-python/bin/pip" install \
-            requests pyyaml
+          cat ProjectSettings/ProjectVersion.txt \
+            | tee output/version.txt
 
-          echo "$RUNNER_TEMP/records-python/bin" \
-            >> "$GITHUB_PATH"
+          grep -q '^m_EditorVersion: 6000.3.10f1$' \
+            ProjectSettings/ProjectVersion.txt
 
-          df -h
+          find Assets -name '*.unity' \
+            > output/scenes.txt
 
-      - name: Restore original V3 from Git history
+          find Assets -name '*.cs' \
+            > output/scripts.txt
+
+          find Assets -iname '*fmod*' \
+            > output/fmod.txt
+
+          mkdir -p Assets/Editor
+
+      - name: Create native iOS builder
+        shell: bash
         run: |
-          set -euo pipefail
+          cat > Assets/Editor/RecordsV6Build.cs <<'CS'
+          using System;
+          using System.IO;
+          using System.Linq;
+          using UnityEngine;
+          using UnityEditor;
+          using UnityEditor.Build;
+          using UnityEditor.Build.Reporting;
+          using UnityEngine.Rendering;
 
-          COMMIT=ac969965db6e5d20dea81a9aa41f952647283fa1
+          public static class RecordsV6Build
+          {
+              public static void Build()
+              {
+                  string[] scenes = EditorBuildSettings.scenes
+                      .Where(s => s.enabled)
+                      .Select(s => s.path)
+                      .ToArray();
 
-          git show "${COMMIT}^:.github/workflows/records-build-ipa-v3.yml" \
-            > build-scripts/original.yml
+                  if (scenes.Length == 0)
+                      throw new Exception("No original scenes");
 
-          HASH=$(git hash-object build-scripts/original.yml)
+                  foreach (string scene in scenes)
+                  {
+                      if (AssetDatabase.LoadAssetAtPath<SceneAsset>(scene) == null)
+                          throw new Exception("Invalid scene: " + scene);
 
-          test "$HASH" = "f180617e6a3aab3a1c51a9ea08c825edebdbc943"
+                      Debug.Log("RECORDS SCENE: " + scene);
+                  }
 
-          echo "Original V3 verified"
+                  PlayerSettings.productName =
+                      "Slendytubbies 0 Records";
 
-          python3 - <<'PY'
-          import yaml
-          from pathlib import Path
+                  PlayerSettings.bundleVersion = "1.0.6";
 
-          source = Path("build-scripts/original.yml")
+                  PlayerSettings.SetApplicationIdentifier(
+                      NamedBuildTarget.iOS,
+                      "com.slendytubbies.records.ios"
+                  );
 
-          data = yaml.load(
-              source.read_text(),
-              Loader=yaml.BaseLoader
-          )
+                  PlayerSettings.SetScriptingBackend(
+                      NamedBuildTarget.iOS,
+                      ScriptingImplementation.IL2CPP
+                  );
 
-          steps = data["jobs"]["ipa"]["steps"]
+                  PlayerSettings.SetManagedStrippingLevel(
+                      NamedBuildTarget.iOS,
+                      ManagedStrippingLevel.Minimal
+                  );
 
-          scripts = {
-              "Download existing Records Recovery": "recovery",
-              "Verify original game": "verify",
-              "Detect exact FMOD version and input API": "inspect",
-              "Install original Unity version": "install-unity",
-              "Adapt original managed assemblies": "patch-dll",
-              "Preserve original scene connections": "references",
-              "Add mobile input": "controls",
-              "Add runtime diagnostics": "diagnostics",
-              "Create iOS build script": "builder",
-              "Export Records to Xcode": "export",
-              "Compile ARM64 application": "xcode",
-              "Create Records V3 IPA": "package"
+                  PlayerSettings.stripEngineCode = false;
+
+                  PlayerSettings.iOS.targetOSVersionString =
+                      "15.0";
+
+                  PlayerSettings.defaultInterfaceOrientation =
+                      UIOrientation.LandscapeLeft;
+
+                  PlayerSettings.SetUseDefaultGraphicsAPIs(
+                      BuildTarget.iOS, false
+                  );
+
+                  PlayerSettings.SetGraphicsAPIs(
+                      BuildTarget.iOS,
+                      new[] { GraphicsDeviceType.Metal }
+                  );
+
+                  foreach (string path in AssetDatabase.GetAllAssetPaths())
+                  {
+                      if (!path.EndsWith(".so",
+                          StringComparison.OrdinalIgnoreCase))
+                          continue;
+
+                      PluginImporter plugin =
+                          AssetImporter.GetAtPath(path)
+                          as PluginImporter;
+
+                      if (plugin == null)
+                          continue;
+
+                      plugin.SetCompatibleWithAnyPlatform(false);
+                      plugin.SetCompatibleWithPlatform(
+                          BuildTarget.iOS, false
+                      );
+                      plugin.SaveAndReimport();
+                  }
+
+                  Directory.CreateDirectory("build");
+
+                  BuildReport report =
+                      BuildPipeline.BuildPlayer(
+                          new BuildPlayerOptions
+                          {
+                              scenes = scenes,
+                              locationPathName = "build/iOS",
+                              target = BuildTarget.iOS,
+                              options = BuildOptions.None
+                          }
+                      );
+
+                  Debug.Log("RESULT: " + report.summary.result);
+                  Debug.Log("ERRORS: " + report.summary.totalErrors);
+                  Debug.Log("SCENES: " + scenes.Length);
+
+                  if (report.summary.result != BuildResult.Succeeded)
+                      throw new Exception("Unity build failed");
+              }
           }
+          CS
 
-          available = {
-              s.get("name"): s["run"]
-              for s in steps
-              if "run" in s
-          }
-
-          for name, filename in scripts.items():
-
-              if name not in available:
-                  raise RuntimeError(
-                      "Missing original step: " + name
-                  )
-
-              code = available[name]
-
-              if ("$" + "{{") in code:
-                  raise RuntimeError(
-                      "Unexpected expression in source"
-                  )
-
-              Path(
-                  "build-scripts/" + filename + ".sh"
-              ).write_text(
-                  "set -euo pipefail\n" +
-                  code + "\n"
-              )
-
-              print("Restored:", name)
-
-          print("V3 BUILD SCRIPTS READY")
-          PY
-
-      - name: Download existing Recovery
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          bash build-scripts/recovery.sh
-
-      - name: Verify original scenes
-        run: |
-          bash build-scripts/verify.sh
-
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '8.0.x'
-
-      - name: Detect original FMOD
-        run: |
-          set -euo pipefail
-
-          bash build-scripts/inspect.sh
-
-          test -s reports/fmod-version.txt
-
-          VERSION=$(cat reports/fmod-version.txt)
-
-          echo "FMOD version: $VERSION"
-
-          test "$VERSION" = "2.03.09"
-
-      - name: Download official FMOD iOS SDK
-        timeout-minutes: 10
-        env:
-          FMOD_EMAIL: ${{ secrets.FMOD_EMAIL }}
-          FMOD_PASSWORD: ${{ secrets.FMOD_PASSWORD }}
-        run: |
-          set -euo pipefail
-
-          python3 - <<'PY'
-          import os
-          import requests
-          from pathlib import Path
-          from urllib.parse import urlparse
-
-          email = os.environ.get("FMOD_EMAIL", "").strip()
-          password = os.environ.get("FMOD_PASSWORD", "")
-
-          if not email or not password:
-              raise SystemExit(
-                  "FMOD secrets missing"
-              )
-
-          print("Connecting to FMOD")
-
-          try:
-
-              login = requests.post(
-                  "https://www.fmod.com/api-login",
-                  auth=(email, password),
-                  timeout=60,
-                  allow_redirects=False
-              )
-
-              if login.status_code != 200:
-                  raise SystemExit(
-                      "FMOD login failed: HTTP " +
-                      str(login.status_code)
-                  )
-
-              token = login.json().get("token")
-
-              if not token:
-                  raise SystemExit(
-                      "FMOD login token missing"
-                  )
-
-              print("FMOD LOGIN SUCCESS")
-
-              response = requests.get(
-                  "https://www.fmod.com/api-get-download-link",
-                  params={
-                      "path": "files/fmodstudio/api/iOS/",
-                      "filename": "fmodstudioapi20309ios-installer.dmg",
-                      "user": email
-                  },
-                  headers={
-                      "Authorization": "Bearer " + token
-                  },
-                  timeout=60,
-                  allow_redirects=False
-              )
-
-              if response.status_code != 200:
-                  raise SystemExit(
-                      "FMOD authorization failed: HTTP " +
-                      str(response.status_code)
-                  )
-
-              url = response.json().get("url")
-
-              if not url:
-                  raise SystemExit(
-                      "FMOD download URL missing"
-                  )
-
-              if urlparse(url).scheme != "https":
-                  raise SystemExit(
-                      "Invalid download URL"
-                  )
-
-              output = Path("incoming/FMOD-iOS.dmg")
-
-              print("Downloading FMOD 2.03.09 for iOS")
-
-              with requests.get(
-                  url,
-                  stream=True,
-                  timeout=(30, 120)
-              ) as download:
-
-                  if download.status_code != 200:
-                      raise SystemExit(
-                          "FMOD download failed: HTTP " +
-                          str(download.status_code)
-                      )
-
-                  total = 0
-
-                  with output.open("wb") as f:
-
-                      for block in download.iter_content(
-                          1024 * 1024
-                      ):
-
-                          if not block:
-                              continue
-
-                          total += len(block)
-
-                          if total > 2 * 1024**3:
-                              raise SystemExit(
-                                  "Unexpected SDK size"
-                              )
-
-                          f.write(block)
-
-              if output.stat().st_size < 1024:
-                  raise SystemExit(
-                      "Invalid FMOD installer"
-                  )
-
-              print("FMOD DOWNLOAD SUCCESS")
-
-              print(
-                  "Size:",
-                  round(output.stat().st_size / 1048576, 2),
-                  "MiB"
-              )
-
-          except requests.RequestException as error:
-
-              raise SystemExit(
-                  "Connection error: " +
-                  type(error).__name__
-              )
-          PY
-
-      - name: Extract FMOD iOS libraries
-        run: |
-          set -euo pipefail
-
-          MOUNT="$RUNNER_TEMP/fmod-mount"
-
-          mkdir -p "$MOUNT"
-
-          hdiutil attach \
-            incoming/FMOD-iOS.dmg \
-            -readonly \
-            -nobrowse \
-            -mountpoint "$MOUNT"
-
-          trap 'hdiutil detach "$MOUNT" >/dev/null 2>&1 || true' EXIT
-
-          HEADER=$(find "$MOUNT" \
-            -name fmod_common.h \
-            -print -quit)
-
-          test -s "$HEADER"
-
-          grep -Ei \
-            'FMOD_VERSION[[:space:]]+0x00020309' \
-            "$HEADER"
-
-          CORE=$(find "$MOUNT" \
-            -name libfmod_iphoneos.a \
-            -print -quit)
-
-          STUDIO=$(find "$MOUNT" \
-            -name libfmodstudio_iphoneos.a \
-            -print -quit)
-
-          test -s "$CORE"
-
-          test -s "$STUDIO"
-
-          cp "$CORE" fmod/
-
-          cp "$STUDIO" fmod/
-
-          RESONANCE=$(find "$MOUNT" \
-            -name libresonanceaudio_iphoneos.a \
-            -print -quit)
-
-          if [ -n "$RESONANCE" ]; then
-            cp "$RESONANCE" fmod/
-          fi
-
-          echo "FMOD extraction successful"
-
-      - name: Verify FMOD ARM64
-        run: |
-          set -euo pipefail
-
-          TARGET=RecordsProject/Assets/Plugins/iOS
-
-          mkdir -p "$TARGET"
-
-          for LIB in fmod/*.a; do
-
-            test -s "$LIB"
-
-            lipo -verify_arch arm64 "$LIB"
-
-            cp "$LIB" "$TARGET/"
-
-            echo "Verified ARM64: $(basename "$LIB")"
-
-          done
-
-          test -s "$TARGET/libfmod_iphoneos.a"
-
-          test -s "$TARGET/libfmodstudio_iphoneos.a"
-
-          echo "FMOD 2.03.09 READY" \
-            | tee reports/fmod-ready.txt
-
-          rm -f incoming/FMOD-iOS.dmg
-
-      - uses: actions/setup-node@v5
+      - name: Setup Node
+        uses: actions/setup-node@v4
         with:
           node-version: '24'
 
-      - name: Install Unity 6000.3.10f1
-        timeout-minutes: 40
-        run: |
-          bash build-scripts/install-unity.sh
-
-      - name: Adapt original DLLs
-        run: |
-          bash build-scripts/patch-dll.sh
-
-      - name: Preserve original scenes
-        run: |
-          bash build-scripts/references.sh
-
-      - name: Add mobile controls
-        run: |
-          bash build-scripts/controls.sh
-
-          python3 - <<'PY'
-          from pathlib import Path
-
-          path = Path(
-              "RecordsProject/Assets/RecordsMobile/RecordsTouch.cs"
-          )
-
-          text = path.read_text()
-
-          start = text.find(
-              "InputSystem.QueueDeltaStateEvent("
-          )
-
-          end = text.find(
-              "buttons[6] ? 1f : 0f",
-              start
-          )
-
-          if start < 0 or end < 0:
-              raise RuntimeError(
-                  "Original input bridge not found"
-              )
-
-          end = text.find(");", end) + 2
-
-          text = (
-              text[:start] +
-              "InputSystem.QueueStateEvent(\n"
-              "    mouse,\n"
-              "    new MouseState {\n"
-              "        position = mouse.position.ReadValue(),\n"
-              "        delta = look\n"
-              "    }.WithButton(MouseButton.Left, buttons[6])\n"
-              ");" +
-              text[end:]
-          )
-
-          path.write_text(text)
-
-          print("Mobile mouse input patched")
-          PY
-
-      - name: Add runtime diagnostics
-        run: |
-          bash build-scripts/diagnostics.sh
-
-      - name: Prepare iOS builder
+      - name: Install Unity iOS
+        shell: bash
         run: |
           set -euo pipefail
 
-          bash build-scripts/builder.sh
+          npm install -g @rage-against-the-pixel/unity-cli@4
 
-          python3 - <<'PY'
-          import re
-          from pathlib import Path
-
-          path = Path(
-              "RecordsProject/Assets/Editor/RecordsV3Build.cs"
-          )
-
-          text = path.read_text()
-
-          text, count = re.subn(
-              r'(PlayerSettings\.iOS\.buildNumber\s*=\s*)"3";',
-              r'\g<1>"5";',
-              text
-          )
-
-          if count != 1:
-              raise RuntimeError(
-                  "Build number update failed"
-              )
-
-          path.write_text(text)
-
-          print("Records V4.1 builder ready")
-          PY
-
-      - name: Install Unity CLI
-        run: |
-          npm install -g \
-            @rage-against-the-pixel/unity-cli@4.2.2
+          unity-cli setup-unity \
+            --unity-project "$GITHUB_WORKSPACE" \
+            --unity-version "$UNITY_VERSION" \
+            --modules ios \
+            2>&1 | tee output/install.log
 
       - name: Activate Unity Personal
-        id: activate
-        timeout-minutes: 10
+        shell: bash
         env:
           UNITY_USERNAME: ${{ secrets.UNITY_USERNAME || secrets.UNITY_EMAIL }}
           UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
         run: |
-          unity-cli activate-license \
-            --license personal
+          unity-cli activate-license --license personal
 
       - name: Export Records to Xcode
-        timeout-minutes: 75
-        run: |
-          bash build-scripts/export.sh
-
-      - name: Return Unity license
-        if: always() && steps.activate.outcome == 'success'
-        continue-on-error: true
-        run: |
-          unity-cli return-license \
-            --license personal \
-            --when auto
-
-      - name: Verify FMOD in Xcode
+        shell: bash
         run: |
           set -euo pipefail
 
-          find RecordsXcode \
-            -name '*fmod*.a' \
-            | tee reports/xcode-fmod.txt
+          unity-cli run \
+            --unity-project "$GITHUB_WORKSPACE" \
+            -batchmode \
+            -nographics \
+            -quit \
+            -buildTarget iOS \
+            -executeMethod RecordsV6Build.Build \
+            -logFile "$GITHUB_WORKSPACE/output/unity.log"
 
-          grep -F \
-            'libfmod_iphoneos.a' \
-            reports/xcode-fmod.txt
+          test -d build/iOS/Unity-iPhone.xcodeproj
 
-          grep -F \
-            'libfmodstudio_iphoneos.a' \
-            reports/xcode-fmod.txt
-
-          echo "FMOD XCODE READY"
-
-      - name: Compile ARM64 application
-        timeout-minutes: 45
-        run: |
-          bash build-scripts/xcode.sh
-
-      - name: Create Records V4.1 IPA
+      - name: Compile iPhone 12 ARM64
+        shell: bash
         run: |
           set -euo pipefail
 
-          bash build-scripts/package.sh
+          ARGS=(
+            -scheme Unity-iPhone
+            -configuration Release
+            -sdk iphoneos
+            -destination 'generic/platform=iOS'
+            -derivedDataPath "$GITHUB_WORKSPACE/DerivedData"
+            ARCHS=arm64
+            ONLY_ACTIVE_ARCH=NO
+            CODE_SIGNING_ALLOWED=NO
+            CODE_SIGNING_REQUIRED=NO
+            CODE_SIGN_IDENTITY=
+            DEVELOPMENT_TEAM=
+          )
 
-          mv \
-            output/Slendytubbies-Records-iOS-V3.ipa \
-            output/Slendytubbies-Records-iOS-V4.1.ipa
+          if [ -d build/iOS/Unity-iPhone.xcworkspace ]; then
+            xcodebuild \
+              -workspace build/iOS/Unity-iPhone.xcworkspace \
+              "${ARGS[@]}" build \
+              2>&1 | tee output/xcode.log
+          else
+            xcodebuild \
+              -project build/iOS/Unity-iPhone.xcodeproj \
+              "${ARGS[@]}" build \
+              2>&1 | tee output/xcode.log
+          fi
 
-          unzip -tq \
-            output/Slendytubbies-Records-iOS-V4.1.ipa
+      - name: Package real IPA
+        shell: bash
+        run: |
+          set -euo pipefail
 
-          test -s \
-            output/Slendytubbies-Records-iOS-V4.1.ipa
+          APP=$(find DerivedData/Build/Products/Release-iphoneos \
+            -maxdepth 1 -type d -name '*.app' -print -quit)
 
-          ls -lh output/
+          test -n "$APP"
+          test -f "$APP/Info.plist"
 
-          echo "RECORDS IPA V4.1 CREATED"
+          EXEC=$(/usr/libexec/PlistBuddy \
+            -c 'Print CFBundleExecutable' "$APP/Info.plist")
 
-      - name: Upload Records IPA
+          test -f "$APP/$EXEC"
+
+          lipo -verify_arch arm64 "$APP/$EXEC"
+
+          mkdir -p output/Payload
+
+          ditto "$APP" output/Payload/Records.app
+
+          cd output
+
+          zip -qry -1 Records-iPhone12-V6.ipa Payload
+
+          unzip -tq Records-iPhone12-V6.ipa
+
+          rm -rf Payload
+
+          ls -lh Records-iPhone12-V6.ipa
+
+      - name: Upload final IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Slendytubbies-Records-iOS-V4.1
-          path: output/*.ipa
+          name: RECORDS-iPhone12-V6-IPA
+          path: output/Records-iPhone12-V6.ipa
           compression-level: 0
-          retention-days: 30
           if-no-files-found: error
 
-      - name: Upload diagnostics
+      - name: Upload diagnostic logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Records-V4.1-Logs
-          path: reports/
-          retention-days: 14
-          if-no-files-found: warn
+          name: RECORDS-V6-LOGS
+          path: |
+            output/*.log
+            output/*.txt
+          if-no-files-found: ignore
 
-      - name: Final summary
+      - name: Return license safely
         if: always()
+        continue-on-error: true
         run: |
-          {
-            echo "# Records IPA V4.1"
-            echo ""
-            echo "Unity 6000.3.10f1"
-            echo "FMOD 2.03.09"
-            echo "Original V3 restored from Git history"
-            echo "Original campaign preserved in project"
-            echo "No new Recovery"
-            echo ""
-
-            cat reports/fmod-ready.txt 2>/dev/null || true
-
-            echo ""
-
-            if [ -s output/Slendytubbies-Records-iOS-V4.1.ipa ]; then
-
-              echo "IPA CREATED SUCCESSFULLY"
-
-              ls -lh output/
-
-            else
-
-              echo "IPA BUILD NOT COMPLETED"
-
-            fi
-
-            echo ""
-            echo "Device testing required"
-
-          } >> "$GITHUB_STEP_SUMMARY"
+          if command -v unity-cli >/dev/null 2>&1; then
+            unity-cli return-license \
+              --license personal \
+              --when auto
+          fi
