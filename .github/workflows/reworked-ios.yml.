@@ -1,0 +1,116 @@
+name: ST3 REWORKED - iOS V0.0.1 LOW RAM
+
+on:
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: "Original ReWorked IPA direct URL"
+        required: true
+        type: string
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Install tools
+        run: |
+          mkdir -p output
+          pip install "UnityPy>=1.20,<2"
+
+      - name: Download original IPA
+        env:
+          IPA_URL: ${{ inputs.ipa_url }}
+        run: |
+          curl -fL --retry 3 "$IPA_URL" -o original.ipa
+          ls -lh original.ipa
+
+      - name: Optimize Unity
+        shell: bash
+        run: |
+          python3 - <<'PY' | tee output/build.log
+          import UnityPy
+          import zipfile
+          import shutil
+
+          src = "original.ipa"
+          dst = "output/ST3-ReWorked-iPhone12.ipa"
+          patches = {}
+
+          if not zipfile.is_zipfile(src):
+              raise RuntimeError("Invalid IPA")
+
+          with zipfile.ZipFile(src) as zin:
+              for path in zin.namelist():
+                  if not path.startswith("Payload/"):
+                      continue
+                  if path.split("/")[-1] not in [
+                      "globalgamemanagers",
+                      "globalgamemanagers.assets"
+                  ]:
+                      continue
+
+                  print("Reading:", path)
+                  env = UnityPy.load(zin.read(path))
+                  changed = False
+
+                  for obj in env.objects:
+                      if obj.type.name != "QualitySettings":
+                          continue
+
+                      tree = obj.read_typetree()
+
+                      for level in tree.get("m_QualitySettings", []):
+                          settings = {
+                              "pixelLightCount": 1,
+                              "shadows": 0,
+                              "shadowDistance": 10.0,
+                              "antiAliasing": 0,
+                              "softParticles": False,
+                              "softVegetation": False,
+                              "realtimeReflectionProbes": False,
+                              "lodBias": 0.7,
+                              "textureQuality": 1,
+                              "globalTextureMipmapLimit": 1
+                          }
+
+                          for key, value in settings.items():
+                              if key in level and level[key] != value:
+                                  print("PATCH:", key, level[key], "->", value)
+                                  level[key] = value
+                                  changed = True
+
+                      if changed:
+                          obj.save_typetree(tree)
+
+                  if changed:
+                      patches[path] = env.file.save()
+
+              if not patches:
+                  raise RuntimeError("No quality settings patched")
+
+              with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
+                  for item in zin.infolist():
+                      if item.filename in patches:
+                          zout.writestr(item, patches[item.filename])
+                      else:
+                          with zin.open(item) as a, zout.open(item, "w") as b:
+                              shutil.copyfileobj(a, b)
+
+          print("IPA CREATED:", dst)
+          PY
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ST3-REWORKED-V0.0.1
+          path: output/*.ipa
+          if-no-files-found: error
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: REWORKED-LOGS
+          path: output/*.log
