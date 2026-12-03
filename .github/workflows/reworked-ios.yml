@@ -1,12 +1,10 @@
-name: ST3 REWORKED - iOS V0.0.1 LOW RAM
+name: ST3 REWORKED PC - V0.0.2 AUTO DOWNLOAD
 
 on:
   workflow_dispatch:
-    inputs:
-      ipa_url:
-        description: "Original ReWorked IPA direct URL"
-        required: true
-        type: string
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -14,103 +12,137 @@ jobs:
     timeout-minutes: 60
 
     steps:
-      - name: Install tools
+      - name: Prepare tools
         run: |
-          mkdir -p output
-          pip install "UnityPy>=1.20,<2"
+          mkdir -p output original
+          pip install requests
+          sudo apt-get update
+          sudo apt-get install -y p7zip-full
 
-      - name: Download original IPA
-        env:
-          IPA_URL: ${{ inputs.ipa_url }}
+      - name: Download ReWorked PC automatically
         run: |
-          curl -fL --retry 3 "$IPA_URL" -o original.ipa
-          ls -lh original.ipa
+          python3 - <<'PY'
+          import requests
+          import json
 
-      - name: Optimize Unity
-        shell: bash
-        run: |
-          python3 - <<'PY' | tee output/build.log
-          import UnityPy
-          import zipfile
-          import shutil
+          s = requests.Session()
+          s.headers["User-Agent"] = "Mozilla/5.0"
 
-          src = "original.ipa"
-          dst = "output/ST3-ReWorked-iPhone12.ipa"
-          patches = {}
+          base = "https://gamejolt.com/site-api/web/discover/games"
+          r = s.get(
+              base + "/overview/902663",
+              timeout=60
+          )
+          r.raise_for_status()
+          data = r.json()["payload"]
+          builds = data.get("builds", [])
 
-          if not zipfile.is_zipfile(src):
-              raise RuntimeError("Invalid IPA")
+          with open("output/builds.json", "w") as f:
+              json.dump(builds, f, indent=2)
 
-          with zipfile.ZipFile(src) as zin:
-              for path in zin.namelist():
-                  if not path.startswith("Payload/"):
-                      continue
-                  if path.split("/")[-1] not in [
-                      "globalgamemanagers",
-                      "globalgamemanagers.assets"
-                  ]:
-                      continue
+          pc = [
+              b for b in builds
+              if b.get("os_windows_64") in (True, 1, "1")
+          ]
 
-                  print("Reading:", path)
-                  env = UnityPy.load(zin.read(path))
-                  changed = False
+          if len(pc) != 1:
+              raise RuntimeError(
+                  "Cannot uniquely identify Windows x64 build"
+              )
 
-                  for obj in env.objects:
-                      if obj.type.name != "QualitySettings":
-                          continue
+          build = pc[0]
+          bid = build["id"]
 
-                      tree = obj.read_typetree()
+          print("WINDOWS BUILD:", bid)
 
-                      for level in tree.get("m_QualitySettings", []):
-                          settings = {
-                              "pixelLightCount": 1,
-                              "shadows": 0,
-                              "shadowDistance": 10.0,
-                              "antiAliasing": 0,
-                              "softParticles": False,
-                              "softVegetation": False,
-                              "realtimeReflectionProbes": False,
-                              "lodBias": 0.7,
-                              "textureQuality": 1,
-                              "globalTextureMipmapLimit": 1
-                          }
+          r = s.post(
+              base + "/builds/get-download-url/" + str(bid),
+              json={"forceDownload": True},
+              timeout=60
+          )
+          r.raise_for_status()
 
-                          for key, value in settings.items():
-                              if key in level and level[key] != value:
-                                  print("PATCH:", key, level[key], "->", value)
-                                  level[key] = value
-                                  changed = True
+          url = r.json()["payload"]["url"]
 
-                      if changed:
-                          obj.save_typetree(tree)
+          print("Downloading PC game")
 
-                  if changed:
-                      patches[path] = env.file.save()
+          with s.get(
+              url, stream=True, timeout=120
+          ) as r:
+              r.raise_for_status()
 
-              if not patches:
-                  raise RuntimeError("No quality settings patched")
+              with open("game.archive", "wb") as f:
+                  for chunk in r.iter_content(1048576):
+                      if chunk:
+                          f.write(chunk)
 
-              with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
-                  for item in zin.infolist():
-                      if item.filename in patches:
-                          zout.writestr(item, patches[item.filename])
-                      else:
-                          with zin.open(item) as a, zout.open(item, "w") as b:
-                              shutil.copyfileobj(a, b)
-
-          print("IPA CREATED:", dst)
+          print("DOWNLOAD COMPLETE")
           PY
 
-      - name: Upload IPA
-        uses: actions/upload-artifact@v4
-        with:
-          name: ST3-REWORKED-V0.0.1
-          path: output/*.ipa
-          if-no-files-found: error
+      - name: Extract original game
+        run: |
+          7z x game.archive -ooriginal -y
 
-      - name: Upload logs
+      - name: Check Unity engine
+        run: |
+          python3 - <<'PY' | tee output/engine.txt
+          from pathlib import Path
+          import re
+
+          files = list(Path("original").rglob("*"))
+          files = [p for p in files if p.is_file()]
+
+          print("ST3 REWORKED PC")
+          print("Files:", len(files))
+
+          size = sum(p.stat().st_size for p in files)
+          print("Size MiB:", round(size / 1048576, 2))
+
+          il2cpp = [
+              p for p in files
+              if p.name.lower() == "gameassembly.dll"
+          ]
+
+          mono = [
+              p for p in files
+              if p.name == "Assembly-CSharp.dll"
+          ]
+
+          if il2cpp:
+              print("Backend: IL2CPP")
+          elif mono:
+              print("Backend: Mono")
+          else:
+              print("Backend: Unknown")
+
+          for p in files:
+              if p.name == "globalgamemanagers":
+                  versions = re.findall(
+                      rb"\d{4}\.\d+\.\d+[abfp]\d+",
+                      p.read_bytes()[:4096]
+                  )
+
+                  for v in set(versions):
+                      print("Unity:", v.decode())
+
+          print("\nORIGINAL SCENES")
+
+          for p in files:
+              if re.fullmatch(r"level\d+", p.name):
+                  print(p)
+
+          print("\nMANAGED LIBRARIES")
+
+          for p in files:
+              if p.suffix.lower() == ".dll":
+                  print(p)
+
+          print("\nDOWNLOAD AND EXTRACTION COMPLETE")
+          PY
+
+      - name: Upload report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: REWORKED-LOGS
-          path: output/*.log
+          name: REWORKED-PC-REPORT
+          path: output/
