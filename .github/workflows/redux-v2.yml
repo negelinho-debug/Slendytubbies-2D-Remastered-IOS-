@@ -1,5 +1,5 @@
 
-name: POSTAL Redux iOS - V0.0.4 STARTUP FIX
+name: POSTAL Redux iOS - V0.0.5 STEAM LOGIN
 
 on:
   workflow_dispatch:
@@ -17,22 +17,14 @@ jobs:
       GAME_DIR: ${{ github.workspace }}/original/Redux
 
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
       - name: Prepare project
         run: |
-          set -e
-
           mkdir -p logs "$GAME_DIR"
 
-          echo "POSTAL REDUX IOS"
-          echo "VERSION: 0.0.4"
-          echo "PUBLIC REPOSITORY SUPPORTED"
-          echo "TARGET DEVICE: IPHONE 12"
-          echo "TARGET ARCHITECTURE: ARM64"
-          echo "STARTUP FIX APPLIED"
+          echo "POSTAL REDUX IOS V0.0.5"
+          echo "TARGET: IPHONE 12"
+          echo "ARCHITECTURE: ARM64"
+          echo "STEAM LOGIN SUPPORT"
 
       - name: Install SteamCMD
         run: |
@@ -56,12 +48,25 @@ jobs:
 
           "$HOME/steamcmd/steamcmd.sh" +quit
 
-      - name: Download original POSTAL Redux
+      - name: Download licensed POSTAL Redux
+        env:
+          STEAM_USER: ${{ secrets.STEAM_USER }}
+          STEAM_PASSWORD: ${{ secrets.STEAM_PASSWORD }}
+
         run: |
           set -euo pipefail
 
-          echo "STEAM APP ID: $APP_ID"
-          echo "Downloading original Windows version"
+          if [ -z "${STEAM_USER:-}" ] || \
+             [ -z "${STEAM_PASSWORD:-}" ]; then
+
+            echo "STEAM SECRETS MISSING" \
+              | tee logs/download-status.txt
+
+            exit 1
+          fi
+
+          echo "STEAM SECRETS FOUND"
+          echo "STARTING AUTHORIZED DOWNLOAD"
 
           set +e
 
@@ -70,64 +75,77 @@ jobs:
             +@NoPromptForPassword 1 \
             +@sSteamCmdForcePlatformType windows \
             +force_install_dir "$GAME_DIR" \
-            +login anonymous \
+            +login "$STEAM_USER" "$STEAM_PASSWORD" \
             +app_update "$APP_ID" validate \
             +quit \
             </dev/null \
-            > "$RUNNER_TEMP/download.log" 2>&1
+            > "$RUNNER_TEMP/steam-private.log" 2>&1
 
           RESULT=$?
 
           set -e
 
-          tail -n 60 "$RUNNER_TEMP/download.log" \
-            > logs/download-status.txt
+          unset STEAM_USER STEAM_PASSWORD
 
-          if [ "$RESULT" -ne 0 ]; then
+          if [ "$RESULT" -ne 0 ] || \
+             ! grep -Fq \
+             "Success! App '$APP_ID' fully installed" \
+             "$RUNNER_TEMP/steam-private.log"; then
 
             echo "DOWNLOAD FAILED" \
-              | tee -a logs/download-status.txt
+              | tee logs/download-status.txt
 
             if grep -Eqi \
-              "No subscription|Missing license" \
-              "$RUNNER_TEMP/download.log"; then
+              "Steam Guard|Two.factor|Authenticator|confirmation" \
+              "$RUNNER_TEMP/steam-private.log"; then
 
-              echo "STEAM LICENSE REQUIRED" \
+              echo "STEAM GUARD REQUIRED" \
+                | tee -a logs/download-status.txt
+
+            elif grep -Eqi \
+              "Invalid Password|InvalidPassword" \
+              "$RUNNER_TEMP/steam-private.log"; then
+
+              echo "INCORRECT STEAM LOGIN OR PASSWORD" \
+                | tee -a logs/download-status.txt
+
+            elif grep -Eqi \
+              "No subscription|Missing license" \
+              "$RUNNER_TEMP/steam-private.log"; then
+
+              echo "GAME LICENSE NOT FOUND" \
+                | tee -a logs/download-status.txt
+
+            elif [ "$RESULT" -eq 124 ]; then
+
+              echo "STEAM DOWNLOAD TIMEOUT" \
+                | tee -a logs/download-status.txt
+
+            else
+
+              echo "STEAM DOWNLOAD ERROR" \
                 | tee -a logs/download-status.txt
 
             fi
 
             exit 1
-
-          fi
-
-          if ! grep -Fq \
-            "Success! App '$APP_ID' fully installed" \
-            "$RUNNER_TEMP/download.log"; then
-
-            echo "INSTALLATION NOT CONFIRMED" \
-              | tee -a logs/download-status.txt
-
-            exit 1
-
           fi
 
           if [ -z "$(find "$GAME_DIR" \
               -type f -iname '*.pak' -print -quit)" ]; then
 
             echo "GAME PACKAGES NOT FOUND" \
-              | tee -a logs/download-status.txt
+              | tee logs/download-status.txt
 
             exit 1
-
           fi
 
-          echo "DOWNLOAD SUCCESS" \
-            | tee -a logs/download-status.txt
+          echo "POSTAL REDUX DOWNLOAD SUCCESS" \
+            | tee logs/download-status.txt
 
           du -sh "$GAME_DIR"
 
-      - name: Analyze Unreal Engine
+      - name: Scan original Unreal Engine files
         run: |
           set -o pipefail
 
@@ -152,21 +170,21 @@ jobs:
           print("POSTAL REDUX IOS ENGINE CHECK")
           print("=" * 50)
 
-          print("VERSION: 0.0.4")
+          print("VERSION: 0.0.5")
+          print("STEAM DOWNLOAD: SUCCESS")
           print("FILES:", len(files))
           print("SIZE MiB:", round(total / 1048576, 2))
-          print("TARGET: IPHONE 12")
-          print("ARCHITECTURE TARGET: ARM64")
+          print("TARGET: IPHONE 12 ARM64")
 
           extensions = {
               "PAK PACKAGES": ".pak",
-              "UNREAL MAPS": ".umap",
-              "UNREAL ASSETS": ".uasset",
+              "MAPS": ".umap",
+              "ASSETS": ".uasset",
               "PROJECT FILES": ".uproject",
-              "WINDOWS EXECUTABLES": ".exe",
-              "WINDOWS LIBRARIES": ".dll",
-              "CONFIGURATION": ".ini",
-              "SOURCE FILES": ".cpp",
+              "EXECUTABLES": ".exe",
+              "LIBRARIES": ".dll",
+              "CONFIGS": ".ini",
+              "CPP SOURCES": ".cpp",
               "UNREAL PLUGINS": ".uplugin"
           }
 
@@ -195,7 +213,7 @@ jobs:
           architectures = set()
 
           print()
-          print("EXECUTABLE ANALYSIS")
+          print("BINARY ANALYSIS")
 
           for p in files:
 
@@ -208,15 +226,10 @@ jobs:
 
                   header = f.read(64)
 
-                  if (
-                      len(header) >= 64
-                      and header[:2] == b"MZ"
-                  ):
+                  if len(header) >= 64 and header[:2] == b"MZ":
 
                       offset = struct.unpack_from(
-                          "<I",
-                          header,
-                          60
+                          "<I", header, 60
                       )[0]
 
                       if offset + 6 <= p.stat().st_size:
@@ -224,22 +237,17 @@ jobs:
                           f.seek(offset)
                           pe = f.read(6)
 
-                          if pe[:4] == b"PE\x00\x00":
+                          if len(pe) == 6 and pe[:4] == b"PE\x00\x00":
 
                               machine = struct.unpack_from(
-                                  "<H",
-                                  pe,
-                                  4
+                                  "<H", pe, 4
                               )[0]
 
                               arch = {
                                   0x8664: "x86_64",
                                   0x014c: "x86",
                                   0xaa64: "ARM64"
-                              }.get(
-                                  machine,
-                                  hex(machine)
-                              )
+                              }.get(machine, hex(machine))
 
                               architectures.add(arch)
 
@@ -272,15 +280,13 @@ jobs:
                       for match in matches:
 
                           versions.add(
-                              match.decode(
-                                  errors="replace"
-                              )
+                              match.decode(errors="replace")
                           )
 
                       tail = data[-256:]
 
           print()
-          print("UNREAL PAK ANALYSIS")
+          print("PAK ANALYSIS")
 
           paks = [
               p for p in files
@@ -292,16 +298,12 @@ jobs:
               with p.open("rb") as f:
 
                   f.seek(max(
-                      0,
-                      p.stat().st_size - 4096
+                      0, p.stat().st_size - 4096
                   ))
 
                   tail = f.read()
 
-              magic = struct.pack(
-                  "<I",
-                  0x5A6F12E1
-              )
+              magic = struct.pack("<I", 0x5A6F12E1)
 
               index = tail.rfind(magic)
 
@@ -310,9 +312,7 @@ jobs:
               if index >= 0 and index + 8 <= len(tail):
 
                   version = struct.unpack_from(
-                      "<I",
-                      tail,
-                      index + 4
+                      "<I", tail, index + 4
                   )[0]
 
               print("PACKAGE:", p.relative_to(root))
@@ -320,10 +320,7 @@ jobs:
 
               print(
                   "SIZE MiB:",
-                  round(
-                      p.stat().st_size / 1048576,
-                      2
-                  )
+                  round(p.stat().st_size / 1048576, 2)
               )
 
           projects = [
@@ -357,16 +354,16 @@ jobs:
 
           if projects and sources:
 
-              print("SOURCE PROJECT CANDIDATE")
+              print("STATUS: SOURCE PROJECT CANDIDATE")
 
           elif paks:
 
-              print("COOKED ORIGINAL GAME DATA")
-              print("ENGINE REIMPLEMENTATION OR SOURCE REQUIRED")
+              print("STATUS: ORIGINAL COOKED GAME DATA")
+              print("NATIVE ENGINE ADAPTATION REQUIRED")
 
           else:
 
-              print("MANUAL ANALYSIS REQUIRED")
+              print("STATUS: MANUAL ANALYSIS REQUIRED")
 
           print("ORIGINAL GAME SCANNED")
           print("IOS COMPATIBILITY: NOT VERIFIED")
@@ -378,14 +375,16 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: POSTAL-REDUX-V0.0.4-ENGINE-CHECK
+          name: POSTAL-REDUX-V0.0.5-ENGINE-CHECK
           path: logs/
           retention-days: 7
           if-no-files-found: warn
 
-      - name: Clean downloaded game
+      - name: Clean private data
         if: always()
         run: |
           rm -rf -- "$GAME_DIR"
+          rm -rf -- "$HOME/steamcmd"
+          rm -f -- "$RUNNER_TEMP/steam-private.log"
 
           echo "CLEANUP COMPLETE"
