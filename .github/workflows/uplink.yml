@@ -1,0 +1,208 @@
+
+name: HALF-LIFE UPLINK iOS V1
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Download original iOS engine
+        uses: actions/checkout@v4
+        with:
+          repository: FWGS/xash3d-fwgs
+          ref: master
+          submodules: recursive
+
+      - name: Download free Uplink demo
+        run: |
+          set -euo pipefail
+          mkdir -p game output
+
+          curl -fL --retry 3 \
+            https://raw.githubusercontent.com/x8BitRain/webXash/main/public/hl/uplink.zip \
+            -o uplink.zip
+
+          unzip -tq uplink.zip
+          unzip -q uplink.zip -d game
+
+          find game -type f > output/files.txt
+
+      - name: Prepare automatic startup
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path("ios/Launcher/AppDelegate.m")
+          s = p.read_text()
+
+          marker = 'NSString *logsdir ='
+
+          assert marker in s
+
+          s = s.replace(marker, '''
+              NSString *src = [
+                  NSBundle.mainBundle
+                  pathForResource:@"UplinkData"
+                  ofType:nil
+              ];
+
+              NSString *dst = [
+                  documentsDirctory.path
+                  stringByAppendingPathComponent:@"valve"
+              ];
+
+              if (src && ![
+                  NSFileManager.defaultManager
+                  fileExistsAtPath:dst
+              ]) {
+                  NSError *error = nil;
+                  [NSFileManager.defaultManager
+                      copyItemAtPath:src
+                      toPath:dst
+                      error:&error];
+                  if (error)
+                      NSLog(@"UPLINK COPY ERROR: %@", error);
+              }
+
+              ''' + marker, 1)
+
+          s = s.replace(
+              "[LibDownloader fetchManifest];",
+              ""
+          )
+
+          marker = "[self.gamesController updateGameDirs];"
+
+          assert marker in s
+
+          s = s.replace(marker, marker + '''
+              static BOOL started = NO;
+
+              if (!started &&
+                  self.gamesController.games.count > 0) {
+                  started = YES;
+
+                  Game *game =
+                      self.gamesController.games.firstObject;
+
+                  dispatch_async(
+                      dispatch_get_main_queue(), ^{
+                          [self runEngine:game];
+                      }
+                  );
+              }
+          ''', 1)
+
+          p.write_text(s)
+          PY
+
+      - name: Install official engine dependencies
+        run: |
+          set -o pipefail
+          bash scripts/gha/deps_ios.sh \
+            2>&1 | tee output/dependencies.log
+
+      - name: Compile native iOS engine
+        run: |
+          set -o pipefail
+          bash scripts/gha/build_ios.sh \
+            2>&1 | tee output/build.log
+
+      - name: Bundle complete Uplink game
+        run: |
+          set -euo pipefail
+
+          mkdir -p package
+
+          unzip -q artifacts/*.ipa -d package
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import plistlib
+          import shutil
+
+          app = next(
+              Path("package/Payload").glob("*.app")
+          )
+
+          candidates = [
+              p for p in Path("game").rglob("valve")
+              if p.is_dir()
+          ]
+
+          if len(candidates) != 1:
+              raise SystemExit(
+                  "Cannot identify Uplink game directory"
+              )
+
+          valve = candidates[0]
+
+          shutil.copytree(
+              valve,
+              app / "UplinkData",
+              ignore=shutil.ignore_patterns(
+                  "*.dll",
+                  "*.exe",
+                  "*.so",
+                  "*.wasm",
+                  "*.dylib"
+              )
+          )
+
+          if not (
+              (app / "UplinkData/liblist.gam").exists()
+              or
+              (app / "UplinkData/gameinfo.txt").exists()
+          ):
+              raise SystemExit("Game metadata missing")
+
+          p = app / "Info.plist"
+
+          with p.open("rb") as f:
+              info = plistlib.load(f)
+
+          info["CFBundleDisplayName"] = "Half-Life Uplink"
+          info["CFBundleName"] = "Half-Life Uplink"
+          info["CFBundleIdentifier"] = "com.uplink.ios"
+
+          with p.open("wb") as f:
+              plistlib.dump(info, f)
+
+          print("UPLINK RESOURCES INCLUDED")
+          PY
+
+          cd package
+
+          zip -qry -1 \
+            ../output/Half-Life-Uplink-V1.ipa \
+            Payload
+
+          cd ..
+
+          unzip -tq output/*.ipa
+          ls -lh output/*.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: HALF-LIFE-UPLINK-V1
+          path: output/*.ipa
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: UPLINK-LOGS
+          path: |
+            output/*.log
+            output/*.txt
+          if-no-files-found: ignore
