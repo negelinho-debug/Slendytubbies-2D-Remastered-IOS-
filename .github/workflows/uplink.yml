@@ -1,5 +1,5 @@
 
-name: HALF-LIFE UPLINK iOS V2 - CRASH FIX
+name: HALF-LIFE UPLINK iOS V3 - PLAY FIX
 
 on:
   workflow_dispatch:
@@ -13,7 +13,7 @@ jobs:
     timeout-minutes: 120
 
     steps:
-      - name: Download native iOS engine
+      - name: Download native engine
         uses: actions/checkout@v4
         with:
           repository: FWGS/xash3d-fwgs
@@ -23,7 +23,6 @@ jobs:
       - name: Download original Uplink
         run: |
           set -euo pipefail
-
           mkdir -p game output
 
           curl -fL --retry 3 \
@@ -33,9 +32,33 @@ jobs:
           unzip -tq uplink.zip
           unzip -q uplink.zip -d game
 
-          find game -type f > output/files.txt
+      - name: Fix Play button
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
 
-      - name: Fix engine startup and add logs
+          p = Path("ios/Launcher/Game.m")
+          s = p.read_text()
+
+          start = s.index("-(IBAction)startGame")
+          end = s.index("-(void)initUnsupportedLibList", start)
+
+          s = s[:start] + '''
+          -(IBAction)startGame {
+              NSLog(@"UPLINK PLAY PRESSED");
+
+              [(AppDelegate*)UIApplication.sharedApplication.delegate
+                  performSelector:@selector(runEngine:)
+                  withObject:self
+                  afterDelay:0.0];
+          }
+
+          ''' + s[end:]
+
+          p.write_text(s)
+          PY
+
+      - name: Fix engine and native library paths
         run: |
           python3 - <<'PY'
           from pathlib import Path
@@ -81,38 +104,6 @@ jobs:
               ""
           )
 
-          marker = 'Host_main = dlsym(engineHandle, "Host_Main");'
-
-          assert marker in s
-
-          s = s.replace(marker, marker + '''
-              if (!Host_main) {
-                  NSLog(@"Host_Main not found");
-                  return;
-              }
-          ''', 1)
-
-          marker = "char **argv = calloc(args.count + 2, sizeof(char*));"
-
-          assert marker in s
-
-          s = s.replace(marker, marker + '''
-              argv[0] = strdup(
-                  NSBundle.mainBundle.executablePath.UTF8String
-              );
-          ''', 1)
-
-          marker = "int ret = Host_main("
-
-          assert marker in s
-
-          s = s.replace(marker, '''
-              NSLog(@"UPLINK: STARTING ENGINE");
-              fflush(stdout);
-              fflush(stderr);
-
-              ''' + marker, 1)
-
           s = s.replace(
               '//freopen([logsdir fileSystemRepresentation], "a+", stderr);',
               'freopen([logsdir fileSystemRepresentation], "a", stderr);'
@@ -123,37 +114,162 @@ jobs:
               'freopen([logsdir fileSystemRepresentation], "a", stdout); setvbuf(stdout, NULL, _IONBF, 0);'
           )
 
+          start = s.index("- (void)runEngine:")
+          end = s.index("#if 0", start)
+
+          s = s[:start] + '''
+          - (void)runEngine:(__weak Game *)game {
+
+              NSLog(@"UPLINK V3 ENGINE INIT");
+
+              NSString *bundle =
+                  NSBundle.mainBundle.bundlePath;
+
+              NSString *manifest = [
+                  bundle stringByAppendingPathComponent:
+                  @"UplinkLibraries.plist"
+              ];
+
+              NSDictionary *libs = [
+                  NSDictionary dictionaryWithContentsOfFile:
+                  manifest
+              ];
+
+              if (!libs[@"server"] || !libs[@"client"]) {
+                  NSLog(@"ERROR: Missing library manifest");
+                  return;
+              }
+
+              NSString *server = [
+                  bundle stringByAppendingPathComponent:
+                  libs[@"server"]
+              ];
+
+              NSString *client = [
+                  bundle stringByAppendingPathComponent:
+                  libs[@"client"]
+              ];
+
+              NSLog(@"SERVER: %@", server);
+              NSLog(@"CLIENT: %@", client);
+
+              if (![
+                  NSFileManager.defaultManager
+                  fileExistsAtPath:server
+              ] || ![
+                  NSFileManager.defaultManager
+                  fileExistsAtPath:client
+              ]) {
+                  NSLog(@"ERROR: Game libraries missing");
+                  return;
+              }
+
+              NSString *engine = [
+                  bundle stringByAppendingPathComponent:
+                  @"libxash.dylib"
+              ];
+
+              void *handle = dlopen(
+                  engine.UTF8String,
+                  RTLD_NOW | RTLD_GLOBAL
+              );
+
+              if (!handle) {
+                  NSLog(@"ENGINE ERROR: %s", dlerror());
+                  [Alert displayErrorAlertWithMessage:
+                      @"Cannot load native engine. Check logs."];
+                  return;
+              }
+
+              Host_main = dlsym(handle, "Host_Main");
+
+              if (!Host_main) {
+                  NSLog(@"ERROR: Host_Main missing");
+                  return;
+              }
+
+              NSArray<NSString *> *args = @[
+                  NSBundle.mainBundle.executablePath,
+                  @"-game", @"valve",
+                  @"-dll", server,
+                  @"-clientlib", client,
+                  @"-log",
+                  @"-dev", @"2",
+                  @"-console"
+              ];
+
+              int argc = (int)args.count;
+
+              char **argv = calloc(
+                  argc + 1, sizeof(char*)
+              );
+
+              for (int i = 0; i < argc; i++)
+                  argv[i] = strdup(args[i].UTF8String);
+
+              argv[argc] = NULL;
+
+              [NSFileManager.defaultManager
+                  changeCurrentDirectoryPath:
+                  documentsDirctory.path];
+
+              self.window.hidden = YES;
+              self.window = nil;
+              self.gamesController = nil;
+              self.settingsController = nil;
+              self.gamesNavController = nil;
+              self.settingsNavController = nil;
+              self.tabNavController = nil;
+
+              NSLog(@"UPLINK STARTING HOST_MAIN");
+              fflush(stdout);
+              fflush(stderr);
+
+              int result = Host_main(
+                  argc, argv, "valve", 0, ""
+              );
+
+              NSLog(@"ENGINE EXIT: %d", result);
+
+              for (int i = 0; i < argc; i++)
+                  free(argv[i]);
+
+              free(argv);
+
+              exit(result);
+          }
+
+          ''' + s[end:]
+
           p.write_text(s)
 
-          print("STARTUP PATCH APPLIED")
+          print("PLAY FIX APPLIED")
           PY
 
-      - name: Install official iOS dependencies
+      - name: Install iOS dependencies
         run: |
           set -o pipefail
-
           bash scripts/gha/deps_ios.sh \
             2>&1 | tee output/dependencies.log
 
-      - name: Compile native ARM64 engine
+      - name: Build ARM64 engine
         run: |
           set -o pipefail
-
           bash scripts/gha/build_ios.sh \
             2>&1 | tee output/build.log
 
-      - name: Bundle original campaign
+      - name: Bundle game and native libraries
         run: |
           set -euo pipefail
 
           mkdir -p package
-
           unzip -q artifacts/*.ipa -d package
 
           python3 - <<'PY' | tee output/package.log
           from pathlib import Path
-          import plistlib
           import shutil
+          import plistlib
+          import subprocess
 
           app = next(
               Path("package/Payload").glob("*.app")
@@ -165,48 +281,49 @@ jobs:
           ]
 
           if len(candidates) != 1:
-              raise SystemExit("Invalid game directory")
+              raise SystemExit("Invalid Uplink data")
 
           shutil.copytree(
               candidates[0],
               app / "UplinkData",
               ignore=shutil.ignore_patterns(
-                  "*.dll",
-                  "*.exe",
-                  "*.so",
-                  "*.wasm",
-                  "*.dylib"
+                  "*.exe", "*.dll", "*.so",
+                  "*.wasm", "*.dylib"
               )
           )
 
-          if not (
-              (app / "UplinkData/liblist.gam").exists()
-              or
-              (app / "UplinkData/gameinfo.txt").exists()
-          ):
-              raise SystemExit("Missing game metadata")
-
-          engine = app / "libxash.dylib"
-
-          if not engine.exists():
-              raise SystemExit("Missing native engine")
-
-          server = list(
+          server = sorted(
               (app / "valve/dlls").glob("*.dylib")
           )
 
-          client = list(
+          client = sorted(
               (app / "valve/cl_dlls").glob("*.dylib")
           )
 
-          print("ENGINE:", engine)
-          print("SERVER:", server)
-          print("CLIENT:", client)
-
-          if not server or not client:
+          if len(server) != 1 or len(client) != 1:
               raise SystemExit(
-                  "Missing native game libraries"
+                  f"Unexpected libraries: {server}, {client}"
               )
+
+          for lib in [
+              app / "libxash.dylib",
+              server[0],
+              client[0]
+          ]:
+              subprocess.run(
+                  ["lipo", "-verify_arch", "arm64", str(lib)],
+                  check=True
+              )
+
+              print("ARM64 VERIFIED:", lib)
+
+          manifest = {
+              "server": str(server[0].relative_to(app)),
+              "client": str(client[0].relative_to(app))
+          }
+
+          with (app / "UplinkLibraries.plist").open("wb") as f:
+              plistlib.dump(manifest, f)
 
           p = app / "Info.plist"
 
@@ -216,8 +333,8 @@ jobs:
           info["CFBundleDisplayName"] = "Half-Life Uplink"
           info["CFBundleName"] = "Half-Life Uplink"
           info["CFBundleIdentifier"] = "com.uplink.ios"
-          info["CFBundleShortVersionString"] = "1.0.2"
-          info["CFBundleVersion"] = "2"
+          info["CFBundleShortVersionString"] = "1.0.3"
+          info["CFBundleVersion"] = "3"
 
           info["UIFileSharingEnabled"] = True
           info["LSSupportsOpeningDocumentsInPlace"] = True
@@ -225,17 +342,17 @@ jobs:
           with p.open("wb") as f:
               plistlib.dump(info, f)
 
-          print("PACKAGE VERIFIED")
+          print("UPLINK V3 PACKAGE READY")
           PY
 
-      - name: Create final IPA
+      - name: Create IPA
         run: |
           set -euo pipefail
 
           cd package
 
           zip -qry -1 \
-            ../output/Half-Life-Uplink-V2.ipa \
+            ../output/Half-Life-Uplink-V3.ipa \
             Payload
 
           cd ..
@@ -243,20 +360,18 @@ jobs:
           unzip -tq output/*.ipa
           ls -lh output/*.ipa
 
-      - name: Upload IPA
+      - name: Upload final IPA
         uses: actions/upload-artifact@v4
         with:
-          name: HALF-LIFE-UPLINK-V2
+          name: HALF-LIFE-UPLINK-V3
           path: output/*.ipa
           compression-level: 0
           if-no-files-found: error
 
-      - name: Upload diagnostics
+      - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: UPLINK-V2-LOGS
-          path: |
-            output/*.txt
-            output/*.log
+          name: UPLINK-V3-LOGS
+          path: output/*.log
           if-no-files-found: ignore
