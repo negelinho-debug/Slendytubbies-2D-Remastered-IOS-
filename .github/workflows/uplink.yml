@@ -1,5 +1,5 @@
 
-name: HALF-LIFE UPLINK iOS V1
+name: HALF-LIFE UPLINK iOS V2 - CRASH FIX
 
 on:
   workflow_dispatch:
@@ -13,16 +13,17 @@ jobs:
     timeout-minutes: 120
 
     steps:
-      - name: Download original iOS engine
+      - name: Download native iOS engine
         uses: actions/checkout@v4
         with:
           repository: FWGS/xash3d-fwgs
           ref: master
           submodules: recursive
 
-      - name: Download free Uplink demo
+      - name: Download original Uplink
         run: |
           set -euo pipefail
+
           mkdir -p game output
 
           curl -fL --retry 3 \
@@ -34,7 +35,7 @@ jobs:
 
           find game -type f > output/files.txt
 
-      - name: Prepare automatic startup
+      - name: Fix engine startup and add logs
         run: |
           python3 - <<'PY'
           from pathlib import Path
@@ -42,7 +43,7 @@ jobs:
           p = Path("ios/Launcher/AppDelegate.m")
           s = p.read_text()
 
-          marker = 'NSString *logsdir ='
+          marker = "NSString *logsdir ="
 
           assert marker in s
 
@@ -63,12 +64,14 @@ jobs:
                   fileExistsAtPath:dst
               ]) {
                   NSError *error = nil;
+
                   [NSFileManager.defaultManager
                       copyItemAtPath:src
                       toPath:dst
                       error:&error];
+
                   if (error)
-                      NSLog(@"UPLINK COPY ERROR: %@", error);
+                      NSLog(@"COPY ERROR: %@", error);
               }
 
               ''' + marker, 1)
@@ -78,44 +81,68 @@ jobs:
               ""
           )
 
-          marker = "[self.gamesController updateGameDirs];"
+          marker = 'Host_main = dlsym(engineHandle, "Host_Main");'
 
           assert marker in s
 
           s = s.replace(marker, marker + '''
-              static BOOL started = NO;
-
-              if (!started &&
-                  self.gamesController.games.count > 0) {
-                  started = YES;
-
-                  Game *game =
-                      self.gamesController.games.firstObject;
-
-                  dispatch_async(
-                      dispatch_get_main_queue(), ^{
-                          [self runEngine:game];
-                      }
-                  );
+              if (!Host_main) {
+                  NSLog(@"Host_Main not found");
+                  return;
               }
           ''', 1)
 
+          marker = "char **argv = calloc(args.count + 2, sizeof(char*));"
+
+          assert marker in s
+
+          s = s.replace(marker, marker + '''
+              argv[0] = strdup(
+                  NSBundle.mainBundle.executablePath.UTF8String
+              );
+          ''', 1)
+
+          marker = "int ret = Host_main("
+
+          assert marker in s
+
+          s = s.replace(marker, '''
+              NSLog(@"UPLINK: STARTING ENGINE");
+              fflush(stdout);
+              fflush(stderr);
+
+              ''' + marker, 1)
+
+          s = s.replace(
+              '//freopen([logsdir fileSystemRepresentation], "a+", stderr);',
+              'freopen([logsdir fileSystemRepresentation], "a", stderr);'
+          )
+
+          s = s.replace(
+              '//freopen([logsdir fileSystemRepresentation], "a+", stdout);',
+              'freopen([logsdir fileSystemRepresentation], "a", stdout); setvbuf(stdout, NULL, _IONBF, 0);'
+          )
+
           p.write_text(s)
+
+          print("STARTUP PATCH APPLIED")
           PY
 
-      - name: Install official engine dependencies
+      - name: Install official iOS dependencies
         run: |
           set -o pipefail
+
           bash scripts/gha/deps_ios.sh \
             2>&1 | tee output/dependencies.log
 
-      - name: Compile native iOS engine
+      - name: Compile native ARM64 engine
         run: |
           set -o pipefail
+
           bash scripts/gha/build_ios.sh \
             2>&1 | tee output/build.log
 
-      - name: Bundle complete Uplink game
+      - name: Bundle original campaign
         run: |
           set -euo pipefail
 
@@ -123,7 +150,7 @@ jobs:
 
           unzip -q artifacts/*.ipa -d package
 
-          python3 - <<'PY'
+          python3 - <<'PY' | tee output/package.log
           from pathlib import Path
           import plistlib
           import shutil
@@ -138,14 +165,10 @@ jobs:
           ]
 
           if len(candidates) != 1:
-              raise SystemExit(
-                  "Cannot identify Uplink game directory"
-              )
-
-          valve = candidates[0]
+              raise SystemExit("Invalid game directory")
 
           shutil.copytree(
-              valve,
+              candidates[0],
               app / "UplinkData",
               ignore=shutil.ignore_patterns(
                   "*.dll",
@@ -161,7 +184,29 @@ jobs:
               or
               (app / "UplinkData/gameinfo.txt").exists()
           ):
-              raise SystemExit("Game metadata missing")
+              raise SystemExit("Missing game metadata")
+
+          engine = app / "libxash.dylib"
+
+          if not engine.exists():
+              raise SystemExit("Missing native engine")
+
+          server = list(
+              (app / "valve/dlls").glob("*.dylib")
+          )
+
+          client = list(
+              (app / "valve/cl_dlls").glob("*.dylib")
+          )
+
+          print("ENGINE:", engine)
+          print("SERVER:", server)
+          print("CLIENT:", client)
+
+          if not server or not client:
+              raise SystemExit(
+                  "Missing native game libraries"
+              )
 
           p = app / "Info.plist"
 
@@ -171,17 +216,26 @@ jobs:
           info["CFBundleDisplayName"] = "Half-Life Uplink"
           info["CFBundleName"] = "Half-Life Uplink"
           info["CFBundleIdentifier"] = "com.uplink.ios"
+          info["CFBundleShortVersionString"] = "1.0.2"
+          info["CFBundleVersion"] = "2"
+
+          info["UIFileSharingEnabled"] = True
+          info["LSSupportsOpeningDocumentsInPlace"] = True
 
           with p.open("wb") as f:
               plistlib.dump(info, f)
 
-          print("UPLINK RESOURCES INCLUDED")
+          print("PACKAGE VERIFIED")
           PY
+
+      - name: Create final IPA
+        run: |
+          set -euo pipefail
 
           cd package
 
           zip -qry -1 \
-            ../output/Half-Life-Uplink-V1.ipa \
+            ../output/Half-Life-Uplink-V2.ipa \
             Payload
 
           cd ..
@@ -192,17 +246,17 @@ jobs:
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: HALF-LIFE-UPLINK-V1
+          name: HALF-LIFE-UPLINK-V2
           path: output/*.ipa
           compression-level: 0
           if-no-files-found: error
 
-      - name: Upload logs
+      - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: UPLINK-LOGS
+          name: UPLINK-V2-LOGS
           path: |
-            output/*.log
             output/*.txt
+            output/*.log
           if-no-files-found: ignore
