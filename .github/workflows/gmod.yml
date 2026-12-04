@@ -1,0 +1,726 @@
+name: GMOD 13 XASH iOS V1
+
+on:
+  workflow_dispatch:
+    inputs:
+      download_url:
+        description: "Direct ZIP URL (optional)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 180
+
+    steps:
+      - name: Download Xash3D
+        uses: actions/checkout@v4
+        with:
+          repository: FWGS/xash3d-fwgs
+          ref: master
+          submodules: recursive
+
+      - name: Prepare tools
+        run: |
+          brew list cmake || brew install cmake
+          mkdir -p reports output
+          python3 -m venv download-env
+          download-env/bin/pip install requests
+
+      - name: Download original GMOD Beta 0.9
+        env:
+          DIRECT_URL: ${{ inputs.download_url }}
+        run: |
+          download-env/bin/python <<'PY'
+          import requests
+          import re
+          import os
+          import hashlib
+          import zipfile
+          from urllib.parse import urljoin
+
+          session = requests.Session()
+          session.headers.update({
+              "User-Agent": "Mozilla/5.0"
+          })
+
+          page = (
+              "https://www.moddb.com/"
+              "downloads/start/299030/all"
+          )
+
+          urls = []
+
+          direct = os.environ.get("DIRECT_URL", "").strip()
+
+          if direct:
+              urls.append(direct)
+          else:
+              response = session.get(page, timeout=60)
+              response.raise_for_status()
+
+              mirrors = re.findall(
+                  r'href=["\']([^"\']*/downloads/mirror/[^"\']+)',
+                  response.text
+              )
+
+              urls.extend(
+                  urljoin(page, item) for item in mirrors
+              )
+
+          if not urls:
+              raise RuntimeError("No download mirrors found")
+
+          for url in dict.fromkeys(urls):
+              try:
+                  print("Trying download mirror")
+
+                  with session.get(
+                      url,
+                      stream=True,
+                      timeout=(30, 180),
+                      headers={"Referer": page}
+                  ) as response:
+
+                      response.raise_for_status()
+
+                      with open("gmod.zip", "wb") as f:
+                          for chunk in response.iter_content(
+                              1024 * 1024
+                          ):
+                              if chunk:
+                                  f.write(chunk)
+
+                  if not zipfile.is_zipfile("gmod.zip"):
+                      raise RuntimeError("Not a ZIP archive")
+
+                  md5 = hashlib.md5()
+
+                  with open("gmod.zip", "rb") as f:
+                      for block in iter(
+                          lambda: f.read(1024 * 1024), b""
+                      ):
+                          md5.update(block)
+
+                  if md5.hexdigest() != (
+                      "9ff93b27f439ec5097249c2e1d7eb715"
+                  ):
+                      raise RuntimeError("Checksum mismatch")
+
+                  print("Original GMOD archive verified")
+                  break
+
+              except Exception as error:
+                  print(error)
+
+          else:
+              raise RuntimeError("All download mirrors failed")
+          PY
+
+          mkdir -p original
+          unzip -q gmod.zip -d original
+
+      - name: Scan original game files
+        run: |
+          python3 <<'PY' | tee reports/game-scan.txt
+          from pathlib import Path
+
+          root = Path("original")
+
+          print("GMOD 13 BETA 0.9 REPORT")
+          print("======================")
+
+          for p in root.rglob("*"):
+              if not p.is_file():
+                  continue
+
+              if p.suffix.lower() in (
+                  ".apk", ".so", ".dll", ".bsp", ".pak"
+              ) or p.name.lower() in (
+                  "liblist.gam", "gameinfo.txt"
+              ):
+                  print(p)
+
+          maps = list(root.rglob("*.bsp"))
+          paks = list(root.rglob("*.pak"))
+
+          print("Loose maps:", len(maps))
+          print("PAK archives:", len(paks))
+
+          if not maps and not paks:
+              raise RuntimeError("Game resources missing")
+          PY
+
+      - name: Prepare iOS engine dependencies
+        run: |
+          bash scripts/gha/deps_ios.sh
+
+      - name: Download GravGun source
+        run: |
+          git clone --recursive \
+            --branch gravgun \
+            https://github.com/FWGS/hlsdk-portable.git \
+            gravgun
+
+          git -C gravgun rev-parse HEAD \
+            > reports/gravgun-commit.txt
+
+      - name: Compile native GravGun ARM64
+        run: |
+          set -o pipefail
+
+          cmake -S gravgun -B gravgun-build \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -D64BIT=ON \
+            -DBUILD_CLIENT=ON \
+            -DBUILD_SERVER=ON \
+            -DGOLDSOURCE_SUPPORT=OFF \
+            -DCMAKE_INSTALL_PREFIX="$PWD/gravgun-ios" \
+            2>&1 | tee reports/gravgun-configure.log
+
+          cmake --build gravgun-build \
+            --target install \
+            --parallel 4 \
+            2>&1 | tee reports/gravgun-build.log
+
+          find gravgun-ios -type f
+
+      - name: Create standalone launcher
+        run: |
+          cat > ios/Launcher/AppDelegate.m <<'EOF'
+          #import "AppDelegate.h"
+          #import <UIKit/UIKit.h>
+          #import <dlfcn.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+
+          NSURL *documentsDirctory;
+          NSString *libraryDirectory;
+
+          typedef int (*EngineMain)(
+              int, char **, const char *, int, const char *
+          );
+
+          @implementation AppDelegate
+
+          - (BOOL)application:(UIApplication *)application
+            didFinishLaunchingWithOptions:(NSDictionary *)options {
+
+              NSFileManager *fm =
+                  NSFileManager.defaultManager;
+
+              documentsDirctory =
+                  [fm URLsForDirectory:NSDocumentDirectory
+                  inDomains:NSUserDomainMask][0];
+
+              libraryDirectory =
+                  NSSearchPathForDirectoriesInDomains(
+                      NSLibraryDirectory,
+                      NSUserDomainMask, YES
+                  )[0];
+
+              NSString *log = [documentsDirctory.path
+                  stringByAppendingPathComponent:@"gmod-ios.log"];
+
+              freopen(log.UTF8String, "a", stdout);
+              freopen(log.UTF8String, "a", stderr);
+
+              NSString *data = [NSBundle.mainBundle.bundlePath
+                  stringByAppendingPathComponent:@"GModData"];
+
+              NSArray *folders =
+                  [fm contentsOfDirectoryAtPath:data error:nil];
+
+              for (NSString *folder in folders) {
+
+                  NSString *source = [data
+                      stringByAppendingPathComponent:folder];
+
+                  NSString *dest = [documentsDirctory.path
+                      stringByAppendingPathComponent:folder];
+
+                  if (![fm fileExistsAtPath:dest]) {
+
+                      NSError *error = nil;
+
+                      [fm copyItemAtPath:source
+                          toPath:dest error:&error];
+
+                      if (error)
+                          NSLog(@"COPY ERROR: %@", error);
+                  }
+              }
+
+              self.window = [[UIWindow alloc]
+                  initWithFrame:UIScreen.mainScreen.bounds];
+
+              UIViewController *vc = [UIViewController new];
+              vc.view.backgroundColor = UIColor.blackColor;
+
+              UILabel *title = [UILabel new];
+              title.text = @"GMOD 13 XASH";
+              title.textColor = UIColor.whiteColor;
+              title.font = [UIFont boldSystemFontOfSize:30];
+              title.translatesAutoresizingMaskIntoConstraints = NO;
+
+              UILabel *version = [UILabel new];
+              version.text = @"BETA 0.9 - iOS V1";
+              version.textColor = UIColor.lightGrayColor;
+              version.translatesAutoresizingMaskIntoConstraints = NO;
+
+              UIButton *play = [UIButton
+                  buttonWithType:UIButtonTypeSystem];
+
+              [play setTitle:@"PLAY SANDBOX"
+                  forState:UIControlStateNormal];
+
+              play.titleLabel.font =
+                  [UIFont boldSystemFontOfSize:25];
+
+              play.translatesAutoresizingMaskIntoConstraints = NO;
+
+              [play addTarget:self
+                  action:@selector(playPressed)
+                  forControlEvents:UIControlEventTouchUpInside];
+
+              [vc.view addSubview:title];
+              [vc.view addSubview:version];
+              [vc.view addSubview:play];
+
+              [NSLayoutConstraint activateConstraints:@[
+                  [title.centerXAnchor
+                      constraintEqualToAnchor:vc.view.centerXAnchor],
+                  [title.centerYAnchor
+                      constraintEqualToAnchor:vc.view.centerYAnchor
+                      constant:-75],
+                  [version.centerXAnchor
+                      constraintEqualToAnchor:vc.view.centerXAnchor],
+                  [version.topAnchor
+                      constraintEqualToAnchor:title.bottomAnchor
+                      constant:12],
+                  [play.centerXAnchor
+                      constraintEqualToAnchor:vc.view.centerXAnchor],
+                  [play.topAnchor
+                      constraintEqualToAnchor:version.bottomAnchor
+                      constant:35]
+              ]];
+
+              self.window.rootViewController = vc;
+              [self.window makeKeyAndVisible];
+
+              return YES;
+          }
+
+          - (void)playPressed {
+              [self performSelector:@selector(runGMod)
+                  withObject:nil afterDelay:0.1];
+          }
+
+          - (void)runEngine:(__weak Game *)game {
+              [self runGMod];
+          }
+
+          - (void)runGMod {
+
+              NSDictionary *info =
+                  NSBundle.mainBundle.infoDictionary;
+
+              NSString *bundle =
+                  NSBundle.mainBundle.bundlePath;
+
+              NSString *engine = [bundle
+                  stringByAppendingPathComponent:
+                  info[@"GModEngine"]];
+
+              NSString *server = [bundle
+                  stringByAppendingPathComponent:
+                  info[@"GModServer"]];
+
+              NSString *client = [bundle
+                  stringByAppendingPathComponent:
+                  info[@"GModClient"]];
+
+              NSString *gameDir = info[@"GModDirectory"];
+              NSString *map = info[@"GModMap"];
+
+              NSLog(@"ENGINE: %@", engine);
+              NSLog(@"SERVER: %@", server);
+              NSLog(@"CLIENT: %@", client);
+              NSLog(@"GAME: %@", gameDir);
+              NSLog(@"MAP: %@", map);
+
+              void *handle = dlopen(
+                  engine.UTF8String, RTLD_NOW
+              );
+
+              if (!handle) {
+                  NSLog(@"DLOPEN ERROR: %s", dlerror());
+                  return;
+              }
+
+              EngineMain engineMain =
+                  (EngineMain)dlsym(handle, "Host_Main");
+
+              if (!engineMain) {
+                  NSLog(@"Host_Main missing");
+                  return;
+              }
+
+              NSArray *args = @[
+                  @"xash3d",
+                  @"-game", gameDir,
+                  @"-dll", server,
+                  @"-clientlib", client,
+                  @"-nomaster",
+                  @"-log",
+                  @"-dev", @"2",
+                  @"+touch_enable", @"1",
+                  @"+fps_max", @"60",
+                  @"+sv_lan", @"1",
+                  @"+maxplayers", @"2",
+                  @"+map", map
+              ];
+
+              int argc = (int)args.count;
+
+              char **argv = calloc(
+                  argc + 1, sizeof(char *)
+              );
+
+              for (int i = 0; i < argc; i++) {
+                  argv[i] = strdup(
+                      [args[i] UTF8String]
+                  );
+              }
+
+              [NSFileManager.defaultManager
+                  changeCurrentDirectoryPath:
+                  documentsDirctory.path];
+
+              self.window.hidden = YES;
+              self.window = nil;
+
+              NSLog(@"STARTING GMOD SANDBOX");
+
+              int result = engineMain(
+                  argc, argv, "valve", 0, ""
+              );
+
+              NSLog(@"ENGINE EXIT: %d", result);
+              exit(result);
+          }
+
+          @end
+          EOF
+
+      - name: Build Xash3D iOS
+        run: |
+          set -o pipefail
+
+          bash scripts/gha/build_ios.sh \
+            2>&1 | tee reports/xash-build.log
+
+      - name: Extract base IPA
+        run: |
+          mkdir -p package
+
+          IPA=$(find artifacts -name '*.ipa' | head -n 1)
+
+          test -n "$IPA"
+
+          unzip -q "$IPA" -d package
+
+      - name: Install original sandbox resources
+        run: |
+          python3 <<'PY' | tee reports/package-data.txt
+          from pathlib import Path
+          import shutil
+          import plistlib
+          import struct
+
+          app = next(
+              Path("package/Payload").glob("*.app")
+          )
+
+          root = Path("original")
+          data = app / "GModData"
+          data.mkdir(exist_ok=True)
+
+          candidates = []
+
+          for p in root.rglob("*"):
+              if not p.is_dir():
+                  continue
+
+              if (
+                  (p / "maps").is_dir()
+                  or (p / "pak0.pak").is_file()
+              ):
+                  candidates.append(p)
+
+          if not candidates:
+              raise RuntimeError("Game directory not found")
+
+          def map_names(folder):
+              result = {
+                  p.stem for p in folder.rglob("*.bsp")
+              }
+
+              for pak in folder.rglob("*.pak"):
+                  with pak.open("rb") as stream:
+                      header = stream.read(12)
+
+                      if len(header) != 12:
+                          continue
+
+                      magic, offset, size = struct.unpack(
+                          "<4sii", header
+                      )
+
+                      if magic != b"PACK":
+                          continue
+
+                      stream.seek(offset)
+
+                      for _ in range(size // 64):
+                          entry = stream.read(64)
+
+                          if len(entry) != 64:
+                              break
+
+                          name = entry[:56].split(
+                              b"\0", 1
+                          )[0].decode("latin1")
+
+                          if name.lower().endswith(".bsp"):
+                              result.add(Path(name).stem)
+
+              return sorted(result)
+
+          def score(folder):
+              maps = map_names(folder)
+
+              return (
+                  any(
+                      m.lower().startswith("gm_")
+                      for m in maps
+                  ),
+                  len(maps)
+              )
+
+          source = max(candidates, key=score)
+
+          game_dir = source.name
+
+          valve = next(
+              (
+                  p for p in candidates
+                  if p.name.lower() == "valve"
+              ),
+              None
+          )
+
+          if valve and valve != source:
+              shutil.copytree(
+                  valve,
+                  data / "valve",
+                  dirs_exist_ok=True
+              )
+
+          if source.name.lower() == "valve":
+              game_dir = "valve"
+
+          elif valve is None:
+              print("No separate valve directory found")
+              game_dir = "valve"
+
+          shutil.copytree(
+              source,
+              data / game_dir,
+              dirs_exist_ok=True
+          )
+
+          for p in data.rglob("*"):
+              if p.is_file() and p.suffix.lower() in (
+                  ".apk", ".exe", ".dll", ".so", ".dylib"
+              ):
+                  p.unlink()
+
+          maps = map_names(data / game_dir)
+
+          if not maps:
+              raise RuntimeError("Sandbox maps missing")
+
+          preferred = [
+              "gm_construct",
+              "gm_flatgrass"
+          ]
+
+          selected = next(
+              (m for m in preferred if m in maps),
+              None
+          )
+
+          if not selected:
+              selected = next(
+                  (
+                      m for m in maps
+                      if m.startswith("gm_")
+                  ),
+                  maps[0]
+              )
+
+          print("Original directory:", source)
+          print("Game directory:", game_dir)
+          print("Available maps:", maps)
+          print("Starting map:", selected)
+
+          with (app / "Info.plist").open("rb") as f:
+              info = plistlib.load(f)
+
+          info["GModDirectory"] = game_dir
+          info["GModMap"] = selected
+
+          with (app / "Info.plist").open("wb") as f:
+              plistlib.dump(info, f)
+          PY
+
+      - name: Install native GravGun libraries
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+          import plistlib
+          import subprocess
+          import shutil
+
+          app = next(
+              Path("package/Payload").glob("*.app")
+          )
+
+          def check_arm64(path):
+              arch = subprocess.check_output(
+                  ["/usr/bin/lipo", "-archs", str(path)],
+                  text=True
+              ).strip()
+
+              print(path, arch)
+
+              if "arm64" not in arch.split():
+                  raise RuntimeError(
+                      f"ARM64 missing: {path}"
+                  )
+
+          engine = next(
+              app.rglob("libxash.dylib"),
+              None
+          )
+
+          if not engine:
+              raise RuntimeError("Xash engine missing")
+
+          server = None
+          client = None
+
+          for lib in Path("gravgun-ios").rglob("*.dylib"):
+
+              symbols = subprocess.run(
+                  ["nm", "-gU", str(lib)],
+                  capture_output=True,
+                  text=True
+              ).stdout
+
+              if "_GiveFnptrsToDll" in symbols:
+                  server = lib
+
+              if "_HUD_Init" in symbols:
+                  client = lib
+
+          if not server or not client:
+              raise RuntimeError(
+                  "Native GravGun libraries missing"
+              )
+
+          for lib in (engine, server, client):
+              check_arm64(lib)
+
+          server_out = app / "gmod_server.dylib"
+          client_out = app / "gmod_client.dylib"
+
+          shutil.copy2(server, server_out)
+          shutil.copy2(client, client_out)
+
+          plist = app / "Info.plist"
+
+          with plist.open("rb") as f:
+              info = plistlib.load(f)
+
+          info["CFBundleIdentifier"] = "com.gmodxash.ios"
+          info["CFBundleDisplayName"] = "GMOD 13 Xash"
+          info["CFBundleName"] = "GMOD 13 Xash"
+          info["CFBundleShortVersionString"] = "0.9"
+          info["CFBundleVersion"] = "1"
+
+          info["GModEngine"] = str(
+              engine.relative_to(app)
+          )
+
+          info["GModServer"] = server_out.name
+          info["GModClient"] = client_out.name
+
+          info["UIFileSharingEnabled"] = True
+          info["LSSupportsOpeningDocumentsInPlace"] = True
+
+          orientations = [
+              "UIInterfaceOrientationLandscapeLeft",
+              "UIInterfaceOrientationLandscapeRight"
+          ]
+
+          info["UISupportedInterfaceOrientations"] = orientations
+          info["UISupportedInterfaceOrientations~ipad"] = orientations
+
+          with plist.open("wb") as f:
+              plistlib.dump(info, f)
+
+          executable = app / info["CFBundleExecutable"]
+
+          check_arm64(executable)
+          executable.chmod(0o755)
+
+          print("NATIVE ARM64 PACK CHECK OK")
+          PY
+
+      - name: Create final IPA
+        run: |
+          cd package
+
+          zip -qry ../output/GMOD-13-XASH-iOS-V1.ipa Payload
+
+          cd ..
+
+          unzip -t output/GMOD-13-XASH-iOS-V1.ipa
+          ls -lh output
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: GMOD-13-XASH-iOS-V1
+          path: output/*.ipa
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload diagnostic reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: GMOD-V1-DIAGNOSTICS
+          path: reports/
+          retention-days: 7
