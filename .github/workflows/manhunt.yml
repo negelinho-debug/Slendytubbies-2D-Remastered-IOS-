@@ -1,5 +1,4 @@
-
-name: MANHUNT iOS - V0.0.4 LIPO FIX
+name: MANHUNT iOS V1 - ARM64 TEST
 
 on:
   workflow_dispatch:
@@ -8,295 +7,194 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    runs-on: macos-15-intel
-    timeout-minutes: 90
-
-    env:
-      RECOMP_REF: "e563698"
+  test:
+    runs-on: macos-15
+    timeout-minutes: 30
 
     steps:
-      - name: Prepare project
+      - name: Prepare directories
         run: |
-          set -e
+          mkdir -p original reports
 
-          mkdir -p logs output
-
-          echo "MANHUNT IOS V0.0.4"
-          echo "LIPO ARCHITECTURE FIX"
-          echo "HOST: INTEL X86_64"
-          echo "TARGET: IOS ARM64"
-          echo "DEVICE: IPHONE 12"
-          echo "TARGET MODE: NO JIT"
-
-          uname -m
-          xcodebuild -version
-          cmake --version
-
-          test "$(uname -m)" = "x86_64"
-
-      - name: Download Manhunt project
+      - name: Download Manhunt ARM64
         run: |
-          set -euo pipefail
+          curl -fL --retry 3 \
+            https://github.com/xesf/manhunt-releases/releases/download/v0.10.12/manhunt-v0.10.12-macos-arm64.tar.gz \
+            -o manhunt.tar.gz
 
-          git clone --depth 1 \
-            https://github.com/jokdgboia/manhunt-recomp.git \
-            manhunt
+          tar -tzf manhunt.tar.gz
+          tar -xzf manhunt.tar.gz -C original
 
-          git -C manhunt rev-parse HEAD \
-            > logs/manhunt-revision.txt
-
-          test -s \
-            manhunt/patches/ps2recomp-manhunt.patch
-
-          echo "MANHUNT PATCH FOUND"
-
-      - name: Download PS2Recomp engine
+      - name: Scan original files
         run: |
-          set -euo pipefail
+          find original -type f \
+            | tee reports/files.txt
 
-          git clone \
-            https://github.com/ran-j/PS2Recomp.git \
-            engine
+          du -ah original \
+            | sort -h > reports/sizes.txt
 
-          git -C engine checkout "$RECOMP_REF"
-
-          git -C engine submodule update \
-            --init --recursive
-
-          git -C engine rev-parse HEAD \
-            > logs/engine-revision.txt
-
-      - name: Apply original Manhunt fixes
+      - name: Find ARM64 engine
         run: |
-          set -euo pipefail
+          BIN=$(find original -type f -name manhunt | head -n 1)
 
-          PATCH="$PWD/manhunt/patches/ps2recomp-manhunt.patch"
+          if [ -z "$BIN" ]; then
+            echo "Engine not found"
+            exit 1
+          fi
 
-          git -C engine apply --check "$PATCH"
+          echo "ENGINE=$BIN" >> "$GITHUB_ENV"
 
-          git -C engine apply "$PATCH"
+          file "$BIN" | tee reports/engine.txt
 
-          git -C engine diff --stat \
-            | tee logs/manhunt-patch.txt
+          /usr/bin/lipo -archs "$BIN" \
+            | tee reports/architecture.txt
 
-          echo "MANHUNT PATCH APPLIED"
-
-      - name: Configure Intel recompiler
+      - name: Analyze Mach-O platform
         run: |
-          set -euo pipefail
+          xcrun vtool -show-build "$ENGINE" \
+            > reports/platform.txt 2>&1 || true
 
-          unset IPHONEOS_DEPLOYMENT_TARGET
-          unset IOS_DEPLOYMENT_TARGET
-          unset SDKROOT
+          otool -hv "$ENGINE" \
+            > reports/header.txt
 
-          export MACOSX_DEPLOYMENT_TARGET=14.0
+          otool -l "$ENGINE" \
+            > reports/load-commands.txt
 
-          SDK="$(xcrun --sdk macosx --show-sdk-path)"
+          cat reports/platform.txt
 
-          rm -rf build-host
-
-          cmake \
-            -S engine \
-            -B build-host \
-            -DCMAKE_OSX_SYSROOT="$SDK" \
-            -DCMAKE_OSX_ARCHITECTURES=x86_64 \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DPS2X_BUILD_RECOMP=ON \
-            -DPS2X_BUILD_RUNTIME=OFF \
-            -DPS2X_BUILD_ANALYZER=OFF \
-            -DPS2X_BUILD_TEST=OFF \
-            -DPS2X_BUILD_STUDIO=OFF \
-            2>&1 | tee logs/configure-host.txt
-
-      - name: Compile Intel Manhunt recompiler
+      - name: Analyze system libraries
         run: |
-          set -euo pipefail
+          otool -L "$ENGINE" \
+            | tee reports/dependencies.txt
 
-          unset IPHONEOS_DEPLOYMENT_TARGET
-          unset IOS_DEPLOYMENT_TARGET
+          nm -u "$ENGINE" \
+            > reports/imported-symbols.txt 2>&1 || true
 
-          export MACOSX_DEPLOYMENT_TARGET=14.0
+          nm -g "$ENGINE" \
+            > reports/exported-symbols.txt 2>&1 || true
 
-          export SDKROOT="$(xcrun \
-            --sdk macosx \
-            --show-sdk-path)"
-
-          cmake --build build-host \
-            --target ps2_recomp \
-            --parallel 3 \
-            2>&1 | tee logs/recompiler-build.txt
-
-          RECOMP=$(find build-host \
-            -type f \
-            -name ps2_recomp \
-            -print -quit)
-
-          test -n "$RECOMP"
-          test -x "$RECOMP"
-
-          echo "RECOMPILER FILE: $RECOMP"
-
-          cp "$RECOMP" output/ps2_recomp
-
-          file "$RECOMP" \
-            | tee logs/recompiler-architecture.txt
-
-          xcrun lipo -archs "$RECOMP" \
-            | tee logs/recompiler-arch.txt
-
-          grep -qw x86_64 logs/recompiler-arch.txt
-
-          xcrun vtool -show-build "$RECOMP" \
-            | tee logs/recompiler-platform.txt
-
-          grep -Eiq \
-            'platform[[:space:]]+(MACOS|1)([[:space:]]|$)' \
-            logs/recompiler-platform.txt
-
-          echo "INTEL RECOMPILER SUCCESS"
-
-      - name: Prepare native iOS SDK
+      - name: Analyze graphics and input
         run: |
-          set -euo pipefail
+          strings "$ENGINE" \
+            > reports/strings.txt
 
-          xcrun --sdk iphoneos --show-sdk-path \
-            | tee logs/ios-sdk.txt
+          grep -Ei \
+            'OpenGL|Metal|Vulkan|SDL|Cocoa|AppKit|UIKit|GLFW|GameController|CoreAudio|AVFoundation' \
+            reports/strings.txt \
+            > reports/graphics-input.txt || true
 
-          xcrun --sdk iphoneos clang++ \
-            --version
+          cat reports/graphics-input.txt | head -n 100
 
-          echo "IOS SDK READY"
-
-      - name: Configure iOS ARM64 core
+      - name: Check iOS SDK compatibility
         run: |
-          set -euo pipefail
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
 
-          unset MACOSX_DEPLOYMENT_TARGET
-          unset SDKROOT
+          echo "$SDK" > reports/ios-sdk.txt
 
-          export IPHONEOS_DEPLOYMENT_TARGET=16.0
+          python3 <<'PY'
+          import pathlib
+          import subprocess
+          import os
 
-          SDK="$(xcrun \
-            --sdk iphoneos \
-            --show-sdk-path)"
+          sdk = pathlib.Path(
+              subprocess.check_output([
+                  "xcrun", "--sdk", "iphoneos",
+                  "--show-sdk-path"
+              ], text=True).strip()
+          )
 
-          rm -rf build-ios
+          engine = os.environ["ENGINE"]
 
-          cmake \
-            -S engine/ps2xIOP \
-            -B build-ios \
-            -DCMAKE_SYSTEM_NAME=iOS \
-            -DCMAKE_SYSTEM_PROCESSOR=arm64 \
-            -DCMAKE_OSX_SYSROOT="$SDK" \
-            -DCMAKE_OSX_ARCHITECTURES=arm64 \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
-            -DPS2X_IOP_BUILD_TESTS=OFF \
-            2>&1 | tee logs/configure-ios.txt
+          output = subprocess.check_output(
+              ["otool", "-L", engine],
+              text=True
+          )
 
-      - name: Compile native iOS ARM64 core
+          report = []
+
+          for line in output.splitlines()[1:]:
+              library = line.strip().split(" (")[0]
+
+              if not library:
+                  continue
+
+              if library.startswith("@"):
+                  status = "CHECK BUNDLED LIBRARY"
+              elif library.startswith("/"):
+                  path = sdk / library.lstrip("/")
+                  stub = path.with_suffix(".tbd")
+
+                  if path.exists() or stub.exists():
+                      status = "FOUND IN IOS SDK"
+                  else:
+                      status = "NOT FOUND IN IOS SDK"
+              else:
+                  status = "UNKNOWN"
+
+              report.append(f"{status}: {library}")
+
+          result = "\n".join(report)
+
+          pathlib.Path(
+              "reports/ios-compatibility.txt"
+          ).write_text(result)
+
+          print(result)
+          PY
+
+      - name: Check binary signatures
         run: |
-          set -euo pipefail
+          codesign -dv --verbose=4 "$ENGINE" \
+            > reports/signature.txt 2>&1 || true
 
-          unset MACOSX_DEPLOYMENT_TARGET
+          codesign -d --entitlements :- "$ENGINE" \
+            > reports/entitlements.txt 2>&1 || true
 
-          export IPHONEOS_DEPLOYMENT_TARGET=16.0
-
-          export SDKROOT="$(xcrun \
-            --sdk iphoneos \
-            --show-sdk-path)"
-
-          cmake --build build-ios \
-            --target ps2_iop \
-            --parallel 3 \
-            2>&1 | tee logs/ios-runtime-build.txt
-
-          LIB=$(find build-ios \
-            -type f \
-            -name libps2_iop.a \
-            -print -quit)
-
-          test -n "$LIB"
-          test -s "$LIB"
-
-          echo "IOS LIBRARY: $LIB"
-
-          cp "$LIB" output/libps2_iop.a
-
-          file "$LIB" \
-            | tee logs/ios-library.txt
-
-          xcrun lipo -archs "$LIB" \
-            | tee logs/ios-architecture.txt
-
-          grep -qw arm64 logs/ios-architecture.txt
-
-          echo "IOS ARM64 CORE SUCCESS"
-
-      - name: Verify native components
+      - name: Create final report
         run: |
-          set -euo pipefail
+          python3 <<'PY'
+          from pathlib import Path
 
-          test -s output/ps2_recomp
-          test -s output/libps2_iop.a
+          reports = Path("reports")
 
-          xcrun lipo -archs output/ps2_recomp
+          sections = [
+              "engine.txt",
+              "architecture.txt",
+              "platform.txt",
+              "dependencies.txt",
+              "ios-compatibility.txt",
+              "signature.txt"
+          ]
 
-          xcrun lipo -archs output/libps2_iop.a
+          result = [
+              "MANHUNT v0.10.12",
+              "iOS ARM64 COMPATIBILITY REPORT",
+              "=============================="
+          ]
 
-          ls -lh output/
+          for name in sections:
+              path = reports / name
 
-          echo "NATIVE COMPONENTS VERIFIED"
+              if path.exists():
+                  result.append("\n" + name.upper())
+                  result.append(path.read_text())
 
-      - name: Create build report
-        run: |
-          cat > logs/status.txt <<'EOF'
-          MANHUNT IOS V0.0.4 LIPO FIX
-          ===============================
+          result.append("\nANALYSIS COMPLETED")
+          result.append(
+              "This report does not confirm iOS playability."
+          )
 
-          MANHUNT PATCH: APPLIED
+          text = "\n".join(result)
 
-          HOST RECOMPILER: COMPILED
-          HOST ARCHITECTURE: X86_64
-          HOST PLATFORM: MACOS
+          (reports / "MANHUNT-REPORT.txt").write_text(text)
 
-          IOS IOP CORE: COMPILED
-          IOS ARCHITECTURE: ARM64
+          print(text)
+          PY
 
-          ARCHITECTURE CHECK: PASSED
-
-          ORIGINAL GAME FILES: NOT PROVIDED
-          GAME RECOMPILATION: NOT STARTED
-          FULL GAME RUNTIME: NOT BUILT
-          MOBILE GRAPHICS: NOT TESTED
-          TOUCH CONTROLS: NOT IMPLEMENTED
-          CAMPAIGN: NOT TESTED
-          SAVE SYSTEM: NOT TESTED
-
-          IPA: NOT BUILT
-
-          STATUS: NATIVE COMPONENTS READY
-          ===============================
-          EOF
-
-          cat logs/status.txt
-
-      - name: Upload native components
+      - name: Upload compatibility report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: MANHUNT-V0.0.4-NATIVE-CORE
-          path: output/
-          if-no-files-found: warn
-          retention-days: 7
-
-      - name: Upload all diagnostics
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: MANHUNT-V0.0.4-LOGS
-          path: logs/
+          name: MANHUNT-IOS-V1-REPORT
+          path: reports/
           retention-days: 7
