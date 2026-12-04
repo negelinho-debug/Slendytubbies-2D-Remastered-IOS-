@@ -1,5 +1,5 @@
 
-name: HALF-LIFE UPLINK iOS V3 - PLAY FIX
+name: HALF-LIFE UPLINK iOS V4 - PACK FIX
 
 on:
   workflow_dispatch:
@@ -58,7 +58,7 @@ jobs:
           p.write_text(s)
           PY
 
-      - name: Fix engine and native library paths
+      - name: Fix native engine startup
         run: |
           python3 - <<'PY'
           from pathlib import Path
@@ -67,7 +67,6 @@ jobs:
           s = p.read_text()
 
           marker = "NSString *logsdir ="
-
           assert marker in s
 
           s = s.replace(marker, '''
@@ -120,7 +119,7 @@ jobs:
           s = s[:start] + '''
           - (void)runEngine:(__weak Game *)game {
 
-              NSLog(@"UPLINK V3 ENGINE INIT");
+              NSLog(@"UPLINK V4 ENGINE INIT");
 
               NSString *bundle =
                   NSBundle.mainBundle.bundlePath;
@@ -160,7 +159,7 @@ jobs:
                   NSFileManager.defaultManager
                   fileExistsAtPath:client
               ]) {
-                  NSLog(@"ERROR: Game libraries missing");
+                  NSLog(@"ERROR: Native libraries missing");
                   return;
               }
 
@@ -176,8 +175,10 @@ jobs:
 
               if (!handle) {
                   NSLog(@"ENGINE ERROR: %s", dlerror());
+
                   [Alert displayErrorAlertWithMessage:
-                      @"Cannot load native engine. Check logs."];
+                      @"Cannot load engine. Check logs."];
+
                   return;
               }
 
@@ -222,6 +223,7 @@ jobs:
               self.tabNavController = nil;
 
               NSLog(@"UPLINK STARTING HOST_MAIN");
+
               fflush(stdout);
               fflush(stderr);
 
@@ -243,18 +245,20 @@ jobs:
 
           p.write_text(s)
 
-          print("PLAY FIX APPLIED")
+          print("V4 STARTUP PATCH READY")
           PY
 
-      - name: Install iOS dependencies
+      - name: Install official iOS dependencies
         run: |
           set -o pipefail
+
           bash scripts/gha/deps_ios.sh \
             2>&1 | tee output/dependencies.log
 
       - name: Build ARM64 engine
         run: |
           set -o pipefail
+
           bash scripts/gha/build_ios.sh \
             2>&1 | tee output/build.log
 
@@ -263,6 +267,7 @@ jobs:
           set -euo pipefail
 
           mkdir -p package
+
           unzip -q artifacts/*.ipa -d package
 
           python3 - <<'PY' | tee output/package.log
@@ -310,12 +315,23 @@ jobs:
               server[0],
               client[0]
           ]:
-              subprocess.run(
-                  ["lipo", "-verify_arch", "arm64", str(lib)],
-                  check=True
-              )
+              if not lib.is_file():
+                  raise SystemExit(
+                      f"Missing library: {lib}"
+                  )
 
-              print("ARM64 VERIFIED:", lib)
+              archs = subprocess.check_output(
+                  ["/usr/bin/lipo", "-archs", str(lib)],
+                  text=True
+              ).strip()
+
+              print("LIBRARY:", lib)
+              print("ARCHITECTURES:", archs)
+
+              if "arm64" not in archs.split():
+                  raise SystemExit(
+                      f"ARM64 missing: {lib}"
+                  )
 
           manifest = {
               "server": str(server[0].relative_to(app)),
@@ -333,8 +349,8 @@ jobs:
           info["CFBundleDisplayName"] = "Half-Life Uplink"
           info["CFBundleName"] = "Half-Life Uplink"
           info["CFBundleIdentifier"] = "com.uplink.ios"
-          info["CFBundleShortVersionString"] = "1.0.3"
-          info["CFBundleVersion"] = "3"
+          info["CFBundleShortVersionString"] = "1.0.4"
+          info["CFBundleVersion"] = "4"
 
           info["UIFileSharingEnabled"] = True
           info["LSSupportsOpeningDocumentsInPlace"] = True
@@ -342,36 +358,37 @@ jobs:
           with p.open("wb") as f:
               plistlib.dump(info, f)
 
-          print("UPLINK V3 PACKAGE READY")
+          print("UPLINK V4 PACKAGE READY")
           PY
 
-      - name: Create IPA
+      - name: Create final IPA
         run: |
           set -euo pipefail
 
           cd package
 
           zip -qry -1 \
-            ../output/Half-Life-Uplink-V3.ipa \
+            ../output/Half-Life-Uplink-V4.ipa \
             Payload
 
           cd ..
 
           unzip -tq output/*.ipa
+
           ls -lh output/*.ipa
 
       - name: Upload final IPA
         uses: actions/upload-artifact@v4
         with:
-          name: HALF-LIFE-UPLINK-V3
+          name: HALF-LIFE-UPLINK-V4-IPA
           path: output/*.ipa
           compression-level: 0
           if-no-files-found: error
 
-      - name: Upload logs
+      - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: UPLINK-V3-LOGS
+          name: UPLINK-V4-LOGS
           path: output/*.log
           if-no-files-found: ignore
