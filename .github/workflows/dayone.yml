@@ -1,0 +1,461 @@
+name: HALF-LIFE DAY ONE iOS V1
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 180
+
+    steps:
+      - name: Download Xash3D
+        uses: actions/checkout@v4
+        with:
+          repository: FWGS/xash3d-fwgs
+          ref: master
+          submodules: recursive
+
+      - name: Install tools
+        run: |
+          brew list cmake || brew install cmake
+          xcodebuild -version
+
+      - name: Download original Day One
+        run: |
+          mkdir -p dayone
+          curl -fL --retry 3 \
+            https://raw.githubusercontent.com/btarg/Xash3D-Emscripten/master/dayone.zip \
+            -o dayone.zip
+
+          unzip -t dayone.zip
+          unzip -q dayone.zip -d dayone
+          du -sh dayone
+
+      - name: Prepare iOS dependencies
+        run: |
+          bash scripts/gha/deps_ios.sh
+
+      - name: Create standalone iOS launcher
+        run: |
+          cat > ios/Launcher/AppDelegate.m <<'EOF'
+          #import "AppDelegate.h"
+          #import <UIKit/UIKit.h>
+          #import <dlfcn.h>
+          #include <stdlib.h>
+          #include <string.h>
+
+          NSURL *documentsDirctory;
+          NSString *libraryDirectory;
+
+          typedef int (*EngineMain)(
+              int, char **, const char *, int, const char *
+          );
+
+          @implementation AppDelegate
+
+          - (BOOL)application:(UIApplication *)application
+            didFinishLaunchingWithOptions:(NSDictionary *)options {
+
+              NSFileManager *fm = NSFileManager.defaultManager;
+
+              documentsDirctory = [fm URLsForDirectory:NSDocumentDirectory
+                  inDomains:NSUserDomainMask][0];
+
+              libraryDirectory =
+                  NSSearchPathForDirectoriesInDomains(
+                  NSLibraryDirectory, NSUserDomainMask, YES)[0];
+
+              NSString *log = [documentsDirctory.path
+                  stringByAppendingPathComponent:@"launcherlogs.log"];
+
+              freopen(log.UTF8String, "a", stdout);
+              freopen(log.UTF8String, "a", stderr);
+
+              NSString *source = [NSBundle.mainBundle.bundlePath
+                  stringByAppendingPathComponent:@"DayOneData/valve"];
+
+              NSString *dest = [documentsDirctory.path
+                  stringByAppendingPathComponent:@"valve"];
+
+              if (![fm fileExistsAtPath:dest]) {
+                  NSError *error = nil;
+                  [fm copyItemAtPath:source toPath:dest error:&error];
+
+                  if (error)
+                      NSLog(@"DATA COPY ERROR: %@", error);
+              }
+
+              self.window = [[UIWindow alloc]
+                  initWithFrame:UIScreen.mainScreen.bounds];
+
+              UIViewController *vc = [UIViewController new];
+              vc.view.backgroundColor = UIColor.blackColor;
+
+              UILabel *title = [[UILabel alloc] init];
+              title.text = @"HALF-LIFE: DAY ONE";
+              title.textColor = UIColor.orangeColor;
+              title.font = [UIFont boldSystemFontOfSize:25];
+              title.textAlignment = NSTextAlignmentCenter;
+              title.translatesAutoresizingMaskIntoConstraints = NO;
+
+              UIButton *play = [UIButton
+                  buttonWithType:UIButtonTypeSystem];
+
+              [play setTitle:@"PLAY"
+                  forState:UIControlStateNormal];
+
+              [play setTitleColor:UIColor.orangeColor
+                  forState:UIControlStateNormal];
+
+              play.titleLabel.font =
+                  [UIFont boldSystemFontOfSize:30];
+
+              play.translatesAutoresizingMaskIntoConstraints = NO;
+
+              [play addTarget:self
+                  action:@selector(playPressed)
+                  forControlEvents:UIControlEventTouchUpInside];
+
+              [vc.view addSubview:title];
+              [vc.view addSubview:play];
+
+              [NSLayoutConstraint activateConstraints:@[
+                  [title.centerXAnchor
+                      constraintEqualToAnchor:vc.view.centerXAnchor],
+                  [title.centerYAnchor
+                      constraintEqualToAnchor:vc.view.centerYAnchor
+                      constant:-65],
+                  [play.centerXAnchor
+                      constraintEqualToAnchor:vc.view.centerXAnchor],
+                  [play.centerYAnchor
+                      constraintEqualToAnchor:vc.view.centerYAnchor
+                      constant:20]
+              ]];
+
+              self.window.rootViewController = vc;
+              [self.window makeKeyAndVisible];
+
+              return YES;
+          }
+
+          - (void)playPressed {
+              [self performSelector:@selector(runDayOne)
+                  withObject:nil afterDelay:0.1];
+          }
+
+          - (void)runEngine:(__weak Game *)game {
+              [self runDayOne];
+          }
+
+          - (void)runDayOne {
+
+              NSString *bundle = NSBundle.mainBundle.bundlePath;
+              NSDictionary *info = NSBundle.mainBundle.infoDictionary;
+
+              NSString *enginePath = [bundle
+                  stringByAppendingPathComponent:
+                  info[@"DayOneEnginePath"]];
+
+              NSString *serverPath = [bundle
+                  stringByAppendingPathComponent:
+                  info[@"DayOneServerPath"]];
+
+              NSString *clientPath = [bundle
+                  stringByAppendingPathComponent:
+                  info[@"DayOneClientPath"]];
+
+              NSLog(@"ENGINE: %@", enginePath);
+              NSLog(@"SERVER: %@", serverPath);
+              NSLog(@"CLIENT: %@", clientPath);
+
+              void *handle = dlopen(
+                  enginePath.UTF8String, RTLD_NOW);
+
+              if (!handle) {
+                  NSLog(@"ENGINE LOAD ERROR: %s", dlerror());
+                  return;
+              }
+
+              EngineMain mainEngine =
+                  (EngineMain)dlsym(handle, "Host_Main");
+
+              if (!mainEngine) {
+                  NSLog(@"Host_Main not found");
+                  return;
+              }
+
+              NSArray *arguments = @[
+                  @"xash3d",
+                  @"-game", @"valve",
+                  @"-dll", serverPath,
+                  @"-clientlib", clientPath,
+                  @"-log",
+                  @"-dev", @"2",
+                  @"+touch_enable", @"1",
+                  @"+fps_max", @"60"
+              ];
+
+              int argc = (int)arguments.count;
+              char **argv = calloc(argc + 1, sizeof(char *));
+
+              for (int i = 0; i < argc; i++) {
+                  argv[i] = strdup(
+                      [arguments[i] UTF8String]);
+              }
+
+              [NSFileManager.defaultManager
+                  changeCurrentDirectoryPath:
+                  documentsDirctory.path];
+
+              self.window.hidden = YES;
+              self.window = nil;
+
+              NSLog(@"Starting Half-Life Day One");
+
+              int result = mainEngine(
+                  argc, argv, "valve", 0, "");
+
+              NSLog(@"Engine result: %d", result);
+
+              exit(result);
+          }
+
+          @end
+          EOF
+
+      - name: Build native ARM64 engine
+        run: |
+          bash scripts/gha/build_ios.sh
+
+      - name: Extract IPA
+        run: |
+          mkdir -p package
+
+          IPA=$(find artifacts -name '*.ipa' | head -n 1)
+
+          test -n "$IPA"
+          unzip -q "$IPA" -d package
+
+      - name: Install Day One campaign
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+          import shutil
+          import struct
+
+          app = next(Path("package/Payload").glob("*.app"))
+
+          candidates = [
+              p for p in Path("dayone").rglob("*")
+              if p.is_dir() and p.name.lower() == "valve"
+          ]
+
+          if not candidates:
+              raise RuntimeError("Day One valve folder not found")
+
+          source = max(
+              candidates,
+              key=lambda p: sum(
+                  f.stat().st_size for f in p.rglob("*")
+                  if f.is_file()
+              )
+          )
+
+          dest = app / "DayOneData" / "valve"
+          shutil.copytree(source, dest, dirs_exist_ok=True)
+
+          for f in dest.rglob("*"):
+              if f.is_file() and f.suffix.lower() in (
+                  ".dll", ".exe", ".so", ".dylib"
+              ):
+                  f.unlink()
+
+          maps = {
+              f.stem.lower()
+              for f in dest.rglob("*.bsp")
+          }
+
+          for pak in dest.rglob("*.pak"):
+              with pak.open("rb") as stream:
+                  header = stream.read(12)
+
+                  if len(header) != 12:
+                      continue
+
+                  magic, offset, size = struct.unpack(
+                      "<4sii", header
+                  )
+
+                  if magic != b"PACK":
+                      continue
+
+                  stream.seek(offset)
+
+                  for _ in range(size // 64):
+                      entry = stream.read(64)
+                      if len(entry) != 64:
+                          break
+
+                      name = entry[:56].split(
+                          b"\0", 1
+                      )[0].decode("latin1")
+
+                      if name.lower().endswith(".bsp"):
+                          maps.add(Path(name).stem.lower())
+
+          print("Original maps:", sorted(maps))
+
+          if not maps:
+              raise RuntimeError("Campaign maps missing")
+
+          liblist = dest / "liblist.gam"
+
+          if not liblist.exists():
+              liblist.write_text(
+                  'game "Half-Life Day One"\n'
+                  'startmap "c0a0"\n'
+                  'gamedll "dlls/hl.dll"\n'
+                  'type "singleplayer_only"\n'
+              )
+
+          print("Day One campaign installed")
+          PY
+
+      - name: Configure ARM64 libraries
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+          import plistlib
+          import subprocess
+          import shutil
+
+          app = next(Path("package/Payload").glob("*.app"))
+
+          def check_arm64(path):
+              arch = subprocess.check_output(
+                  ["/usr/bin/lipo", "-archs", str(path)],
+                  text=True
+              ).strip()
+
+              print(path, arch)
+
+              if "arm64" not in arch.split():
+                  raise RuntimeError(
+                      f"ARM64 missing: {path}"
+                  )
+
+          engine = next(app.rglob("libxash.dylib"), None)
+
+          if not engine:
+              raise RuntimeError("Engine library missing")
+
+          def find_game_library(kind):
+              for root in [app, Path("build/ios/libs")]:
+                  if not root.exists():
+                      continue
+
+                  for p in root.rglob("*.dylib"):
+                      name = p.name.lower()
+
+                      if kind == "server":
+                          match = (
+                              name.startswith("hl_")
+                              or name == "hl.dylib"
+                              or name.startswith("libhl.")
+                          )
+                      else:
+                          match = (
+                              name.startswith("client_")
+                              or name == "client.dylib"
+                              or name.startswith("libclient.")
+                          )
+
+                      if match:
+                          check_arm64(p)
+
+                          if not p.is_relative_to(app):
+                              dst = app / p.name
+                              shutil.copy2(p, dst)
+                              return dst
+
+                          return p
+
+              raise RuntimeError(
+                  f"{kind} ARM64 library not found"
+              )
+
+          server = find_game_library("server")
+          client = find_game_library("client")
+
+          check_arm64(engine)
+
+          plist = app / "Info.plist"
+
+          with plist.open("rb") as f:
+              info = plistlib.load(f)
+
+          info["CFBundleIdentifier"] = "com.dayone.ios"
+          info["CFBundleDisplayName"] = "Half-Life Day One"
+          info["CFBundleName"] = "Half-Life Day One"
+          info["CFBundleShortVersionString"] = "1.0.0"
+          info["CFBundleVersion"] = "1"
+
+          info["UIFileSharingEnabled"] = True
+          info["LSSupportsOpeningDocumentsInPlace"] = True
+
+          info["DayOneEnginePath"] = str(
+              engine.relative_to(app)
+          )
+
+          info["DayOneServerPath"] = str(
+              server.relative_to(app)
+          )
+
+          info["DayOneClientPath"] = str(
+              client.relative_to(app)
+          )
+
+          orientations = [
+              "UIInterfaceOrientationLandscapeLeft",
+              "UIInterfaceOrientationLandscapeRight"
+          ]
+
+          info["UISupportedInterfaceOrientations"] = orientations
+
+          info["UISupportedInterfaceOrientations~ipad"] = orientations
+
+          with plist.open("wb") as f:
+              plistlib.dump(info, f)
+
+          executable = app / info["CFBundleExecutable"]
+          check_arm64(executable)
+
+          executable.chmod(0o755)
+
+          print("ARM64 PACK FIX OK")
+          PY
+
+      - name: Package final IPA
+        run: |
+          mkdir -p output
+
+          cd package
+
+          zip -qry ../output/Half-Life-Day-One.ipa Payload
+
+          cd ..
+
+          ls -lh output/
+          unzip -t output/Half-Life-Day-One.ipa
+
+      - name: Upload final IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: HALF-LIFE-DAY-ONE-iOS-V1
+          path: output/Half-Life-Day-One.ipa
+          compression-level: 0
+          retention-days: 7
