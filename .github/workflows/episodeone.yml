@@ -1,5 +1,5 @@
 
-name: HL2 Episode One - V4 QR FIX
+name: HL2 Episode One - V5 QR PARSE FIX
 
 on:
   workflow_dispatch:
@@ -14,10 +14,11 @@ jobs:
 
     env:
       AURELIA_CONFIG_DIR: /tmp/aurelia-session
-      ARCHIVE_PASSWORD: ${{ secrets.ARCHIVE_PASSWORD }}
 
     steps:
       - name: Prepare
+        env:
+          ARCHIVE_PASSWORD: ${{ secrets.ARCHIVE_PASSWORD }}
         run: |
           set -e
           umask 077
@@ -28,7 +29,7 @@ jobs:
           fi
 
           sudo apt-get update -qq
-          sudo apt-get install -y p7zip-full qrencode
+          sudo apt-get install -y p7zip-full qrencode zbar-tools
 
           BASE="https://github.com/Drackrath/Aurelia/releases/download/v0.5.3"
 
@@ -45,7 +46,7 @@ jobs:
           mkdir -p /tmp/hl2-auth
           chmod 700 /tmp/hl2-auth
 
-      - name: Generate Steam QR
+      - name: Start Steam Login
         run: |
           set -e
           umask 077
@@ -74,9 +75,28 @@ jobs:
             exit 1
           fi
 
-          tail -n 1 /tmp/hl2-auth/links.txt \
-            | qrencode -s 12 -m 4 \
+      - name: Generate and verify QR
+        env:
+          ARCHIVE_PASSWORD: ${{ secrets.ARCHIVE_PASSWORD }}
+        run: |
+          set -e
+          umask 077
+
+          QR_URL=$(tail -n 1 /tmp/hl2-auth/links.txt)
+
+          printf '%s' "$QR_URL" \
+            | qrencode -s 15 -m 5 -l M \
               -o /tmp/hl2-auth/STEAM-QR.png
+
+          DECODED=$(zbarimg --quiet --raw \
+            /tmp/hl2-auth/STEAM-QR.png 2>/dev/null)
+
+          if [ "$DECODED" != "$QR_URL" ]; then
+            echo "QR VALIDATION FAILED"
+            exit 1
+          fi
+
+          echo "QR VALIDATION SUCCESS"
 
           7z a -tzip -mem=AES256 \
             -p"$ARCHIVE_PASSWORD" LOGIN.zip \
@@ -93,6 +113,8 @@ jobs:
 
       - name: Wait for Steam approval
         run: |
+          echo "QR ARCHIVE AVAILABLE"
+
           for i in $(seq 1 450); do
             if [ -f /tmp/hl2-auth/status ]; then
               if [ "$(cat /tmp/hl2-auth/status)" = "0" ]; then
@@ -125,7 +147,7 @@ jobs:
 
           echo "DOWNLOAD COMPLETE"
 
-      - name: Check Episode One files
+      - name: Find Episode One
         run: |
           set -e
 
@@ -142,8 +164,15 @@ jobs:
           cp -a "$EP" output/
 
           du -sh output
-
           find output -type f | wc -l
+
+          echo "EPISODE ONE FOUND"
+
+      - name: Create protected archive
+        env:
+          ARCHIVE_PASSWORD: ${{ secrets.ARCHIVE_PASSWORD }}
+        run: |
+          set -e
 
           7z a -tzip -mem=AES256 \
             -p"$ARCHIVE_PASSWORD" \
@@ -166,4 +195,5 @@ jobs:
           rm -rf /tmp/aurelia-session
           rm -rf /tmp/hl2-auth
           rm -rf "$HOME/SteamLibrary"
+          rm -rf output
           rm -f LOGIN.zip EPISODE-ONE.zip
