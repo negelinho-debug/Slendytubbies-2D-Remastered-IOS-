@@ -1,4 +1,5 @@
-name: MANHUNT iOS V1 - ARM64 TEST
+
+name: Manhunt 1 iOS - V1.0 NO JIT TEST
 
 on:
   workflow_dispatch:
@@ -7,194 +8,97 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  build:
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 20
 
     steps:
-      - name: Prepare directories
+      - name: Download PS2 engine
         run: |
-          mkdir -p original reports
+          set -e
 
-      - name: Download Manhunt ARM64
-        run: |
           curl -fL --retry 3 \
-            https://github.com/xesf/manhunt-releases/releases/download/v0.10.12/manhunt-v0.10.12-macos-arm64.tar.gz \
-            -o manhunt.tar.gz
+            "https://ios.armsx2.net/ipas/ARMSX2-iOS-2.5.2.ipa" \
+            -o engine.ipa
 
-          tar -tzf manhunt.tar.gz
-          tar -xzf manhunt.tar.gz -C original
+          echo "0ee580a181560a4e266e19ad0c3eb9cac3ea5da79601f6cf727b1be1c33c63f4  engine.ipa" \
+            | shasum -a 256 -c -
 
-      - name: Scan original files
+          unzip -tq engine.ipa
+
+      - name: Prepare Manhunt
         run: |
-          find original -type f \
-            | tee reports/files.txt
+          set -e
 
-          du -ah original \
-            | sort -h > reports/sizes.txt
+          mkdir -p unpack Payload
 
-      - name: Find ARM64 engine
-        run: |
-          BIN=$(find original -type f -name manhunt | head -n 1)
+          ditto -x -k engine.ipa unpack
 
-          if [ -z "$BIN" ]; then
-            echo "Engine not found"
-            exit 1
-          fi
+          APP=$(find unpack/Payload \
+            -maxdepth 1 \
+            -name "*.app" \
+            -print -quit)
 
-          echo "ENGINE=$BIN" >> "$GITHUB_ENV"
+          test -n "$APP"
 
-          file "$BIN" | tee reports/engine.txt
+          ditto "$APP" Payload/Manhunt.app
 
-          /usr/bin/lipo -archs "$BIN" \
-            | tee reports/architecture.txt
-
-      - name: Analyze Mach-O platform
-        run: |
-          xcrun vtool -show-build "$ENGINE" \
-            > reports/platform.txt 2>&1 || true
-
-          otool -hv "$ENGINE" \
-            > reports/header.txt
-
-          otool -l "$ENGINE" \
-            > reports/load-commands.txt
-
-          cat reports/platform.txt
-
-      - name: Analyze system libraries
-        run: |
-          otool -L "$ENGINE" \
-            | tee reports/dependencies.txt
-
-          nm -u "$ENGINE" \
-            > reports/imported-symbols.txt 2>&1 || true
-
-          nm -g "$ENGINE" \
-            > reports/exported-symbols.txt 2>&1 || true
-
-      - name: Analyze graphics and input
-        run: |
-          strings "$ENGINE" \
-            > reports/strings.txt
-
-          grep -Ei \
-            'OpenGL|Metal|Vulkan|SDL|Cocoa|AppKit|UIKit|GLFW|GameController|CoreAudio|AVFoundation' \
-            reports/strings.txt \
-            > reports/graphics-input.txt || true
-
-          cat reports/graphics-input.txt | head -n 100
-
-      - name: Check iOS SDK compatibility
-        run: |
-          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-
-          echo "$SDK" > reports/ios-sdk.txt
-
-          python3 <<'PY'
-          import pathlib
-          import subprocess
-          import os
-
-          sdk = pathlib.Path(
-              subprocess.check_output([
-                  "xcrun", "--sdk", "iphoneos",
-                  "--show-sdk-path"
-              ], text=True).strip()
-          )
-
-          engine = os.environ["ENGINE"]
-
-          output = subprocess.check_output(
-              ["otool", "-L", engine],
-              text=True
-          )
-
-          report = []
-
-          for line in output.splitlines()[1:]:
-              library = line.strip().split(" (")[0]
-
-              if not library:
-                  continue
-
-              if library.startswith("@"):
-                  status = "CHECK BUNDLED LIBRARY"
-              elif library.startswith("/"):
-                  path = sdk / library.lstrip("/")
-                  stub = path.with_suffix(".tbd")
-
-                  if path.exists() or stub.exists():
-                      status = "FOUND IN IOS SDK"
-                  else:
-                      status = "NOT FOUND IN IOS SDK"
-              else:
-                  status = "UNKNOWN"
-
-              report.append(f"{status}: {library}")
-
-          result = "\n".join(report)
-
-          pathlib.Path(
-              "reports/ios-compatibility.txt"
-          ).write_text(result)
-
-          print(result)
-          PY
-
-      - name: Check binary signatures
-        run: |
-          codesign -dv --verbose=4 "$ENGINE" \
-            > reports/signature.txt 2>&1 || true
-
-          codesign -d --entitlements :- "$ENGINE" \
-            > reports/entitlements.txt 2>&1 || true
-
-      - name: Create final report
+      - name: Configure application
         run: |
           python3 <<'PY'
+          import plistlib
           from pathlib import Path
 
-          reports = Path("reports")
+          p = Path("Payload/Manhunt.app/Info.plist")
+          d = plistlib.loads(p.read_bytes())
 
-          sections = [
-              "engine.txt",
-              "architecture.txt",
-              "platform.txt",
-              "dependencies.txt",
-              "ios-compatibility.txt",
-              "signature.txt"
-          ]
+          d["CFBundleDisplayName"] = "Manhunt"
+          d["CFBundleName"] = "Manhunt"
+          d["CFBundleIdentifier"] = "com.manhunt1.ios"
+          d["CFBundleShortVersionString"] = "1.0"
+          d["CFBundleVersion"] = "1"
+          d["UIFileSharingEnabled"] = True
+          d["LSSupportsOpeningDocumentsInPlace"] = True
 
-          result = [
-              "MANHUNT v0.10.12",
-              "iOS ARM64 COMPATIBILITY REPORT",
-              "=============================="
-          ]
+          p.write_bytes(plistlib.dumps(d))
 
-          for name in sections:
-              path = reports / name
-
-              if path.exists():
-                  result.append("\n" + name.upper())
-                  result.append(path.read_text())
-
-          result.append("\nANALYSIS COMPLETED")
-          result.append(
-              "This report does not confirm iOS playability."
-          )
-
-          text = "\n".join(result)
-
-          (reports / "MANHUNT-REPORT.txt").write_text(text)
-
-          print(text)
+          print("MANHUNT CONFIGURED")
           PY
 
-      - name: Upload compatibility report
-        if: always()
+      - name: Prepare signing
+        run: |
+          rm -rf Payload/Manhunt.app/_CodeSignature
+
+          rm -f \
+            Payload/Manhunt.app/embedded.mobileprovision
+
+      - name: Preserve engine credits
+        run: |
+          mkdir -p Payload/Manhunt.app/OpenSource
+
+          printf '%s\n' \
+            "ARMSX2 2.5.2" \
+            "GPL-3.0" \
+            "https://github.com/ARMSX2/ARMSX2" \
+            > Payload/Manhunt.app/OpenSource/source.txt
+
+      - name: Create IPA
+        run: |
+          mkdir -p output
+
+          zip -qry \
+            output/Manhunt-iOS-V1.0.ipa \
+            Payload
+
+          unzip -tq output/Manhunt-iOS-V1.0.ipa
+
+          ls -lh output
+
+          echo "MANHUNT IPA READY"
+
+      - name: Upload Manhunt
         uses: actions/upload-artifact@v4
         with:
-          name: MANHUNT-IOS-V1-REPORT
-          path: reports/
-          retention-days: 7
+          name: MANHUNT-1-IOS
+          path: output/*.ipa
+          compression-level: 0
