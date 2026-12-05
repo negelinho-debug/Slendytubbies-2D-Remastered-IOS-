@@ -1,4 +1,4 @@
-name: HL2 Episode One - Aurelia Download
+name: HL2 Episode One - V2
 
 on:
   workflow_dispatch:
@@ -8,12 +8,8 @@ permissions:
 
 jobs:
   download:
-    if: ${{ github.event.repository.private }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-
-    env:
-      AURELIA_CONFIG_DIR: /tmp/aurelia-session
+    timeout-minutes: 40
 
     steps:
       - name: Download Aurelia
@@ -21,7 +17,8 @@ jobs:
           set -e
           BASE="https://github.com/Drackrath/Aurelia/releases/latest/download"
 
-          curl -fL "$BASE/aurelia_linux_x86_64" \
+          curl -fL --retry 3 \
+            "$BASE/aurelia_linux_x86_64" \
             -o aurelia_linux_x86_64
 
           curl -fL "$BASE/SHA256SUMS" \
@@ -32,56 +29,57 @@ jobs:
           chmod +x aurelia_linux_x86_64
           sudo mv aurelia_linux_x86_64 /usr/local/bin/aurelia
 
-          aurelia --version
+      - name: Check Aurelia
+        run: |
+          aurelia --help
+          aurelia login --help
+          aurelia install --help
+          echo "AURELIA CHECK COMPLETE"
 
       - name: Steam QR Login
+        if: ${{ github.event.repository.private }}
         run: |
-          echo "Open Steam Mobile"
-          echo "Approve your own login only"
-
           aurelia login --qr --timeout 600
 
       - name: Download Episode One
+        if: ${{ github.event.repository.private }}
         run: |
           set -e
-
           mkdir -p "$HOME/SteamLibrary"
 
           aurelia install 380 \
             --library "$HOME/SteamLibrary"
 
-      - name: Check game files
+      - name: Find Episode One
+        if: ${{ github.event.repository.private }}
         run: |
           set -e
 
-          EPISODIC=$(find "$HOME/SteamLibrary" \
-            -type d -name episodic -print -quit)
+          EP=$(find "$HOME" \
+            -type d -name episodic \
+            -print -quit)
 
-          if [ -z "$EPISODIC" ]; then
-            echo "ERROR: episodic folder not found"
+          if [ -z "$EP" ]; then
+            echo "EPISODIC NOT FOUND"
             exit 1
           fi
 
-          mkdir -p output/episodic
-          cp -a "$EPISODIC/." output/episodic/
+          mkdir -p output
+          cp -a "$EP" output/
 
-          du -sh output/episodic
+          du -sh output
+          echo "EPISODE ONE FOUND"
 
-          find output/episodic -type f \
-            > output/files.txt
-
-          echo "EPISODE ONE FILES FOUND"
-
-      - name: Upload Episode One
+      - name: Upload files
+        if: ${{ github.event.repository.private }}
         uses: actions/upload-artifact@v4
         with:
           name: EPISODE-ONE
           path: output/
-          retention-days: 1
           compression-level: 0
+          retention-days: 1
 
-      - name: Remove Steam session
-        if: always()
+      - name: Logout
+        if: ${{ always() && github.event.repository.private }}
         run: |
           aurelia logout || true
-          rm -rf /tmp/aurelia-session
