@@ -1,5 +1,4 @@
-
-name: EPISODE ONE V4.1 ONLY
+name: HL2 Episode One - Aurelia Download
 
 on:
   workflow_dispatch:
@@ -9,80 +8,80 @@ permissions:
 
 jobs:
   download:
-    runs-on: ubuntu-24.04
+    if: ${{ github.event.repository.private }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
 
+    env:
+      AURELIA_CONFIG_DIR: /tmp/aurelia-session
+
     steps:
-      - name: Install dependencies
+      - name: Download Aurelia
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            lib32gcc-s1 lib32stdc++6 curl
+          set -e
+          BASE="https://github.com/Drackrath/Aurelia/releases/latest/download"
 
-      - name: Install SteamCMD
+          curl -fL "$BASE/aurelia_linux_x86_64" \
+            -o aurelia_linux_x86_64
+
+          curl -fL "$BASE/SHA256SUMS" \
+            -o SHA256SUMS
+
+          sha256sum --ignore-missing -c SHA256SUMS
+
+          chmod +x aurelia_linux_x86_64
+          sudo mv aurelia_linux_x86_64 /usr/local/bin/aurelia
+
+          aurelia --version
+
+      - name: Steam QR Login
         run: |
-          mkdir -p "$HOME/steamcmd"
-          cd "$HOME/steamcmd"
+          echo "Open Steam Mobile"
+          echo "Approve your own login only"
 
-          curl -fL \
-            https://steamcdn-a.akamaihd.net/client/installer/steamcmd_linux.tar.gz \
-            -o steamcmd.tar.gz
+          aurelia login --qr --timeout 600
 
-          tar -xzf steamcmd.tar.gz
-
-      - name: Download Episode One depot
+      - name: Download Episode One
         run: |
-          set -o pipefail
+          set -e
 
-          cd "$HOME/steamcmd"
+          mkdir -p "$HOME/SteamLibrary"
 
-          ./steamcmd.sh \
-            +login anonymous \
-            +download_depot 380 389 \
-            +quit 2>&1 | tee "$HOME/download.log"
+          aurelia install 380 \
+            --library "$HOME/SteamLibrary"
 
-      - name: Check download result
+      - name: Check game files
         run: |
-          LOG="$HOME/download.log"
+          set -e
 
-          if grep -qiE \
-            'No subscription|Access Denied|Missing license|Failed to download|Depot download failed' \
-            "$LOG"; then
+          EPISODIC=$(find "$HOME/SteamLibrary" \
+            -type d -name episodic -print -quit)
 
-            echo "STEAM ACCESS DENIED"
-            echo "Anonymous download unavailable"
+          if [ -z "$EPISODIC" ]; then
+            echo "ERROR: episodic folder not found"
             exit 1
           fi
 
-          ROOT=$(find "$HOME" \
-            -type d -name depot_389 \
-            -print -quit)
+          mkdir -p output/episodic
+          cp -a "$EPISODIC/." output/episodic/
 
-          if [ -z "$ROOT" ]; then
-            echo "EPISODE ONE DEPOT NOT FOUND"
-            exit 1
-          fi
+          du -sh output/episodic
 
-          du -sh "$ROOT"
+          find output/episodic -type f \
+            > output/files.txt
 
-          echo "Checking game files..."
+          echo "EPISODE ONE FILES FOUND"
 
-          MAPS=$(find "$ROOT" \
-            -type f -name "ep1_*.bsp" | wc -l)
-
-          echo "Episode One maps: $MAPS"
-
-          find "$ROOT" -type f | head -40
-
-          test "$MAPS" -gt 0
-
-          echo "EPISODE ONE DATA READY"
-
-      - name: Upload report
-        if: always()
+      - name: Upload Episode One
         uses: actions/upload-artifact@v4
         with:
-          name: EPISODE-ONE-V41-REPORT
-          path: ~/download.log
-          if-no-files-found: ignore
-          retention-days: 3
+          name: EPISODE-ONE
+          path: output/
+          retention-days: 1
+          compression-level: 0
+
+      - name: Remove Steam session
+        if: always()
+        run: |
+          aurelia logout || true
+          rm -rf /tmp/aurelia-session
