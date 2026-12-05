@@ -1,5 +1,5 @@
 
-name: HL2 Episode One - V3 PUBLIC
+name: HL2 Episode One - V4 QR FIX
 
 on:
   workflow_dispatch:
@@ -10,7 +10,7 @@ permissions:
 jobs:
   download:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     env:
       AURELIA_CONFIG_DIR: /tmp/aurelia-session
@@ -20,25 +20,24 @@ jobs:
       - name: Prepare
         run: |
           set -e
+          umask 077
 
           if [ ${#ARCHIVE_PASSWORD} -lt 20 ]; then
-            echo "Set ARCHIVE_PASSWORD, minimum 20 characters"
+            echo "ARCHIVE_PASSWORD must have 20 characters"
             exit 1
           fi
 
           sudo apt-get update -qq
-          sudo apt-get install -y p7zip-full
+          sudo apt-get install -y p7zip-full qrencode
 
-          BASE="https://github.com/Drackrath/Aurelia/releases/latest/download"
+          BASE="https://github.com/Drackrath/Aurelia/releases/download/v0.5.3"
 
           curl -fL --retry 3 \
             "$BASE/aurelia_linux_x86_64" \
             -o aurelia_linux_x86_64
 
-          curl -fL "$BASE/SHA256SUMS" \
-            -o SHA256SUMS
-
-          sha256sum --ignore-missing -c SHA256SUMS
+          echo "0913f902070988fce1723b2fb92c32122f5ed24cb8d2ec9216a649b0b067f42f  aurelia_linux_x86_64" \
+            | sha256sum -c -
 
           chmod +x aurelia_linux_x86_64
           sudo mv aurelia_linux_x86_64 /usr/local/bin/aurelia
@@ -46,33 +45,46 @@ jobs:
           mkdir -p /tmp/hl2-auth
           chmod 700 /tmp/hl2-auth
 
-      - name: Start Steam Login
+      - name: Generate Steam QR
         run: |
+          set -e
+          umask 077
+
           nohup bash -c '
-            aurelia login --qr --timeout 600 \
+            aurelia login --qr --timeout 900 \
               > /tmp/hl2-auth/login.log 2>&1
             echo $? > /tmp/hl2-auth/status
           ' </dev/null >/dev/null 2>&1 &
 
-          for i in $(seq 1 60); do
-            if grep -Eo 'https://s\.team/q/[a-zA-Z0-9_/-]+' \
+          for i in $(seq 1 90); do
+            grep -Eo \
+              'https://s\.team/q/[a-zA-Z0-9_/-]+' \
               /tmp/hl2-auth/login.log \
-              > /tmp/hl2-auth/login.txt 2>/dev/null; then
+              > /tmp/hl2-auth/links.txt 2>/dev/null || true
+
+            if [ -s /tmp/hl2-auth/links.txt ]; then
               break
             fi
+
             sleep 1
           done
 
-          if [ ! -s /tmp/hl2-auth/login.txt ]; then
-            echo "QR LOGIN LINK NOT FOUND"
+          if [ ! -s /tmp/hl2-auth/links.txt ]; then
+            echo "QR LINK NOT FOUND"
             exit 1
           fi
 
+          tail -n 1 /tmp/hl2-auth/links.txt \
+            | qrencode -s 12 -m 4 \
+              -o /tmp/hl2-auth/STEAM-QR.png
+
           7z a -tzip -mem=AES256 \
             -p"$ARCHIVE_PASSWORD" LOGIN.zip \
-            /tmp/hl2-auth/login.txt >/dev/null
+            /tmp/hl2-auth/STEAM-QR.png >/dev/null
 
-      - name: Upload protected login
+          echo "QR IMAGE READY"
+
+      - name: Upload protected QR
         uses: actions/upload-artifact@v4
         with:
           name: STEAM-LOGIN
@@ -81,17 +93,17 @@ jobs:
 
       - name: Wait for Steam approval
         run: |
-          echo "Open STEAM-LOGIN artifact"
-
-          for i in $(seq 1 300); do
+          for i in $(seq 1 450); do
             if [ -f /tmp/hl2-auth/status ]; then
               if [ "$(cat /tmp/hl2-auth/status)" = "0" ]; then
                 echo "STEAM LOGIN SUCCESS"
                 exit 0
               fi
+
               echo "STEAM LOGIN FAILED"
               exit 1
             fi
+
             sleep 2
           done
 
@@ -100,6 +112,8 @@ jobs:
 
       - name: Download Episode One
         run: |
+          set -e
+
           mkdir -p "$HOME/SteamLibrary"
 
           if ! aurelia install 380 \
@@ -111,10 +125,13 @@ jobs:
 
           echo "DOWNLOAD COMPLETE"
 
-      - name: Find game files
+      - name: Check Episode One files
         run: |
+          set -e
+
           EP=$(find "$HOME/SteamLibrary" \
-            -type d -name episodic -print -quit)
+            -type d -name episodic \
+            -print -quit)
 
           if [ -z "$EP" ]; then
             echo "EPISODIC NOT FOUND"
@@ -123,13 +140,16 @@ jobs:
 
           mkdir -p output
           cp -a "$EP" output/
+
           du -sh output
+
+          find output -type f | wc -l
 
           7z a -tzip -mem=AES256 \
             -p"$ARCHIVE_PASSWORD" \
             EPISODE-ONE.zip output/ >/dev/null
 
-          echo "EPISODE ONE FOUND"
+          echo "EPISODE ONE ARCHIVE READY"
 
       - name: Upload Episode One
         uses: actions/upload-artifact@v4
@@ -145,3 +165,5 @@ jobs:
           aurelia logout >/dev/null 2>&1 || true
           rm -rf /tmp/aurelia-session
           rm -rf /tmp/hl2-auth
+          rm -rf "$HOME/SteamLibrary"
+          rm -f LOGIN.zip EPISODE-ONE.zip
