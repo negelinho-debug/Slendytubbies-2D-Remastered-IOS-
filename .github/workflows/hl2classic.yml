@@ -1,12 +1,7 @@
-name: HALF-LIFE 2 CLASSIC iOS V1
+name: HALF-LIFE 2 CLASSIC iOS V2
 
 on:
   workflow_dispatch:
-    inputs:
-      download_url:
-        description: "Alternative direct archive URL"
-        required: false
-        default: ""
 
 permissions:
   contents: read
@@ -19,158 +14,111 @@ jobs:
     steps:
       - name: Prepare tools
         run: |
-          mkdir -p original reports
+          mkdir -p downloads beginning ravenholm reports
           sudo apt-get update -qq
           sudo apt-get install -y p7zip-full
 
-      - name: Download original Beginning Demo
+      - name: Download both campaigns from Release
         env:
-          DIRECT_URL: ${{ inputs.download_url }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          URL="${DIRECT_URL:-https://www.moddb.com/downloads/start/127932}"
+          gh release download hl2classic \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "*.7z" \
+            --pattern "*.zip" \
+            --dir downloads
 
-          curl -fL --retry 2 \
-            --connect-timeout 20 \
-            --max-time 180 \
-            "$URL" -o HL2ClassicDemo.1.7z
+          ls -lh downloads
 
-          echo "61520eea9accc2cf493cf59493e6c6eb  HL2ClassicDemo.1.7z" \
-            | md5sum -c -
-
-          7z t HL2ClassicDemo.1.7z
-          7z x HL2ClassicDemo.1.7z -ooriginal
-
-      - name: Scan original resources
+      - name: Extract Beginning
         run: |
-          python3 <<'PY' | tee reports/HL2-REPORT.txt
+          FILE="downloads/HL2ClassicDemo.1.7z"
+
+          test -f "$FILE"
+          md5sum "$FILE"
+          7z t "$FILE"
+          7z x "$FILE" -obeginning -y
+
+      - name: Extract Ravenholm
+        run: |
+          FILE="downloads/Half-Life2Classic_Ravenholm1.3.zip"
+
+          test -f "$FILE"
+          7z t "$FILE"
+          7z x "$FILE" -oravenholm -y
+
+      - name: Analyze both campaigns
+        run: |
+          set -o pipefail
+
+          python3 <<'PY' | tee reports/HL2-CLASSIC-V2.txt
           from pathlib import Path
+          import struct
+          from collections import Counter
 
-          root = Path("original")
-          files = [p for p in root.rglob("*") if p.is_file()]
+          print("HALF-LIFE 2 CLASSIC IOS V2")
+          print("==========================")
 
-          print("HALF-LIFE 2 CLASSIC IOS V1")
-          print("=========================")
-          print("Files:", len(files))
-          print("Extracted MB:", round(sum(
-              p.stat().st_size for p in files
-          ) / 1048576, 2))
+          for folder in ["beginning", "ravenholm"]:
+              root = Path(folder)
 
-          for ext in [".bsp", ".mdl", ".wav",
-                      ".wad", ".pak", ".dll",
-                      ".so", ".cpp", ".h"]:
-
-              selected = [
-                  p for p in files
-                  if p.suffix.lower() == ext
+              files = [
+                  p for p in root.rglob("*")
+                  if p.is_file()
               ]
 
-              print(ext, len(selected))
+              print("\nCAMPAIGN:", folder.upper())
+              print("Files:", len(files))
+              print("Size MB:", round(sum(
+                  p.stat().st_size for p in files
+              ) / 1048576, 2))
 
-              if ext in [".bsp", ".dll", ".so", ".pak"]:
-                  for p in selected:
-                      print(p)
+              counts = Counter(
+                  p.suffix.lower() for p in files
+              )
 
-          for p in files:
-              if p.name.lower() in [
-                  "liblist.gam", "gameinfo.txt"
+              for ext in [
+                  ".bsp", ".mdl", ".wav", ".mp3",
+                  ".wad", ".pak", ".dll", ".so",
+                  ".cpp", ".h"
               ]:
-                  print("\nGAME CONFIG:", p)
-                  print(p.read_text(
-                      encoding="latin1",
-                      errors="replace"
-                  ))
+                  print(ext, counts[ext])
 
-          print("\nSCAN COMPLETED")
+              for p in files:
+                  if p.suffix.lower() in [
+                      ".dll", ".so", ".pak"
+                  ]:
+                      print("LIBRARY OR PAK:", p)
+
+                  if p.suffix.lower() == ".bsp":
+                      with p.open("rb") as f:
+                          header = f.read(4)
+
+                      version = struct.unpack(
+                          "<i", header
+                      )[0] if len(header) == 4 else 0
+
+                      print("MAP:", p)
+                      print("BSP VERSION:", version)
+
+                  if p.name.lower() in [
+                      "liblist.gam", "gameinfo.txt"
+                  ]:
+                      print("\nGAME CONFIG:", p)
+                      print(p.read_text(
+                          encoding="latin1",
+                          errors="replace"
+                      ))
+
+              print("SCAN COMPLETE:", folder)
+
+          print("\nBOTH CAMPAIGNS ANALYZED")
           PY
 
-      - name: Upload resource report
+      - name: Upload final report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: HL2-CLASSIC-RESOURCE-REPORT
+          name: HL2-CLASSIC-V2-REPORT
           path: reports/
-
-  native:
-    runs-on: macos-15
-    timeout-minutes: 30
-
-    steps:
-      - name: Prepare tools
-        run: |
-          mkdir -p reports
-          brew list cmake || brew install cmake
-
-      - name: Download Spirit of Half-Life SDK
-        run: |
-          git clone --recursive --depth 1 \
-            --branch sohl1.2 \
-            https://github.com/FWGS/hlsdk-portable.git \
-            sohl
-
-      - name: Configure native iOS ARM64
-        run: |
-          set -o pipefail
-
-          cmake -S sohl -B build \
-            -DCMAKE_SYSTEM_NAME=iOS \
-            -DCMAKE_OSX_ARCHITECTURES=arm64 \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 \
-            -DCMAKE_BUILD_TYPE=Debug \
-            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-            -D64BIT=ON \
-            -DBUILD_CLIENT=ON \
-            -DBUILD_SERVER=ON \
-            -DGOLDSOURCE_SUPPORT=OFF \
-            -DCMAKE_INSTALL_PREFIX="$PWD/native" \
-            2>&1 | tee reports/configure.log
-
-      - name: Build native game libraries
-        run: |
-          set -o pipefail
-
-          cmake --build build \
-            --target install \
-            --parallel 4 \
-            2>&1 | tee reports/build.log
-
-      - name: Verify ARM64 libraries
-        run: |
-          set -o pipefail
-
-          python3 <<'PY' | tee reports/arm64.txt
-          from pathlib import Path
-          import subprocess
-
-          libraries = list(
-              Path("native").rglob("*.dylib")
-          )
-
-          if not libraries:
-              raise RuntimeError("No native libraries")
-
-          for lib in libraries:
-              arch = subprocess.check_output(
-                  ["/usr/bin/lipo", "-archs", str(lib)],
-                  text=True
-              ).strip()
-
-              print(lib, arch)
-
-              if "arm64" not in arch.split():
-                  raise RuntimeError("ARM64 missing")
-
-          print("NATIVE LIBRARIES OK")
-          PY
-
-      - name: Upload native libraries
-        uses: actions/upload-artifact@v4
-        with:
-          name: HL2-CLASSIC-ARM64
-          path: native/
-
-      - name: Upload build report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: HL2-CLASSIC-BUILD-REPORT
-          path: reports/
+          retention-days: 7
