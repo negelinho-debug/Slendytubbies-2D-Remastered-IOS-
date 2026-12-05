@@ -1,5 +1,5 @@
 
-name: HALF-LIFE 2 EPISODE ONE iOS V3 STEAM AUTO
+name: EPISODE ONE V4 STEAMCMD TEST
 
 on:
   workflow_dispatch:
@@ -8,656 +8,68 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    runs-on: macos-15
-    timeout-minutes: 240
-
-    defaults:
-      run:
-        shell: bash
-
-    env:
-      P2_BUNDLE_ID: com.half.life.episodeone.ios
+  download:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
 
     steps:
-      - name: Download Source Recomp
-        uses: actions/checkout@v4
-        with:
-          repository: kanapitsas/source-recomp
-          ref: main
-          submodules: recursive
-          persist-credentials: false
-
-      - name: Prepare tools
+      - name: Install dependencies
         run: |
-          mkdir -p downloads original reports output
+          sudo apt-get update
+          sudo apt-get install -y lib32gcc-s1 lib32stdc++6 curl
 
-          brew list cmake || brew install cmake
-          brew list ninja || brew install ninja
-          brew list sevenzip || brew install sevenzip
-
-          xcodebuild -version
-          objdump --version
-
-          git rev-parse HEAD > reports/source-commit.txt
-
-      - name: Install DepotDownloader
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Install official SteamCMD
         run: |
-          case "$(uname -m)" in
-            arm64) ARCH=arm64 ;;
-            x86_64) ARCH=x64 ;;
-            *) echo 'Unsupported architecture'; exit 1 ;;
-          esac
+          mkdir -p "$HOME/steamcmd"
+          cd "$HOME/steamcmd"
 
-          DD_DIR="$RUNNER_TEMP/ep1-downloader"
+          curl -fL \
+            https://steamcdn-a.akamaihd.net/client/installer/steamcmd_linux.tar.gz \
+            -o steamcmd.tar.gz
 
-          mkdir -p "$DD_DIR"
+          tar -xzf steamcmd.tar.gz
 
-          gh release download DepotDownloader_3.4.0 \
-            --repo SteamRE/DepotDownloader \
-            --pattern "DepotDownloader-osx-$ARCH.zip" \
-            --pattern "DepotDownloader-macos-$ARCH.zip" \
-            --dir "$DD_DIR"
-
-          ZIP=$(find "$DD_DIR" -maxdepth 1 \
-            -name "*.zip" -print -quit)
-
-          test -n "$ZIP"
-
-          unzip -q "$ZIP" -d "$DD_DIR"
-
-          DD=$(find "$DD_DIR" -type f \
-            -name DepotDownloader -print -quit)
-
-          test -n "$DD"
-
-          chmod +x "$DD"
-
-          echo "DEPOT_DOWNLOADER=$DD" >> "$GITHUB_ENV"
-
-      - name: Download owned Half-Life 2 depots
-        timeout-minutes: 45
-        env:
-          STEAM_USER: ${{ secrets.STEAM_USER || secrets.STEAM_USERNAME || secrets.USER }}
-          STEAM_PASSWORD: ${{ secrets.STEAM_PASSWORD || secrets.PASSWORD }}
-          ARCHIVE_PASSWORD: ${{ secrets.EP1_ARCHIVE_PASSWORD }}
+      - name: Download Half-Life 2
         run: |
-          set +x
+          mkdir -p "$HOME/hl2"
 
-          if [ -z "$STEAM_USER" ] || \
-             [ -z "$STEAM_PASSWORD" ]; then
-            echo 'Steam secrets missing'
+          cd "$HOME/steamcmd"
+
+          ./steamcmd.sh \
+            +force_install_dir "$HOME/hl2" \
+            +login anonymous \
+            +app_update 220 validate \
+            +quit | tee "$HOME/download.log"
+
+      - name: Check Episode One files
+        run: |
+          ROOT="$HOME/hl2"
+
+          if [ ! -d "$ROOT/episodic" ]; then
+            echo "EPISODE ONE NOT DOWNLOADED"
             exit 1
           fi
 
-          if [ -z "$ARCHIVE_PASSWORD" ]; then
-            echo 'EP1_ARCHIVE_PASSWORD missing'
+          if [ ! -d "$ROOT/hl2" ]; then
+            echo "BASE RESOURCES MISSING"
             exit 1
           fi
 
-          unset ARCHIVE_PASSWORD
+          MAPS=$(find "$ROOT/episodic" \
+            -name "ep1_*.bsp" | wc -l)
 
-          ROOT="$GITHUB_WORKSPACE/original"
+          echo "EPISODE ONE MAPS: $MAPS"
 
-          SESSION=$(mktemp -d "$RUNNER_TEMP/ep1-session.XXXXXX")
+          du -sh "$ROOT"
 
-          trap 'rm -rf "$SESSION"' EXIT
+          test "$MAPS" -gt 0
 
-          mkdir -p "$ROOT/game"
-          mkdir -p "$ROOT/linux"
-          mkdir -p "$SESSION/home"
+          echo "EPISODE ONE RESOURCES READY"
 
-          export HOME="$SESSION/home"
-          export DOTNET_CLI_HOME="$HOME"
-
-          cd "$SESSION"
-
-          echo 'Steam login starting'
-
-          fetch_depot() {
-            local depot="$1" dest="$2"
-            shift 2
-
-            local log="$SESSION/depot-$depot.log"
-
-            mkdir -p "$dest"
-
-            echo "Downloading depot $depot..."
-
-            if ! "$DEPOT_DOWNLOADER" \
-              -app 220 \
-              -depot "$depot" \
-              -os linux \
-              -osarch 32 \
-              -language english \
-              -dir "$dest" \
-              -username "$STEAM_USER" \
-              -remember-password \
-              "$@" </dev/null >"$log" 2>&1; then
-
-              if grep -qiE \
-                'Steam Guard|two.factor|authenticator|AccountLogonDenied' \
-                "$log"; then
-
-                echo 'Steam authorization required'
-
-              elif grep -qiE \
-                'InvalidPassword|invalid password' "$log"; then
-
-                echo 'Steam login rejected'
-
-              elif grep -qiE \
-                'no license|access denied|not owned|no subscription' \
-                "$log"; then
-
-                echo 'Steam denied depot access'
-
-              else
-
-                echo "Depot $depot download failed"
-
-              fi
-
-              return 1
-            fi
-
-            echo "Depot $depot downloaded"
-          }
-
-          fetch_depot 221 "$SESSION/base" \
-            -password "$STEAM_PASSWORD"
-
-          unset STEAM_PASSWORD
-
-          test -f "$SESSION/base/hl2_complete/gameinfo.txt"
-
-          rsync -a --exclude='.DepotDownloader' \
-            "$SESSION/base/" "$ROOT/game/"
-
-          rm -rf "$SESSION/base"
-
-          fetch_depot 389 "$SESSION/ep1base"
-
-          rsync -a --exclude='.DepotDownloader' \
-            "$SESSION/ep1base/" "$ROOT/game/"
-
-          rm -rf "$SESSION/ep1base"
-
-          fetch_depot 380 "$SESSION/ep1"
-
-          rsync -a --exclude='.DepotDownloader' \
-            "$SESSION/ep1/" "$ROOT/game/"
-
-          rm -rf "$SESSION/ep1"
-
-          fetch_depot 224 "$SESSION/linux"
-
-          rsync -a --exclude='.DepotDownloader' \
-            "$SESSION/linux/" "$ROOT/linux/"
-
-          rm -rf "$SESSION/linux"
-
-          test -f "$ROOT/linux/hl2_linux"
-          test -d "$ROOT/game/episodic"
-
-          du -sh "$ROOT/game" "$ROOT/linux"
-
-          echo 'STEAM DOWNLOAD COMPLETE'
-
-      - name: Detect original game resources
-        run: |
-          python3 <<'PY'
-          from pathlib import Path
-          import os
-          import json
-
-          root = Path("original")
-
-          game = next((
-              p.parent.parent
-              for p in (root / "game").rglob("gameinfo.txt")
-              if p.parent.name == "hl2_complete"
-          ), None)
-
-          linux = next(
-              (root / "linux").rglob("hl2_linux"),
-              None
-          )
-
-          if game is None or linux is None:
-              raise SystemExit(
-                  "Missing game data or Linux depot"
-              )
-
-          game = game.resolve()
-          linux = linux.parent.resolve()
-
-          required = [
-              game / "hl2",
-              game / "platform",
-              game / "episodic",
-              game / "hl2_complete/gameinfo.txt",
-              linux / "bin/engine.so",
-              linux / "hl2_complete/bin/server.so",
-              linux / "hl2_complete/bin/client.so"
-          ]
-
-          for path in required:
-              if not path.exists():
-                  raise RuntimeError(f"MISSING: {path}")
-
-              print("OK:", path.name)
-
-          maps = list(
-              (game / "episodic").rglob("ep1_*.bsp")
-          )
-
-          if not maps:
-              raise RuntimeError(
-                  "Episode One maps missing"
-              )
-
-          print("EPISODE ONE MAPS:", len(maps))
-
-          with open(os.environ["GITHUB_ENV"], "a") as f:
-              f.write(f"GAME_ROOT={game}\n")
-              f.write(f"LINUX_ROOT={linux}\n")
-
-          config = {
-              "game": "hl2",
-              "games": {
-                  "hl2": {
-                      "game_root": str(game),
-                      "linux_root": str(linux),
-                      "steam_appid": 220,
-                      "depot_id": 224,
-                      "ios_bundle_id":
-                          "com.half.life.episodeone.ios",
-                      "language": "english"
-                  }
-              }
-          }
-
-          Path("config/local.json").write_text(
-              json.dumps(config, indent=2)
-          )
-
-          print("GAME RESOURCES READY")
-          PY
-
-      - name: Prepare Linux game modules
-        run: |
-          python3 tools/gameprep.py \
-            --game hl2 \
-            > reports/gameprep.log 2>&1
-
-          test -f build/hl2/prep/layout.json
-
-      - name: Build native iOS dependencies
-        run: |
-          P2_IOS_DEPS="$PWD/deps/ios-deps" \
-            bash ios/deps/build.sh device \
-            > reports/ios-deps.log 2>&1
-
-      - name: Build optional Metal renderer
-        run: |
-          if (
-            rustup update stable &&
-            rustup target add aarch64-apple-ios &&
-            git clone \
-              https://github.com/kanapitsas/mtld3d.git \
-              metal-source &&
-            git -C metal-source checkout \
-              101f37d3d45c760e95e20176f758b9d309c23885 &&
-            make -C metal-source \
-              native-ios PROFILE=production
-          ) > reports/metal.log 2>&1; then
-
-            METAL=$(find metal-source \
-              -name libd3d9metal.a \
-              -path '*aarch64-apple-ios*' \
-              -print -quit)
-
-            if [ -n "$METAL" ]; then
-              echo "METAL_LIB=$PWD/$METAL" \
-                >> "$GITHUB_ENV"
-            fi
-
-            echo 'Metal build completed'
-
-          else
-
-            echo 'Metal unavailable - OpenGL fallback'
-
-          fi
-
-      - name: Configure offline standalone iOS
-        run: |
-          python3 <<'PY'
-          from pathlib import Path
-
-          path = Path("ios/main_ios.c")
-          source = path.read_text()
-
-          old = (
-              "else if (stat(path, &st) || "
-              "!S_ISDIR(st.st_mode)) continue;"
-          )
-
-          new = """
-              else if (stat(path, &st) ||
-                       !S_ISDIR(st.st_mode)) {
-
-                  snprintf(path, sizeof(path),
-                           "%s/%s", bundle,
-                           defaults[d].folder);
-
-                  if (stat(path, &st) ||
-                      !S_ISDIR(st.st_mode))
-                      continue;
-              }
-          """
-
-          if old not in source:
-              raise RuntimeError(
-                  "Upstream startup code changed"
-              )
-
-          source = source.replace(old, new, 1)
-
-          entry = "int main(int argc, char **argv) {"
-
-          if entry not in source:
-              raise RuntimeError(
-                  "Upstream entry point changed"
-              )
-
-          source = source.replace(
-              entry,
-              entry + """
-                  setenv("P2_LOG_FILE",
-                         "Documents/game.log", 0);
-
-                  setenv("P2_IOS_RENDER_SCALE",
-                         "1", 0);
-
-                  setenv("P2_IOS_MAX_FPS",
-                         "60", 0);
-              """,
-              1
-          )
-
-          path.write_text(source)
-
-          path = Path("tools/build_ios.py")
-          source = path.read_text()
-
-          old = (
-              "subprocess.run([sys.executable, "
-              "str(ROOT / 'ios/signing/sign.py'), "
-              "str(app)], check=True)"
-          )
-
-          if old not in source:
-              raise RuntimeError(
-                  "Upstream signing code changed"
-              )
-
-          source = source.replace(
-              old,
-              "print('Unsigned device build')",
-              1
-          )
-
-          path.write_text(source)
-
-          print("OFFLINE IPA PATCH READY")
-          PY
-
-      - name: Recompile Source engine to ARM64
-        run: |
-          ARGS=()
-
-          if [ -n "${METAL_LIB:-}" ]; then
-            ARGS+=(--d3d9metal "$METAL_LIB")
-          fi
-
-          python3 tools/build_ios.py \
-            --game hl2 \
-            --target device \
-            --release \
-            --jobs 3 \
-            --deps "$PWD/deps/ios-deps/device" \
-            "${ARGS[@]}" \
-            > reports/source-ios-build.log 2>&1
-
-      - name: Bundle Episode One resources
-        run: |
-          APP=build/hl2/ios/device/HalfLife2.app
-
-          test -d "$APP"
-
-          mkdir -p package/Payload
-
-          mv "$APP" \
-            package/Payload/EpisodeOne.app
-
-          APP="$PWD/package/Payload/EpisodeOne.app"
-
-          mkdir -p "$APP/game"
-          mkdir -p "$APP/linux"
-          mkdir -p "$APP/prep"
-
-          for folder in bin platform hl2 episodic hl2_complete ep2 lostcoast; do
-
-            if [ -d "$GAME_ROOT/$folder" ]; then
-
-              rsync -a "$GAME_ROOT/$folder" \
-                "$APP/game/"
-
-            fi
-
-          done
-
-          rsync -a "$LINUX_ROOT/" \
-            "$APP/linux/"
-
-          rsync -a build/hl2/prep/ \
-            "$APP/prep/"
-
-      - name: Remove unrelated campaign maps
-        run: |
-          python3 <<'PY'
-          from pathlib import Path
-
-          root = Path(
-              "package/Payload/EpisodeOne.app/game"
-          )
-
-          removed = 0
-
-          for folder in [
-              "hl2",
-              "ep2",
-              "lostcoast",
-              "hl2_complete"
-          ]:
-
-              maps = root / folder / "maps"
-
-              for path in maps.glob("*.bsp"):
-
-                  if path.stem.lower().startswith((
-                      "d1_", "d2_", "d3_", "ep2_"
-                  )):
-
-                      removed += path.stat().st_size
-
-                      print("Removing:", path.name)
-
-                      path.unlink()
-
-          maps = list(
-              (root / "episodic").rglob("ep1_*.bsp")
-          )
-
-          if not maps:
-              raise RuntimeError(
-                  "Episode One maps missing"
-              )
-
-          print("REMOVED MB:", removed // 1048576)
-
-          print("EPISODE ONE MAPS:", len(maps))
-
-          print("SHARED VPK ARCHIVES PRESERVED")
-          PY
-
-      - name: Configure Episode One app
-        run: |
-          python3 <<'PY'
-          from pathlib import Path
-          import plistlib
-          import subprocess
-
-          app = Path(
-              "package/Payload/EpisodeOne.app"
-          )
-
-          plist = app / "Info.plist"
-
-          info = plistlib.loads(
-              plist.read_bytes()
-          )
-
-          info.update(
-              CFBundleIdentifier=
-                  "com.half.life.episodeone.ios",
-
-              CFBundleDisplayName=
-                  "HL2 Episode One",
-
-              CFBundleName="Episode One",
-
-              CFBundleShortVersionString="1.0.3",
-
-              CFBundleVersion="3",
-
-              UIFileSharingEnabled=True,
-
-              LSSupportsOpeningDocumentsInPlace=True
-          )
-
-          plist.write_bytes(
-              plistlib.dumps(info)
-          )
-
-          args = [
-              "--",
-              "-game",
-              "hl2_complete",
-              "-gamepadui",
-              "-novid",
-              "-fullscreen",
-              "-language",
-              "english"
-          ]
-
-          (app / "launch.args").write_text(
-              "\n".join(args) + "\n"
-          )
-
-          exe = app / info["CFBundleExecutable"]
-
-          exe.chmod(0o755)
-
-          subprocess.run([
-              "/usr/bin/lipo",
-              "-verify_arch",
-              "arm64",
-              str(exe)
-          ], check=True)
-
-          subprocess.run([
-              "xcrun",
-              "vtool",
-              "-show-build",
-              str(exe)
-          ], check=True)
-
-          assert (
-              app / "prep/layout.json"
-          ).is_file()
-
-          print("ARM64 IOS VERIFIED")
-          PY
-
-      - name: Create standalone IPA
-        run: |
-          cd package
-
-          zip -qry -1 \
-            ../output/HL2-Episode-One-iOS-V3.ipa \
-            Payload
-
-          cd ..
-
-          unzip -tq \
-            output/HL2-Episode-One-iOS-V3.ipa
-
-      - name: Encrypt personal IPA
-        env:
-          ARCHIVE_PASSWORD: ${{ secrets.EP1_ARCHIVE_PASSWORD }}
-        run: |
-          test -n "$ARCHIVE_PASSWORD"
-
-          cd output
-
-          7zz a -t7z -mhe=on -mx=0 \
-            -p"$ARCHIVE_PASSWORD" \
-            EpisodeOne-iOS-V3.7z \
-            HL2-Episode-One-iOS-V3.ipa \
-            >/dev/null
-
-          7zz t -p"$ARCHIVE_PASSWORD" \
-            EpisodeOne-iOS-V3.7z \
-            >/dev/null
-
-          rm HL2-Episode-One-iOS-V3.ipa
-
-      - name: Upload encrypted IPA
-        uses: actions/upload-artifact@v4
-        with:
-          name: HL2-EPISODE-ONE-iOS-V3
-          path: output/EpisodeOne-iOS-V3.7z
-          compression-level: 0
-          retention-days: 2
-
-      - name: Encrypt diagnostic reports
-        if: always()
-        env:
-          ARCHIVE_PASSWORD: ${{ secrets.EP1_ARCHIVE_PASSWORD }}
-        run: |
-          if [ -n "$ARCHIVE_PASSWORD" ] && \
-            [ -d reports ] && \
-            command -v 7zz >/dev/null; then
-
-            mkdir -p output
-
-            7zz a -t7z -mhe=on \
-              -p"$ARCHIVE_PASSWORD" \
-              output/diagnostics.7z reports \
-              >/dev/null
-
-          fi
-
-      - name: Upload encrypted diagnostics
+      - name: Upload diagnostic log
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: EPISODE-ONE-V3-REPORT
-          path: output/diagnostics.7z
+          name: STEAMCMD-V4-REPORT
+          path: ~/download.log
           if-no-files-found: ignore
-          retention-days: 7
