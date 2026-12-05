@@ -1,5 +1,5 @@
 
-name: HALF-LIFE 2 EPISODE ONE iOS V1 LITE
+name: HALF-LIFE 2 EPISODE ONE iOS V2
 
 on:
   workflow_dispatch:
@@ -20,15 +20,6 @@ jobs:
       P2_BUNDLE_ID: com.half.life.episodeone.ios
 
     steps:
-      - name: Check private repository
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          PRIVATE=$(gh repo view "$GITHUB_REPOSITORY" \
-            --json isPrivate --jq .isPrivate)
-
-          test "$PRIVATE" = "true"
-
       - name: Download Source Recomp
         uses: actions/checkout@v4
         with:
@@ -36,164 +27,143 @@ jobs:
           ref: main
           submodules: recursive
 
-      - name: Prepare build tools
+      - name: Prepare tools
         run: |
-          mkdir -p downloads original/game
-          mkdir -p original/linux reports output
+          mkdir -p downloads original reports output
 
           brew list cmake || brew install cmake
           brew list ninja || brew install ninja
+          brew list sevenzip || brew install sevenzip
 
           xcodebuild -version
-          python3 --version
           objdump --version
 
           git rev-parse HEAD > reports/source-commit.txt
 
-          df -h
-
-      - name: Download owned game resources
+      - name: Download encrypted owned game resources
         env:
           GH_TOKEN: ${{ github.token }}
+          ARCHIVE_PASSWORD: ${{ secrets.EP1_ARCHIVE_PASSWORD }}
         run: |
+          if [ -z "$ARCHIVE_PASSWORD" ]; then
+            echo 'Set the EP1_ARCHIVE_PASSWORD Actions secret first.'
+            exit 1
+          fi
+
           gh release download episodeone \
             --repo "$GITHUB_REPOSITORY" \
-            --pattern "game-*.zip" \
-            --pattern "linux-*.zip" \
+            --pattern 'episodeone.7z*' \
             --dir downloads
 
-          ls -lh downloads
+          ARCHIVE=downloads/episodeone.7z
 
-      - name: Extract original resources
-        run: |
-          set -e
+          if [ -f downloads/episodeone.7z.001 ]; then
+            ARCHIVE=downloads/episodeone.7z.001
+          fi
 
-          for archive in downloads/game-*.zip; do
-            test -f "$archive"
-            unzip -oq "$archive" -d original/game
-          done
+          test -f "$ARCHIVE"
 
-          for archive in downloads/linux-*.zip; do
-            test -f "$archive"
-            unzip -oq "$archive" -d original/linux
-          done
+          7zz t -p"$ARCHIVE_PASSWORD" "$ARCHIVE" >/dev/null
+
+          7zz x -y -p"$ARCHIVE_PASSWORD" \
+            "$ARCHIVE" -ooriginal >/dev/null
 
           rm -rf downloads
 
-      - name: Detect original Source directories
+      - name: Detect game and Linux depot
         run: |
           python3 <<'PY'
           from pathlib import Path
-          import os
+          import os, json
 
-          game = next(
-              (
-                  p.parent.parent
-                  for p in Path("original/game").rglob("gameinfo.txt")
-                  if p.parent.name == "hl2_complete"
-              ),
-              None
-          )
+          root = Path('original')
+
+          game = next((
+              p.parent.parent
+              for p in root.rglob('gameinfo.txt')
+              if p.parent.name == 'hl2_complete'
+          ), None)
 
           linux = next(
-              Path("original/linux").rglob("hl2_linux"),
-              None
+              root.rglob('hl2_linux'), None
           )
 
-          if game is None:
-              raise RuntimeError(
-                  "Anniversary HL2 game files missing"
+          if game is None or linux is None:
+              raise SystemExit(
+                  'Missing anniversary game data or Linux depot 224'
               )
 
-          if linux is None:
-              raise RuntimeError(
-                  "Linux depot 224 missing"
-              )
-
-          game = game.resolve()
-          linux = linux.parent.resolve()
-
-          required = [
-              game / "hl2",
-              game / "platform",
-              game / "episodic",
-              game / "hl2_complete/gameinfo.txt",
-              linux / "bin/engine.so",
-              linux / "hl2_complete/bin/server.so",
-              linux / "hl2_complete/bin/client.so"
-          ]
-
-          for path in required:
-              if not path.exists():
-                  raise RuntimeError(f"MISSING: {path}")
-
-              print("OK:", path)
-
-          maps = list(
-              (game / "episodic").rglob("ep1_*.bsp")
+          game, linux = (
+              game.resolve(),
+              linux.parent.resolve()
           )
 
-          if not maps:
-              raise RuntimeError(
-                  "Episode One loose campaign maps not found"
+          for p in [
+              game/'hl2',
+              game/'platform',
+              game/'episodic',
+              game/'hl2_complete/gameinfo.txt',
+              linux/'bin/engine.so',
+              linux/'hl2_complete/bin/server.so',
+              linux/'hl2_complete/bin/client.so'
+          ]:
+              if not p.exists():
+                  raise SystemExit(
+                      f'Missing required input: {p.name}'
+                  )
+
+          if not list(
+              (game/'episodic').rglob('ep1_*.bsp')
+          ):
+              raise SystemExit(
+                  'No loose Episode One BSP maps found'
               )
 
-          print("EPISODE ONE MAPS:", len(maps))
-
-          with open(os.environ["GITHUB_ENV"], "a") as f:
-              f.write(f"GAME_ROOT={game}\n")
-              f.write(f"LINUX_ROOT={linux}\n")
-          PY
-
-      - name: Configure original Source Recomp
-        run: |
-          python3 <<'PY'
-          from pathlib import Path
-          import os
-          import json
+          with open(os.environ['GITHUB_ENV'], 'a') as f:
+              f.write(
+                  f'GAME_ROOT={game}\nLINUX_ROOT={linux}\n'
+              )
 
           config = {
-              "game": "hl2",
-              "games": {
-                  "hl2": {
-                      "game_root": os.environ["GAME_ROOT"],
-                      "linux_root": os.environ["LINUX_ROOT"],
-                      "steam_appid": 220,
-                      "depot_id": 224,
-                      "ios_bundle_id":
-                          "com.half.life.episodeone.ios",
-                      "language": "english"
+              'game': 'hl2',
+              'games': {
+                  'hl2': {
+                      'game_root': str(game),
+                      'linux_root': str(linux),
+                      'steam_appid': 220,
+                      'depot_id': 224,
+                      'ios_bundle_id':
+                          'com.half.life.episodeone.ios',
+                      'language': 'english'
                   }
               }
           }
 
-          Path("config/local.json").write_text(
+          Path('config/local.json').write_text(
               json.dumps(config, indent=2)
           )
+
+          print('Game inputs detected')
           PY
 
-      - name: Prepare Linux game modules
+      - name: Prepare Linux modules
         run: |
           set -o pipefail
 
           python3 tools/gameprep.py \
             --game hl2 \
-            2>&1 | tee reports/gameprep.log
+            > reports/gameprep.log 2>&1
 
           test -f build/hl2/prep/layout.json
 
-      - name: Build native iOS dependencies
+      - name: Build iOS dependencies
         run: |
-          set -o pipefail
-
           P2_IOS_DEPS="$PWD/deps/ios-deps" \
             bash ios/deps/build.sh device \
-            2>&1 | tee reports/ios-deps.log
+            > reports/ios-deps.log 2>&1
 
       - name: Build optional Metal renderer
         run: |
-          set -o pipefail
-
           if (
             rustup update stable &&
             rustup target add aarch64-apple-ios &&
@@ -207,100 +177,81 @@ jobs:
           ) > reports/metal.log 2>&1; then
 
             METAL=$(find metal-source \
-              -name libd3d9metal.a | \
-              grep aarch64-apple-ios | head -n 1)
+              -name libd3d9metal.a \
+              -path '*aarch64-apple-ios*' \
+              -print -quit)
 
             if [ -n "$METAL" ]; then
               echo "METAL_LIB=$PWD/$METAL" \
                 >> "$GITHUB_ENV"
             fi
 
-            echo "Metal build completed"
-
           else
-            echo "Metal unavailable - OpenGL fallback"
+            echo 'Metal build unavailable; using OpenGL fallback'
           fi
 
-      - name: Add offline bundled data support
+      - name: Configure standalone bundled data and unsigned build
         run: |
           python3 <<'PY'
           from pathlib import Path
 
-          path = Path("ios/main_ios.c")
+          path = Path('ios/main_ios.c')
           source = path.read_text()
 
-          old = (
-              "else if (stat(path, &st) || "
-              "!S_ISDIR(st.st_mode)) continue;"
-          )
+          old = 'else if (stat(path, &st) || !S_ISDIR(st.st_mode)) continue;'
 
-          new = """
-              else if (stat(path, &st) ||
-                       !S_ISDIR(st.st_mode)) {
-                  snprintf(path, sizeof(path),
-                           "%s/%s", bundle,
-                           defaults[d].folder);
-
-                  if (stat(path, &st) ||
-                      !S_ISDIR(st.st_mode))
-                      continue;
-              }
-          """
+          new = '''else if (stat(path, &st) || !S_ISDIR(st.st_mode)) {
+                  snprintf(path, sizeof(path), "%s/%s", bundle, defaults[d].folder);
+                  if (stat(path, &st) || !S_ISDIR(st.st_mode)) continue;
+              }'''
 
           if old not in source:
-              raise RuntimeError(
-                  "Upstream startup code changed"
+              raise SystemExit(
+                  'Upstream startup code changed'
               )
 
           source = source.replace(old, new, 1)
 
+          entry = 'int main(int argc, char **argv) {'
+
+          if entry not in source:
+              raise SystemExit(
+                  'Upstream entry point changed'
+              )
+
           source = source.replace(
-              "int main(int argc, char **argv) {",
-              """int main(int argc, char **argv) {
-                  setenv("P2_LOG_FILE",
-                         "Documents/game.log", 0);
-                  setenv("P2_IOS_RENDER_SCALE", "1", 0);
-                  setenv("P2_IOS_MAX_FPS", "60", 0);
-              """,
+              entry,
+              entry + '''
+              setenv("P2_LOG_FILE", "Documents/game.log", 0);
+              setenv("P2_IOS_RENDER_SCALE", "1", 0);
+              setenv("P2_IOS_MAX_FPS", "60", 0);
+          ''',
               1
           )
 
           path.write_text(source)
 
-          print("BUNDLED OFFLINE DATA PATCH OK")
-          PY
-
-      - name: Configure unsigned IPA build
-        run: |
-          python3 <<'PY'
-          from pathlib import Path
-
-          path = Path("tools/build_ios.py")
+          path = Path('tools/build_ios.py')
           source = path.read_text()
 
-          old = (
-              "subprocess.run([sys.executable, "
-              "str(ROOT / 'ios/signing/sign.py'), "
-              "str(app)], check=True)"
-          )
-
-          new = (
-              "print('Unsigned device build: "
-              "sign IPA before installation')"
-          )
+          old = "subprocess.run([sys.executable, str(ROOT / 'ios/signing/sign.py'), str(app)], check=True)"
 
           if old not in source:
-              raise RuntimeError(
-                  "Upstream signing code changed"
+              raise SystemExit(
+                  'Upstream signing code changed'
               )
 
-          path.write_text(source.replace(old, new, 1))
+          path.write_text(
+              source.replace(
+                  old,
+                  "print('Unsigned device build')",
+                  1
+              )
+          )
           PY
 
-      - name: Recompile Source to native ARM64
+      - name: Recompile Source to ARM64
         run: |
-          set -o pipefail
-
           ARGS=()
 
           if [ -n "${METAL_LIB:-}" ]; then
@@ -314,18 +265,17 @@ jobs:
             --jobs 3 \
             --deps "$PWD/deps/ios-deps/device" \
             "${ARGS[@]}" \
-            2>&1 | tee reports/source-ios-build.log
+            > reports/source-ios-build.log 2>&1
 
-      - name: Prepare Episode One Lite package
+      - name: Bundle Episode One and shared resources
         run: |
-          APP="build/hl2/ios/device/HalfLife2.app"
+          APP=build/hl2/ios/device/HalfLife2.app
 
           test -d "$APP"
 
           mkdir -p package/Payload
 
-          mv "$APP" \
-            package/Payload/EpisodeOne.app
+          mv "$APP" package/Payload/EpisodeOne.app
 
           APP="$PWD/package/Payload/EpisodeOne.app"
 
@@ -333,17 +283,7 @@ jobs:
           mkdir -p "$APP/linux"
           mkdir -p "$APP/prep"
 
-          for folder in bin platform hl2 episodic hl2_complete; do
-            if [ -d "$GAME_ROOT/$folder" ]; then
-              rsync -a "$GAME_ROOT/$folder" \
-                "$APP/game/"
-            fi
-          done
-
-          # Keep other expansion resources if present
-          # because the unified engine may mount them.
-
-          for folder in ep2 lostcoast; do
+          for folder in bin platform hl2 episodic hl2_complete ep2 lostcoast; do
             if [ -d "$GAME_ROOT/$folder" ]; then
               rsync -a "$GAME_ROOT/$folder" \
                 "$APP/game/"
@@ -354,171 +294,166 @@ jobs:
 
           rsync -a build/hl2/prep/ "$APP/prep/"
 
-      - name: Remove unnecessary campaign maps
-        run: |
-          python3 <<'PY' | tee reports/lite-resources.txt
-          from pathlib import Path
-
-          app = Path(
-              "package/Payload/EpisodeOne.app"
-          )
-
-          root = app / "game"
-
-          def size(folder):
-              return sum(
-                  p.stat().st_size
-                  for p in folder.rglob("*")
-                  if p.is_file()
-              )
-
-          before = size(root)
-          removed = 0
-
-          for folder in [
-              "hl2", "ep2",
-              "lostcoast", "hl2_complete"
-          ]:
-
-              maps = root / folder / "maps"
-
-              if not maps.exists():
-                  continue
-
-              for path in maps.glob("*.bsp"):
-
-                  name = path.stem.lower()
-
-                  if name.startswith((
-                      "d1_", "d2_", "d3_", "ep2_"
-                  )):
-
-                      removed += path.stat().st_size
-
-                      print("REMOVE:", path.name)
-
-                      path.unlink()
-
-          print("REMOVED MB:", removed // 1048576)
-
-          episode = root / "episodic"
-
-          maps = list(episode.rglob("ep1_*.bsp"))
-
-          if not maps:
-              raise RuntimeError("Episode One maps lost")
-
-          print("EPISODE ONE MAPS:", len(maps))
-
-          print("BEFORE MB:", before // 1048576)
-
-          print("AFTER MB:", size(root) // 1048576)
-
-          print("ALL SHARED VPK FILES PRESERVED")
-          PY
-
-      - name: Configure Episode One app
+      - name: Remove unrelated loose campaign maps
         run: |
           python3 <<'PY'
           from pathlib import Path
-          import plistlib
+
+          root = Path(
+              'package/Payload/EpisodeOne.app/game'
+          )
+
+          removed = 0
+
+          for folder in [
+              'hl2',
+              'ep2',
+              'lostcoast',
+              'hl2_complete'
+          ]:
+
+              for p in (root/folder/'maps').glob('*.bsp'):
+
+                  if p.stem.lower().startswith((
+                      'd1_', 'd2_', 'd3_', 'ep2_'
+                  )):
+
+                      removed += p.stat().st_size
+                      p.unlink()
+
+          if not list(
+              (root/'episodic').rglob('ep1_*.bsp')
+          ):
+              raise SystemExit(
+                  'Episode One maps missing'
+              )
+
+          print('Removed loose map bytes:', removed)
+
+          print('Shared VPK archives retained')
+          PY
+
+      - name: Configure and verify iOS app
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+          import plistlib, subprocess
 
           app = Path(
-              "package/Payload/EpisodeOne.app"
+              'package/Payload/EpisodeOne.app'
           )
 
-          plist = app / "Info.plist"
+          plist = app/'Info.plist'
 
-          with plist.open("rb") as f:
-              info = plistlib.load(f)
+          info = plistlib.loads(plist.read_bytes())
 
-          info["CFBundleIdentifier"] = \
-              "com.half.life.episodeone.ios"
+          info.update(
+              CFBundleIdentifier='com.half.life.episodeone.ios',
+              CFBundleDisplayName='HL2 Episode One',
+              CFBundleName='Episode One',
+              CFBundleShortVersionString='1.0.2',
+              CFBundleVersion='2',
+              UIFileSharingEnabled=True,
+              LSSupportsOpeningDocumentsInPlace=True
+          )
 
-          info["CFBundleDisplayName"] = \
-              "HL2 Episode One"
-
-          info["CFBundleName"] = \
-              "Episode One"
-
-          info["CFBundleShortVersionString"] = "1.0"
-
-          info["CFBundleVersion"] = "1"
-
-          info["UIFileSharingEnabled"] = True
-
-          info["LSSupportsOpeningDocumentsInPlace"] = True
-
-          with plist.open("wb") as f:
-              plistlib.dump(info, f)
+          plist.write_bytes(plistlib.dumps(info))
 
           args = [
-              "--",
-              "-game",
-              "hl2_complete",
-              "-gamepadui",
-              "-novid",
-              "-fullscreen",
-              "-language",
-              "english"
+              '--',
+              '-game',
+              'hl2_complete',
+              '-gamepadui',
+              '-novid',
+              '-fullscreen',
+              '-language',
+              'english'
           ]
 
-          (app / "launch.args").write_text(
-              "\n".join(args) + "\n"
+          (app/'launch.args').write_text(
+              '\n'.join(args)+'\n'
           )
 
-          exe = app / info["CFBundleExecutable"]
+          exe = app/info['CFBundleExecutable']
 
           exe.chmod(0o755)
 
-          print("EPISODE ONE APP READY")
+          subprocess.run([
+              '/usr/bin/lipo',
+              '-verify_arch',
+              'arm64',
+              str(exe)
+          ], check=True)
+
+          subprocess.run([
+              'xcrun',
+              'vtool',
+              '-show-build',
+              str(exe)
+          ], check=True)
+
+          assert (app/'prep/layout.json').is_file()
           PY
 
-      - name: Verify native iOS executable
-        run: |
-          APP="package/Payload/EpisodeOne.app"
-
-          EXE=$(/usr/libexec/PlistBuddy \
-            -c "Print CFBundleExecutable" \
-            "$APP/Info.plist")
-
-          /usr/bin/lipo -archs "$APP/$EXE" \
-            | tee reports/architecture.txt
-
-          /usr/bin/lipo -verify_arch arm64 "$APP/$EXE"
-
-          xcrun vtool -show-build "$APP/$EXE"
-
-          test -f "$APP/prep/layout.json"
-
-          du -sh "$APP/"*
-
-      - name: Create offline IPA
+      - name: Create IPA
         run: |
           cd package
 
           zip -qry -1 \
-            ../output/HL2-Episode-One-iOS-V1.ipa \
+            ../output/HL2-Episode-One-iOS-V2.ipa \
             Payload
 
           cd ..
 
-          unzip -tq output/HL2-Episode-One-iOS-V1.ipa
+          unzip -tq output/HL2-Episode-One-iOS-V2.ipa
 
-          ls -lh output/
+      - name: Encrypt IPA before public artifact upload
+        env:
+          ARCHIVE_PASSWORD: ${{ secrets.EP1_ARCHIVE_PASSWORD }}
+        run: |
+          test -n "$ARCHIVE_PASSWORD"
 
-      - name: Upload private IPA artifact
+          cd output
+
+          7zz a -t7z -mhe=on -mx=0 \
+            -p"$ARCHIVE_PASSWORD" \
+            EpisodeOne-iOS-V2.7z \
+            HL2-Episode-One-iOS-V2.ipa >/dev/null
+
+          7zz t -p"$ARCHIVE_PASSWORD" \
+            EpisodeOne-iOS-V2.7z >/dev/null
+
+          rm HL2-Episode-One-iOS-V2.ipa
+
+      - name: Upload encrypted IPA
         uses: actions/upload-artifact@v4
         with:
-          name: HL2-EPISODE-ONE-iOS-V1
-          path: output/*.ipa
+          name: HL2-EPISODE-ONE-iOS-V2
+          path: output/EpisodeOne-iOS-V2.7z
           compression-level: 0
           retention-days: 2
 
-      - name: Upload diagnostic reports
+      - name: Encrypt diagnostic reports
+        if: always()
+        env:
+          ARCHIVE_PASSWORD: ${{ secrets.EP1_ARCHIVE_PASSWORD }}
+        run: |
+          if [ -n "$ARCHIVE_PASSWORD" ] && \
+            [ -d reports ] && \
+            command -v 7zz >/dev/null; then
+
+            mkdir -p output
+
+            7zz a -t7z -mhe=on \
+              -p"$ARCHIVE_PASSWORD" \
+              output/diagnostics.7z reports >/dev/null
+          fi
+
+      - name: Upload encrypted diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: EPISODE-ONE-V1-REPORT
-          path: reports/
+          name: EPISODE-ONE-V2-REPORT
+          path: output/diagnostics.7z
+          if-no-files-found: ignore
           retention-days: 7
