@@ -1,5 +1,5 @@
 
-name: EPISODE ONE V4 STEAMCMD TEST
+name: EPISODE ONE V4.1 ONLY
 
 on:
   workflow_dispatch:
@@ -10,15 +10,16 @@ permissions:
 jobs:
   download:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 30
 
     steps:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y lib32gcc-s1 lib32stdc++6 curl
+          sudo apt-get install -y \
+            lib32gcc-s1 lib32stdc++6 curl
 
-      - name: Install official SteamCMD
+      - name: Install SteamCMD
         run: |
           mkdir -p "$HOME/steamcmd"
           cd "$HOME/steamcmd"
@@ -29,47 +30,59 @@ jobs:
 
           tar -xzf steamcmd.tar.gz
 
-      - name: Download Half-Life 2
+      - name: Download Episode One depot
         run: |
-          mkdir -p "$HOME/hl2"
+          set -o pipefail
 
           cd "$HOME/steamcmd"
 
           ./steamcmd.sh \
-            +force_install_dir "$HOME/hl2" \
             +login anonymous \
-            +app_update 220 validate \
-            +quit | tee "$HOME/download.log"
+            +download_depot 380 389 \
+            +quit 2>&1 | tee "$HOME/download.log"
 
-      - name: Check Episode One files
+      - name: Check download result
         run: |
-          ROOT="$HOME/hl2"
+          LOG="$HOME/download.log"
 
-          if [ ! -d "$ROOT/episodic" ]; then
-            echo "EPISODE ONE NOT DOWNLOADED"
+          if grep -qiE \
+            'No subscription|Access Denied|Missing license|Failed to download|Depot download failed' \
+            "$LOG"; then
+
+            echo "STEAM ACCESS DENIED"
+            echo "Anonymous download unavailable"
             exit 1
           fi
 
-          if [ ! -d "$ROOT/hl2" ]; then
-            echo "BASE RESOURCES MISSING"
+          ROOT=$(find "$HOME" \
+            -type d -name depot_389 \
+            -print -quit)
+
+          if [ -z "$ROOT" ]; then
+            echo "EPISODE ONE DEPOT NOT FOUND"
             exit 1
           fi
-
-          MAPS=$(find "$ROOT/episodic" \
-            -name "ep1_*.bsp" | wc -l)
-
-          echo "EPISODE ONE MAPS: $MAPS"
 
           du -sh "$ROOT"
 
+          echo "Checking game files..."
+
+          MAPS=$(find "$ROOT" \
+            -type f -name "ep1_*.bsp" | wc -l)
+
+          echo "Episode One maps: $MAPS"
+
+          find "$ROOT" -type f | head -40
+
           test "$MAPS" -gt 0
 
-          echo "EPISODE ONE RESOURCES READY"
+          echo "EPISODE ONE DATA READY"
 
-      - name: Upload diagnostic log
+      - name: Upload report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: STEAMCMD-V4-REPORT
+          name: EPISODE-ONE-V41-REPORT
           path: ~/download.log
           if-no-files-found: ignore
+          retention-days: 3
