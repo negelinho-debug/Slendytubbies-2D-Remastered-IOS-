@@ -1,4 +1,5 @@
-name: HALF-LIFE 2 CLASSIC iOS V2
+
+name: HALF-LIFE 2 CLASSIC iOS V3
 
 on:
   workflow_dispatch:
@@ -7,118 +8,749 @@ permissions:
   contents: read
 
 jobs:
-  scan:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+  build:
+    runs-on: macos-15
+    timeout-minutes: 180
+
+    defaults:
+      run:
+        shell: bash
 
     steps:
+      - name: Download Xash3D engine
+        uses: actions/checkout@v4
+        with:
+          repository: FWGS/xash3d-fwgs
+          ref: master
+          submodules: recursive
+
       - name: Prepare tools
         run: |
-          mkdir -p downloads beginning ravenholm reports
-          sudo apt-get update -qq
-          sudo apt-get install -y p7zip-full
+          mkdir -p downloads original reports output
 
-      - name: Download both campaigns from Release
+          brew list cmake || brew install cmake
+          brew list sevenzip || brew install sevenzip
+
+          xcodebuild -version
+
+      - name: Download both original campaigns
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release download hl2classic \
             --repo "$GITHUB_REPOSITORY" \
-            --pattern "*.7z" \
-            --pattern "*.zip" \
+            --pattern "HL2ClassicDemo.1.7z" \
+            --pattern "Half-Life2Classic_Ravenholm1.3.zip" \
             --dir downloads
 
           ls -lh downloads
 
-      - name: Extract Beginning
+      - name: Extract both campaigns
         run: |
-          FILE="downloads/HL2ClassicDemo.1.7z"
+          mkdir -p original/beginning
+          mkdir -p original/ravenholm
 
-          test -f "$FILE"
-          md5sum "$FILE"
-          7z t "$FILE"
-          7z x "$FILE" -obeginning -y
+          7zz t downloads/HL2ClassicDemo.1.7z
 
-      - name: Extract Ravenholm
+          7zz x downloads/HL2ClassicDemo.1.7z \
+            -ooriginal/beginning -y
+
+          unzip -t \
+            downloads/Half-Life2Classic_Ravenholm1.3.zip
+
+          unzip -q \
+            downloads/Half-Life2Classic_Ravenholm1.3.zip \
+            -d original/ravenholm
+
+      - name: Download base demo resources
         run: |
-          FILE="downloads/Half-Life2Classic_Ravenholm1.3.zip"
+          mkdir -p base
 
-          test -f "$FILE"
-          7z t "$FILE"
-          7z x "$FILE" -oravenholm -y
+          curl -fL --retry 3 \
+            https://raw.githubusercontent.com/btarg/Xash3D-Emscripten/master/dayone.zip \
+            -o dayone.zip
 
-      - name: Analyze both campaigns
+          unzip -t dayone.zip
+          unzip -q dayone.zip -d base
+
+      - name: Prepare native engine dependencies
+        run: |
+          bash scripts/gha/deps_ios.sh
+
+      - name: Download Spirit of Half-Life source
+        run: |
+          git clone --recursive --depth 1 \
+            --branch sohl1.2 \
+            https://github.com/FWGS/hlsdk-portable.git \
+            sohl
+
+          git -C sohl rev-parse HEAD \
+            > reports/sohl-commit.txt
+
+      - name: Build ARM64 game libraries
         run: |
           set -o pipefail
 
-          python3 <<'PY' | tee reports/HL2-CLASSIC-V2.txt
+          cmake -S sohl -B sohl-build \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -D64BIT=ON \
+            -DBUILD_CLIENT=ON \
+            -DBUILD_SERVER=ON \
+            -DGOLDSOURCE_SUPPORT=OFF \
+            -DCMAKE_INSTALL_PREFIX="$PWD/sohl-ios" \
+            2>&1 | tee reports/sohl-configure.log
+
+          cmake --build sohl-build \
+            --target install \
+            --parallel 4 \
+            2>&1 | tee reports/sohl-build.log
+
+      - name: Create dual campaign launcher
+        run: |
+          cat > ios/Launcher/AppDelegate.m <<'EOF'
+          #import "AppDelegate.h"
+          #import <UIKit/UIKit.h>
+          #import <dlfcn.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+
+          NSURL *documentsDirctory;
+          NSString *libraryDirectory;
+
+          typedef int (*EngineMain)(
+              int, char **, const char *,
+              int, const char *
+          );
+
+          @implementation AppDelegate
+
+          - (BOOL)application:(UIApplication *)application
+            didFinishLaunchingWithOptions:(NSDictionary *)options {
+
+              NSFileManager *fm =
+                  NSFileManager.defaultManager;
+
+              documentsDirctory =
+                  [fm URLsForDirectory:NSDocumentDirectory
+                  inDomains:NSUserDomainMask][0];
+
+              libraryDirectory =
+                  NSSearchPathForDirectoriesInDomains(
+                      NSLibraryDirectory,
+                      NSUserDomainMask, YES
+                  )[0];
+
+              [fm createDirectoryAtURL:documentsDirctory
+                  withIntermediateDirectories:YES
+                  attributes:nil error:nil];
+
+              NSString *log = [documentsDirctory.path
+                  stringByAppendingPathComponent:
+                  @"hl2classic.log"];
+
+              freopen(log.UTF8String, "a", stdout);
+              freopen(log.UTF8String, "a", stderr);
+
+              setbuf(stdout, NULL);
+              setbuf(stderr, NULL);
+
+              NSString *data = [NSBundle.mainBundle.bundlePath
+                  stringByAppendingPathComponent:@"ClassicData"];
+
+              NSArray *folders = @[
+                  @"valve",
+                  @"beginning",
+                  @"ravenholm"
+              ];
+
+              for (NSString *folder in folders) {
+
+                  NSString *source = [data
+                      stringByAppendingPathComponent:folder];
+
+                  NSString *dest = [documentsDirctory.path
+                      stringByAppendingPathComponent:folder];
+
+                  if (![fm fileExistsAtPath:dest]) {
+
+                      NSError *error = nil;
+
+                      [fm copyItemAtPath:source
+                          toPath:dest error:&error];
+
+                      if (error)
+                          NSLog(@"COPY ERROR: %@", error);
+                      else
+                          NSLog(@"READY: %@", folder);
+                  }
+              }
+
+              self.window = [[UIWindow alloc]
+                  initWithFrame:UIScreen.mainScreen.bounds];
+
+              UIViewController *vc = [UIViewController new];
+
+              vc.view.backgroundColor = [UIColor
+                  colorWithRed:0.08 green:0.08
+                  blue:0.09 alpha:1.0];
+
+              UILabel *title = [UILabel new];
+
+              title.text = @"HALF-LIFE 2 CLASSIC";
+              title.textAlignment = NSTextAlignmentCenter;
+              title.textColor = UIColor.orangeColor;
+
+              title.font = [UIFont
+                  boldSystemFontOfSize:28];
+
+              UILabel *subtitle = [UILabel new];
+
+              subtitle.text = @"DUAL CAMPAIGN - iOS V3";
+              subtitle.textAlignment = NSTextAlignmentCenter;
+              subtitle.textColor = UIColor.lightGrayColor;
+
+              UIButton *beginning = [UIButton
+                  buttonWithType:UIButtonTypeSystem];
+
+              [beginning setTitle:@"BEGINNING - CITY 17"
+                  forState:UIControlStateNormal];
+
+              beginning.titleLabel.font =
+                  [UIFont boldSystemFontOfSize:22];
+
+              [beginning setTitleColor:UIColor.whiteColor
+                  forState:UIControlStateNormal];
+
+              beginning.backgroundColor = [UIColor
+                  colorWithWhite:0.17 alpha:1.0];
+
+              beginning.layer.cornerRadius = 12;
+
+              [beginning addTarget:self
+                  action:@selector(playBeginning)
+                  forControlEvents:UIControlEventTouchUpInside];
+
+              UIButton *ravenholm = [UIButton
+                  buttonWithType:UIButtonTypeSystem];
+
+              [ravenholm setTitle:@"RAVENHOLM"
+                  forState:UIControlStateNormal];
+
+              ravenholm.titleLabel.font =
+                  [UIFont boldSystemFontOfSize:22];
+
+              [ravenholm setTitleColor:UIColor.whiteColor
+                  forState:UIControlStateNormal];
+
+              ravenholm.backgroundColor = [UIColor
+                  colorWithWhite:0.17 alpha:1.0];
+
+              ravenholm.layer.cornerRadius = 12;
+
+              [ravenholm addTarget:self
+                  action:@selector(playRavenholm)
+                  forControlEvents:UIControlEventTouchUpInside];
+
+              UILabel *footer = [UILabel new];
+
+              footer.text = @"ARM64 | OFFLINE | XASH3D";
+              footer.textAlignment = NSTextAlignmentCenter;
+              footer.textColor = UIColor.grayColor;
+              footer.font = [UIFont systemFontOfSize:12];
+
+              UIStackView *stack = [[UIStackView alloc]
+                  initWithArrangedSubviews:@[
+                      title, subtitle,
+                      beginning, ravenholm, footer
+                  ]];
+
+              stack.axis = UILayoutConstraintAxisVertical;
+              stack.spacing = 14;
+              stack.alignment = UIStackViewAlignmentFill;
+              stack.translatesAutoresizingMaskIntoConstraints = NO;
+
+              [vc.view addSubview:stack];
+
+              [NSLayoutConstraint activateConstraints:@[
+                  [stack.centerXAnchor
+                      constraintEqualToAnchor:vc.view.centerXAnchor],
+
+                  [stack.centerYAnchor
+                      constraintEqualToAnchor:vc.view.centerYAnchor],
+
+                  [stack.widthAnchor
+                      constraintEqualToConstant:330],
+
+                  [beginning.heightAnchor
+                      constraintEqualToConstant:50],
+
+                  [ravenholm.heightAnchor
+                      constraintEqualToConstant:50]
+              ]];
+
+              self.window.rootViewController = vc;
+              [self.window makeKeyAndVisible];
+
+              return YES;
+          }
+
+          - (void)playBeginning {
+              [self performSelector:@selector(startCampaign:)
+                  withObject:@"beginning" afterDelay:0.1];
+          }
+
+          - (void)playRavenholm {
+              [self performSelector:@selector(startCampaign:)
+                  withObject:@"ravenholm" afterDelay:0.1];
+          }
+
+          - (void)runEngine:(__weak Game *)game {
+              [self startCampaign:@"beginning"];
+          }
+
+          - (void)showError:(NSString *)message {
+
+              UIAlertController *alert =
+                  [UIAlertController
+                      alertControllerWithTitle:@"STARTUP ERROR"
+                      message:message
+                      preferredStyle:UIAlertControllerStyleAlert];
+
+              [alert addAction:[UIAlertAction
+                  actionWithTitle:@"OK"
+                  style:UIAlertActionStyleDefault
+                  handler:nil]];
+
+              [self.window.rootViewController
+                  presentViewController:alert
+                  animated:YES completion:nil];
+          }
+
+          - (void)startCampaign:(NSString *)campaign {
+
+              NSString *bundle =
+                  NSBundle.mainBundle.bundlePath;
+
+              NSDictionary *info =
+                  NSBundle.mainBundle.infoDictionary;
+
+              NSString *engine = [bundle
+                  stringByAppendingPathComponent:
+                  info[@"ClassicEngine"]];
+
+              NSString *server = [bundle
+                  stringByAppendingPathComponent:
+                  info[@"ClassicServer"]];
+
+              NSString *client = [bundle
+                  stringByAppendingPathComponent:
+                  info[@"ClassicClient"]];
+
+              NSString *map =
+                  [campaign isEqualToString:@"ravenholm"]
+                  ? @"d1_town_01"
+                  : @"d1_trainstation_01";
+
+              NSString *mapPath = [documentsDirctory.path
+                  stringByAppendingPathComponent:
+                  [NSString stringWithFormat:
+                      @"%@/maps/%@.bsp", campaign, map]];
+
+              if (![NSFileManager.defaultManager
+                  fileExistsAtPath:mapPath]) {
+
+                  [self showError:@"Original map missing"];
+                  return;
+              }
+
+              NSLog(@"CAMPAIGN: %@", campaign);
+              NSLog(@"START MAP: %@", map);
+              NSLog(@"ENGINE: %@", engine);
+              NSLog(@"SERVER: %@", server);
+              NSLog(@"CLIENT: %@", client);
+
+              void *handle =
+                  dlopen(engine.UTF8String, RTLD_NOW);
+
+              if (!handle) {
+
+                  NSString *error =
+                      [NSString stringWithFormat:
+                          @"Engine load failed: %s", dlerror()];
+
+                  NSLog(@"%@", error);
+                  [self showError:error];
+                  return;
+              }
+
+              EngineMain engineMain =
+                  (EngineMain)dlsym(handle, "Host_Main");
+
+              if (!engineMain) {
+                  [self showError:@"Host_Main not found"];
+                  return;
+              }
+
+              NSArray *args = @[
+                  @"xash3d",
+                  @"-game", campaign,
+                  @"-dll", server,
+                  @"-clientlib", client,
+                  @"-nomaster",
+                  @"-log",
+                  @"-dev", @"2",
+                  @"+touch_enable", @"1",
+                  @"+fps_max", @"60",
+                  @"+maxplayers", @"1",
+                  @"+map", map
+              ];
+
+              int argc = (int)args.count;
+
+              char **argv =
+                  calloc(argc + 1, sizeof(char *));
+
+              for (int i = 0; i < argc; i++) {
+
+                  argv[i] =
+                      strdup([args[i] UTF8String]);
+              }
+
+              [NSFileManager.defaultManager
+                  changeCurrentDirectoryPath:
+                  documentsDirctory.path];
+
+              self.window.hidden = YES;
+              self.window = nil;
+
+              NSLog(@"STARTING ORIGINAL CAMPAIGN");
+
+              int result = engineMain(
+                  argc, argv, "valve", 0, ""
+              );
+
+              NSLog(@"ENGINE EXIT: %d", result);
+
+              exit(result);
+          }
+
+          @end
+          EOF
+
+      - name: Build Xash3D native iOS engine
+        run: |
+          set -o pipefail
+
+          bash scripts/gha/build_ios.sh \
+            2>&1 | tee reports/xash-build.log
+
+      - name: Extract base iOS package
+        run: |
+          mkdir -p package
+
+          IPA=$(find artifacts -name '*.ipa' | head -n 1)
+
+          test -n "$IPA"
+
+          unzip -q "$IPA" -d package
+
+      - name: Install both original campaigns
+        run: |
+          python3 <<'PY' | tee reports/resources.txt
           from pathlib import Path
-          import struct
-          from collections import Counter
+          import shutil
+          import re
 
-          print("HALF-LIFE 2 CLASSIC IOS V2")
-          print("==========================")
+          app = next(
+              Path("package/Payload").glob("*.app")
+          )
 
-          for folder in ["beginning", "ravenholm"]:
-              root = Path(folder)
+          data = app / "ClassicData"
+          data.mkdir(exist_ok=True)
 
-              files = [
-                  p for p in root.rglob("*")
-                  if p.is_file()
-              ]
+          def copy_game(source, dest):
 
-              print("\nCAMPAIGN:", folder.upper())
-              print("Files:", len(files))
-              print("Size MB:", round(sum(
-                  p.stat().st_size for p in files
-              ) / 1048576, 2))
-
-              counts = Counter(
-                  p.suffix.lower() for p in files
+              shutil.copytree(
+                  source, dest,
+                  dirs_exist_ok=True,
+                  ignore=shutil.ignore_patterns(
+                      "*.dll", "*.DLL",
+                      "*.exe", "*.EXE",
+                      "*.so", "*.dylib"
+                  )
               )
 
-              for ext in [
-                  ".bsp", ".mdl", ".wav", ".mp3",
-                  ".wad", ".pak", ".dll", ".so",
-                  ".cpp", ".h"
-              ]:
-                  print(ext, counts[ext])
+          valve = next(
+              p for p in Path("base").rglob("*")
+              if p.is_dir() and p.name.lower() == "valve"
+          )
 
-              for p in files:
-                  if p.suffix.lower() in [
-                      ".dll", ".so", ".pak"
-                  ]:
-                      print("LIBRARY OR PAK:", p)
+          copy_game(valve, data / "valve")
 
-                  if p.suffix.lower() == ".bsp":
-                      with p.open("rb") as f:
-                          header = f.read(4)
+          campaigns = [
+              (
+                  "beginning",
+                  "d1_trainstation_01"
+              ),
+              (
+                  "ravenholm",
+                  "d1_town_01"
+              )
+          ]
 
-                      version = struct.unpack(
-                          "<i", header
-                      )[0] if len(header) == 4 else 0
+          for name, startmap in campaigns:
 
-                      print("MAP:", p)
-                      print("BSP VERSION:", version)
+              root = Path("original") / name
 
-                  if p.name.lower() in [
-                      "liblist.gam", "gameinfo.txt"
-                  ]:
-                      print("\nGAME CONFIG:", p)
-                      print(p.read_text(
-                          encoding="latin1",
-                          errors="replace"
-                      ))
+              configs = list(
+                  root.rglob("liblist.gam")
+              )
 
-              print("SCAN COMPLETE:", folder)
+              source = next(
+                  (
+                      p.parent for p in configs
+                      if (
+                          p.parent / "maps" /
+                          f"{startmap}.bsp"
+                      ).exists()
+                  ),
+                  None
+              )
 
-          print("\nBOTH CAMPAIGNS ANALYZED")
+              if source is None:
+                  raise RuntimeError(
+                      f"Original game directory missing: {name}"
+                  )
+
+              dest = data / name
+
+              copy_game(source, dest)
+
+              liblist = dest / "liblist.gam"
+
+              config = liblist.read_text(
+                  encoding="latin1",
+                  errors="replace"
+              )
+
+              config = re.sub(
+                  r'(?mi)^\s*secure\s+.*$',
+                  'secure "0"',
+                  config
+              )
+
+              config += '\n'
+
+              liblist.write_text(
+                  config, encoding="latin1"
+              )
+
+              with (dest / "autoexec.cfg").open("a") as f:
+
+                  f.write(
+                      "\ntouch_enable 1\n"
+                      "fps_max 60\n"
+                      "sv_lan 1\n"
+                  )
+
+              maps = sorted(
+                  p.name for p in
+                  (dest / "maps").glob("*.bsp")
+              )
+
+              print("CAMPAIGN:", name)
+              print("ORIGINAL SOURCE:", source)
+              print("START MAP:", startmap)
+              print("MAP COUNT:", len(maps))
+
+              for m in maps:
+                  print("MAP:", m)
+
+              assert (
+                  dest / "maps" /
+                  f"{startmap}.bsp"
+              ).exists()
+
+          print("BOTH CAMPAIGNS INSTALLED")
           PY
 
-      - name: Upload final report
+      - name: Install native ARM64 libraries
+        run: |
+          python3 <<'PY' | tee reports/arm64.txt
+          from pathlib import Path
+          import subprocess
+          import plistlib
+          import shutil
+
+          app = next(
+              Path("package/Payload").glob("*.app")
+          )
+
+          def check_arm64(path):
+
+              arch = subprocess.check_output(
+                  ["/usr/bin/lipo", "-archs", str(path)],
+                  text=True
+              ).strip()
+
+              print(path, arch)
+
+              if "arm64" not in arch.split():
+
+                  raise RuntimeError(
+                      f"ARM64 missing: {path}"
+                  )
+
+          engine = next(
+              app.rglob("libxash.dylib"),
+              None
+          )
+
+          if not engine:
+              raise RuntimeError("Xash3D library missing")
+
+          server = None
+          client = None
+
+          for lib in Path("sohl-ios").rglob("*.dylib"):
+
+              symbols = subprocess.check_output(
+                  ["nm", "-gU", str(lib)],
+                  text=True
+              )
+
+              if "_GiveFnptrsToDll" in symbols:
+                  server = lib
+
+              if "_HUD_Init" in symbols:
+                  client = lib
+
+          if not server:
+              raise RuntimeError("SOHL server missing")
+
+          if not client:
+              raise RuntimeError("SOHL client missing")
+
+          for lib in [engine, server, client]:
+              check_arm64(lib)
+
+          server_out = app / "classic_server.dylib"
+          client_out = app / "classic_client.dylib"
+
+          shutil.copy2(server, server_out)
+          shutil.copy2(client, client_out)
+
+          plist = app / "Info.plist"
+
+          with plist.open("rb") as f:
+              info = plistlib.load(f)
+
+          info["CFBundleIdentifier"] = "com.hl2classic.ios"
+
+          info["CFBundleDisplayName"] = "Half-Life 2 Classic"
+
+          info["CFBundleName"] = "Half-Life 2 Classic"
+
+          info["CFBundleShortVersionString"] = "1.0.3"
+          info["CFBundleVersion"] = "3"
+
+          info["ClassicEngine"] = str(
+              engine.relative_to(app)
+          )
+
+          info["ClassicServer"] = server_out.name
+          info["ClassicClient"] = client_out.name
+
+          info["UIFileSharingEnabled"] = True
+
+          info["LSSupportsOpeningDocumentsInPlace"] = True
+
+          orientations = [
+              "UIInterfaceOrientationLandscapeLeft",
+              "UIInterfaceOrientationLandscapeRight"
+          ]
+
+          info["UISupportedInterfaceOrientations"] = orientations
+
+          info["UISupportedInterfaceOrientations~ipad"] = orientations
+
+          with plist.open("wb") as f:
+              plistlib.dump(info, f)
+
+          executable = app / info["CFBundleExecutable"]
+
+          check_arm64(executable)
+
+          executable.chmod(0o755)
+
+          print("ARM64 PACKAGE VERIFIED")
+          PY
+
+      - name: Verify final game package
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+          import plistlib
+
+          app = next(
+              Path("package/Payload").glob("*.app")
+          )
+
+          data = app / "ClassicData"
+
+          with (app / "Info.plist").open("rb") as f:
+              info = plistlib.load(f)
+
+          required = [
+              data / "valve",
+              data / "beginning/maps/d1_trainstation_01.bsp",
+              data / "ravenholm/maps/d1_town_01.bsp",
+              app / info["ClassicEngine"],
+              app / info["ClassicServer"],
+              app / info["ClassicClient"]
+          ]
+
+          for p in required:
+              if not p.exists():
+                  raise RuntimeError(f"MISSING: {p}")
+
+              print("OK:", p)
+
+          print("DUAL CAMPAIGN PACKAGE READY")
+          PY
+
+      - name: Create final IPA
+        run: |
+          cd package
+
+          zip -qry \
+            ../output/Half-Life-2-Classic-iOS-V3.ipa \
+            Payload
+
+          cd ..
+
+          unzip -t \
+            output/Half-Life-2-Classic-iOS-V3.ipa
+
+          ls -lh output
+
+      - name: Upload final IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: HALF-LIFE-2-CLASSIC-iOS-V3
+          path: output/*.ipa
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload diagnostic reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: HL2-CLASSIC-V2-REPORT
+          name: HL2-CLASSIC-V3-DIAGNOSTICS
           path: reports/
           retention-days: 7
