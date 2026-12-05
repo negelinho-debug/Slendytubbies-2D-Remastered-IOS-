@@ -1,0 +1,176 @@
+name: HALF-LIFE 2 CLASSIC iOS V1
+
+on:
+  workflow_dispatch:
+    inputs:
+      download_url:
+        description: "Alternative direct archive URL"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Prepare tools
+        run: |
+          mkdir -p original reports
+          sudo apt-get update -qq
+          sudo apt-get install -y p7zip-full
+
+      - name: Download original Beginning Demo
+        env:
+          DIRECT_URL: ${{ inputs.download_url }}
+        run: |
+          URL="${DIRECT_URL:-https://www.moddb.com/downloads/start/127932}"
+
+          curl -fL --retry 2 \
+            --connect-timeout 20 \
+            --max-time 180 \
+            "$URL" -o HL2ClassicDemo.1.7z
+
+          echo "61520eea9accc2cf493cf59493e6c6eb  HL2ClassicDemo.1.7z" \
+            | md5sum -c -
+
+          7z t HL2ClassicDemo.1.7z
+          7z x HL2ClassicDemo.1.7z -ooriginal
+
+      - name: Scan original resources
+        run: |
+          python3 <<'PY' | tee reports/HL2-REPORT.txt
+          from pathlib import Path
+
+          root = Path("original")
+          files = [p for p in root.rglob("*") if p.is_file()]
+
+          print("HALF-LIFE 2 CLASSIC IOS V1")
+          print("=========================")
+          print("Files:", len(files))
+          print("Extracted MB:", round(sum(
+              p.stat().st_size for p in files
+          ) / 1048576, 2))
+
+          for ext in [".bsp", ".mdl", ".wav",
+                      ".wad", ".pak", ".dll",
+                      ".so", ".cpp", ".h"]:
+
+              selected = [
+                  p for p in files
+                  if p.suffix.lower() == ext
+              ]
+
+              print(ext, len(selected))
+
+              if ext in [".bsp", ".dll", ".so", ".pak"]:
+                  for p in selected:
+                      print(p)
+
+          for p in files:
+              if p.name.lower() in [
+                  "liblist.gam", "gameinfo.txt"
+              ]:
+                  print("\nGAME CONFIG:", p)
+                  print(p.read_text(
+                      encoding="latin1",
+                      errors="replace"
+                  ))
+
+          print("\nSCAN COMPLETED")
+          PY
+
+      - name: Upload resource report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: HL2-CLASSIC-RESOURCE-REPORT
+          path: reports/
+
+  native:
+    runs-on: macos-15
+    timeout-minutes: 30
+
+    steps:
+      - name: Prepare tools
+        run: |
+          mkdir -p reports
+          brew list cmake || brew install cmake
+
+      - name: Download Spirit of Half-Life SDK
+        run: |
+          git clone --recursive --depth 1 \
+            --branch sohl1.2 \
+            https://github.com/FWGS/hlsdk-portable.git \
+            sohl
+
+      - name: Configure native iOS ARM64
+        run: |
+          set -o pipefail
+
+          cmake -S sohl -B build \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -D64BIT=ON \
+            -DBUILD_CLIENT=ON \
+            -DBUILD_SERVER=ON \
+            -DGOLDSOURCE_SUPPORT=OFF \
+            -DCMAKE_INSTALL_PREFIX="$PWD/native" \
+            2>&1 | tee reports/configure.log
+
+      - name: Build native game libraries
+        run: |
+          set -o pipefail
+
+          cmake --build build \
+            --target install \
+            --parallel 4 \
+            2>&1 | tee reports/build.log
+
+      - name: Verify ARM64 libraries
+        run: |
+          set -o pipefail
+
+          python3 <<'PY' | tee reports/arm64.txt
+          from pathlib import Path
+          import subprocess
+
+          libraries = list(
+              Path("native").rglob("*.dylib")
+          )
+
+          if not libraries:
+              raise RuntimeError("No native libraries")
+
+          for lib in libraries:
+              arch = subprocess.check_output(
+                  ["/usr/bin/lipo", "-archs", str(lib)],
+                  text=True
+              ).strip()
+
+              print(lib, arch)
+
+              if "arm64" not in arch.split():
+                  raise RuntimeError("ARM64 missing")
+
+          print("NATIVE LIBRARIES OK")
+          PY
+
+      - name: Upload native libraries
+        uses: actions/upload-artifact@v4
+        with:
+          name: HL2-CLASSIC-ARM64
+          path: native/
+
+      - name: Upload build report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: HL2-CLASSIC-BUILD-REPORT
+          path: reports/
