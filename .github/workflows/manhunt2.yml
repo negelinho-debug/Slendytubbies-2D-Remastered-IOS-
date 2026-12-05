@@ -1,0 +1,200 @@
+
+name: Manhunt 2 iOS - V1.0
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 90
+
+    steps:
+      - name: Download PPSSPP source
+        run: |
+          git clone --depth 1 \
+            --recurse-submodules \
+            --shallow-submodules \
+            https://github.com/hrydgard/ppsspp.git engine
+
+      - name: Prepare build tools
+        run: |
+          xcodebuild -version
+          cmake --version
+          python3 --version
+
+      - name: Add automatic game startup
+        run: |
+          cd engine
+
+          python3 <<'PY'
+          from pathlib import Path
+
+          p = Path("UI/NativeApp.cpp")
+          text = p.read_text()
+
+          anchor = "PostLoadConfig();"
+
+          patch = """
+          #if PPSSPP_PLATFORM(IOS)
+          if (boot_filename.empty()) {
+              Path game = Path(
+                  System_GetProperty(
+                      SYSPROP_USER_DOCUMENTS_DIR
+                  )
+              ) / "Manhunt2.iso";
+
+              FILE *test = File::OpenCFile(game, "rb");
+
+              if (test) {
+                  fclose(test);
+                  boot_filename = game;
+                  skipLogo = true;
+              }
+          }
+
+          g_Config.bShowTouchControls = true;
+          #endif
+
+          """
+
+          if text.count(anchor) != 1:
+              raise RuntimeError(
+                  "Auto boot patch needs updating"
+              )
+
+          text = text.replace(
+              anchor,
+              patch + anchor,
+              1
+          )
+
+          p.write_text(text)
+
+          print("AUTO BOOT PATCH APPLIED")
+          PY
+
+      - name: Configure iOS ARM64
+        run: |
+          cd engine
+
+          mkdir -p build-ios
+
+          VERSION=$(git describe --always)
+
+          printf 'const char *PPSSPP_GIT_VERSION = "%s";\n' \
+            "$VERSION" > build-ios/git-version.cpp
+
+          echo '#define PPSSPP_GIT_VERSION_NO_UPDATE 1' \
+            >> build-ios/git-version.cpp
+
+          cmake -S . -B build-ios \
+            -G Xcode \
+            -DCMAKE_TOOLCHAIN_FILE=cmake/Toolchains/ios.cmake \
+            -DIOS_PLATFORM=OS \
+            -DIOS_APP_STORE=ON \
+            -DUSE_IAP=OFF \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO
+
+      - name: Build Manhunt 2 engine
+        run: |
+          set -o pipefail
+
+          cd engine
+
+          xcodebuild \
+            -project build-ios/PPSSPP.xcodeproj \
+            -scheme PPSSPP \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath "$PWD/Manhunt2.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            archive 2>&1 | tee ../build.log
+
+      - name: Prepare application
+        run: |
+          set -e
+
+          APP=$(find \
+            engine/Manhunt2.xcarchive/Products/Applications \
+            -maxdepth 1 \
+            -name "*.app" \
+            -print -quit)
+
+          test -n "$APP"
+
+          mkdir -p Payload
+
+          ditto "$APP" Payload/Manhunt2.app
+
+          PLIST="Payload/Manhunt2.app/Info.plist"
+
+          python3 <<'PY'
+          import plistlib
+
+          p = "Payload/Manhunt2.app/Info.plist"
+
+          with open(p, "rb") as f:
+              d = plistlib.load(f)
+
+          d["CFBundleDisplayName"] = "Manhunt 2"
+          d["CFBundleName"] = "Manhunt 2"
+          d["CFBundleIdentifier"] = "com.manhunt2.ios"
+          d["CFBundleShortVersionString"] = "1.0"
+          d["CFBundleVersion"] = "1"
+
+          d["UIFileSharingEnabled"] = True
+          d["LSSupportsOpeningDocumentsInPlace"] = True
+
+          with open(p, "wb") as f:
+              plistlib.dump(d, f)
+          PY
+
+          rm -rf Payload/Manhunt2.app/_CodeSignature
+          rm -f Payload/Manhunt2.app/embedded.mobileprovision
+
+      - name: Include open source license
+        run: |
+          mkdir -p Payload/Manhunt2.app/OpenSource
+
+          for FILE in LICENSE LICENSE.TXT LICENSE.txt COPYING; do
+            if [ -f "engine/$FILE" ]; then
+              cp "engine/$FILE" \
+                Payload/Manhunt2.app/OpenSource/
+            fi
+          done
+
+          git -C engine rev-parse HEAD \
+            > Payload/Manhunt2.app/OpenSource/commit.txt
+
+      - name: Create IPA
+        run: |
+          mkdir -p output
+
+          zip -qry \
+            output/Manhunt2-iOS-V1.0.ipa \
+            Payload
+
+          ls -lh output/
+
+          echo "IPA CREATED"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: MANHUNT-2-IOS-V1
+          path: output/*.ipa
+          compression-level: 0
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: BUILD-LOG
+          path: build.log
+          if-no-files-found: ignore
