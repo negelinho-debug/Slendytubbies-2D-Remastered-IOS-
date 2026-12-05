@@ -1,5 +1,5 @@
 
-name: Manhunt 2 iOS - V1.0
+name: Manhunt 2 iOS - V1.2 AUTOBOOT FIX
 
 on:
   workflow_dispatch:
@@ -20,13 +20,15 @@ jobs:
             --shallow-submodules \
             https://github.com/hrydgard/ppsspp.git engine
 
+          git -C engine rev-parse HEAD
+
       - name: Prepare build tools
         run: |
           xcodebuild -version
           cmake --version
           python3 --version
 
-      - name: Add automatic game startup
+      - name: Apply automatic startup fix
         run: |
           cd engine
 
@@ -36,48 +38,46 @@ jobs:
           p = Path("UI/NativeApp.cpp")
           text = p.read_text()
 
-          anchor = "PostLoadConfig();"
+          start = text.index("void NativeInit(")
+
+          reset = text.index(
+              "boot_filename.clear();",
+              start
+          )
+
+          pos = text.index(
+              "PostLoadConfig();",
+              reset
+          )
 
           patch = """
           #if PPSSPP_PLATFORM(IOS)
           if (boot_filename.empty()) {
-              Path game = Path(
-                  System_GetProperty(
-                      SYSPROP_USER_DOCUMENTS_DIR
-                  )
-              ) / "Manhunt2.iso";
+              Path game = Path(savegame_dir)
+                  / "Manhunt2.iso";
 
-              FILE *test = File::OpenCFile(game, "rb");
+              if (!File::Exists(game)) {
+                  game = g_Config.memStickDirectory
+                      / "Manhunt2.iso";
+              }
 
-              if (test) {
-                  fclose(test);
+              if (File::Exists(game)) {
                   boot_filename = game;
                   skipLogo = true;
               }
           }
-
-          g_Config.bShowTouchControls = true;
           #endif
 
           """
 
-          if text.count(anchor) != 1:
-              raise RuntimeError(
-                  "Auto boot patch needs updating"
-              )
-
-          text = text.replace(
-              anchor,
-              patch + anchor,
-              1
-          )
+          text = text[:pos] + patch + text[pos:]
 
           p.write_text(text)
 
-          print("AUTO BOOT PATCH APPLIED")
+          print("AUTOBOOT FIX APPLIED")
           PY
 
-      - name: Configure iOS ARM64
+      - name: Configure iOS ARM64 NO JIT
         run: |
           cd engine
 
@@ -100,7 +100,7 @@ jobs:
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO
 
-      - name: Build Manhunt 2 engine
+      - name: Build Manhunt 2
         run: |
           set -o pipefail
 
@@ -132,8 +132,10 @@ jobs:
 
           ditto "$APP" Payload/Manhunt2.app
 
-          PLIST="Payload/Manhunt2.app/Info.plist"
+          echo "APPLICATION FOUND"
 
+      - name: Set Manhunt 2 application name
+        run: |
           python3 <<'PY'
           import plistlib
 
@@ -145,20 +147,26 @@ jobs:
           d["CFBundleDisplayName"] = "Manhunt 2"
           d["CFBundleName"] = "Manhunt 2"
           d["CFBundleIdentifier"] = "com.manhunt2.ios"
-          d["CFBundleShortVersionString"] = "1.0"
-          d["CFBundleVersion"] = "1"
+          d["CFBundleShortVersionString"] = "1.2"
+          d["CFBundleVersion"] = "12"
 
           d["UIFileSharingEnabled"] = True
           d["LSSupportsOpeningDocumentsInPlace"] = True
 
+          d["ITSAppUsesNonExemptEncryption"] = False
+
           with open(p, "wb") as f:
               plistlib.dump(d, f)
+
+          print("APP NAME: Manhunt 2")
           PY
 
           rm -rf Payload/Manhunt2.app/_CodeSignature
-          rm -f Payload/Manhunt2.app/embedded.mobileprovision
 
-      - name: Include open source license
+          rm -f \
+            Payload/Manhunt2.app/embedded.mobileprovision
+
+      - name: Include PPSSPP license
         run: |
           mkdir -p Payload/Manhunt2.app/OpenSource
 
@@ -177,17 +185,17 @@ jobs:
           mkdir -p output
 
           zip -qry \
-            output/Manhunt2-iOS-V1.0.ipa \
+            output/Manhunt2-iOS-V1.2.ipa \
             Payload
 
           ls -lh output/
 
-          echo "IPA CREATED"
+          echo "MANHUNT 2 IPA CREATED"
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: MANHUNT-2-IOS-V1
+          name: MANHUNT-2-IOS-V1.2
           path: output/*.ipa
           compression-level: 0
 
@@ -195,6 +203,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: BUILD-LOG
+          name: MANHUNT-2-BUILD-LOG
           path: build.log
           if-no-files-found: ignore
