@@ -1,0 +1,250 @@
+
+name: HALF-LIFE COLLECTION iOS V1.0
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  resources:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake build-essential \
+            libboost-all-dev liblzma-dev \
+            zlib1g-dev libbz2-dev
+
+      - name: Build extractor
+        run: |
+          git clone --depth 1 --branch v1.13.0 \
+            https://github.com/crazy-max/innoextract.git
+          cmake -S innoextract -B build
+          cmake --build build -j2
+          sudo cmake --install build
+
+      - name: Download game resources
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download bshift-files \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "half_life_blue_shift.exe"
+
+          innoextract -d extracted \
+            half_life_blue_shift.exe
+
+      - name: Prepare both campaigns
+        run: |
+          mkdir -p GameData
+          cp -r extracted/app/valve GameData/
+          cp -r extracted/app/bshift GameData/
+
+          find GameData -type f \( \
+            -iname "*.exe" -o \
+            -iname "*.dll" -o \
+            -iname "*.bat" -o \
+            -iname "*.so" -o \
+            -iname "*.dylib" \
+          \) -delete
+
+          test -f GameData/valve/maps/c0a0.bsp
+          test -f GameData/valve/maps/c5a1.bsp
+          test -f GameData/bshift/maps/ba_tram1.bsp
+          test -f GameData/bshift/maps/ba_outro.bsp
+
+          tar -czf GameData.tar.gz GameData
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PRIVATE-GAME-DATA
+          path: GameData.tar.gz
+          retention-days: 1
+
+  build-ios:
+    needs: resources
+    runs-on: macos-15
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: PRIVATE-GAME-DATA
+
+      - name: Prepare workspace
+        run: |
+          tar -xzf GameData.tar.gz
+          mkdir -p output
+          xcodebuild -version
+
+      - name: Download Xash3D
+        run: |
+          git clone --recursive \
+            https://github.com/FWGS/xash3d-fwgs.git engine
+
+      - name: Prepare SDL
+        run: |
+          gh release download release-3.4.20 \
+            --repo libsdl-org/SDL \
+            --pattern "*.dmg" \
+            --dir /tmp/sdl
+
+          DMG=$(find /tmp/sdl -name "*.dmg" | head -1)
+          hdiutil attach "$DMG" \
+            -mountpoint /tmp/sdl-volume
+
+          FRAMEWORK=$(find /tmp/sdl-volume \
+            -name SDL3.xcframework | head -1)
+
+          test -n "$FRAMEWORK"
+          cp -R "$FRAMEWORK" engine/
+          hdiutil detach /tmp/sdl-volume
+
+      - name: Build Half-Life SDK
+        run: |
+          cd engine
+          bash scripts/ios/buildhlsdk.sh \
+            mobile_hacks valve
+
+          test -n "$(find build/ios/libs/valve \
+            -name '*.dylib' -print -quit)"
+
+      - name: Build Blue Shift SDK
+        run: |
+          cd engine
+          bash scripts/ios/buildhlsdk.sh \
+            bshift bshift
+
+          test -n "$(find build/ios/libs/bshift \
+            -name '*.dylib' -print -quit)"
+
+      - name: Prepare collection launcher
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+
+          p = Path("engine/ios/Launcher/AppDelegate.m")
+          s = p.read_text()
+
+          marker = 'self.gamesController = [[GamesViewController alloc] init];'
+          assert marker in s
+
+          patch = '''
+          for (NSString *name in @[@"valve", @"bshift"]) {
+              NSString *src = [[[NSBundle mainBundle] bundlePath]
+                  stringByAppendingPathComponent:
+                  [@"CollectionData" stringByAppendingPathComponent:name]];
+              NSString *dst = [documentsDirctory.path
+                  stringByAppendingPathComponent:name];
+
+              if (![NSFileManager.defaultManager
+                  fileExistsAtPath:dst]) {
+                  NSError *err = nil;
+                  [NSFileManager.defaultManager
+                      copyItemAtPath:src
+                      toPath:dst
+                      error:&err];
+                  if (err) NSLog(@"Import error: %@", err);
+              }
+          }
+          '''
+
+          s = s.replace(marker, patch + marker, 1)
+          s = s.replace("[LibDownloader fetchManifest];", "")
+          p.write_text(s)
+
+          p = Path("engine/ios/Launcher/Game.m")
+          s = p.read_text()
+          marker = "-(void)initUnsupportedLibList {"
+          assert marker in s
+
+          patch = '''
+              NSString *root = [[NSBundle mainBundle].bundlePath
+                  stringByAppendingPathComponent:self.gameDir];
+              NSMutableArray *bundled = [NSMutableArray array];
+              for (NSString *item in
+                  [NSFileManager.defaultManager enumeratorAtPath:root]) {
+                  if ([item.pathExtension isEqualToString:@"dylib"]) {
+                      [bundled addObject:item];
+                  }
+              }
+              if (bundled.count > 0) {
+                  self.bundled = YES;
+                  self.libList = bundled.copy;
+                  return;
+              }
+          '''
+
+          p.write_text(s.replace(marker, marker + patch, 1))
+          PY
+
+      - name: Build native iOS engine
+        run: |
+          cd engine/ios
+          set -o pipefail
+
+          xcodebuild \
+            -scheme Launcher \
+            -configuration Release \
+            -sdk iphoneos \
+            ARCHS=arm64 \
+            PRODUCT_BUNDLE_IDENTIFIER=com.hl.collection \
+            IPHONEOS_DEPLOYMENT_TARGET=16.0 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            build 2>&1 | tee ../../output/build.log
+
+      - name: Package both campaigns
+        run: |
+          mkdir -p package
+          unzip -q engine/build/xash3d.ipa \
+            -d package
+
+          APP=$(find package/Payload \
+            -maxdepth 1 -name "*.app" | head -1)
+
+          test -n "$APP"
+
+          mkdir -p "$APP/CollectionData"
+          cp -R GameData/valve \
+            "$APP/CollectionData/"
+          cp -R GameData/bshift \
+            "$APP/CollectionData/"
+
+          /usr/libexec/PlistBuddy \
+            -c "Add :CFBundleDisplayName string Half-Life Collection" \
+            "$APP/Info.plist" || \
+          /usr/libexec/PlistBuddy \
+            -c "Set :CFBundleDisplayName Half-Life Collection" \
+            "$APP/Info.plist"
+
+          for GAME in valve bshift; do
+            test -n "$(find "$APP/$GAME" \
+              -name '*.dylib' -print -quit)"
+
+            printf '\ntouch_enable 1\n' \
+              >> "$APP/CollectionData/$GAME/autoexec.cfg"
+          done
+
+          find "$APP" -name "*.dylib" \
+            > output/libraries.txt
+
+          cd package
+          zip -qry \
+            ../output/Half-Life-Collection-V1.0.ipa \
+            Payload
+
+      - name: Upload IPA and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: HALF-LIFE-COLLECTION-V1.0
+          path: output/
+          retention-days: 1
