@@ -1,0 +1,75 @@
+
+name: HL2 Episode One Downloader V1
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  download:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Install SteamCMD
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lib32gcc-s1 lib32stdc++6
+          mkdir -p "$HOME/steamcmd"
+          curl -fL https://steamcdn-a.akamaihd.net/client/installer/steamcmd_linux.tar.gz \
+            | tar -xz -C "$HOME/steamcmd"
+
+      - name: Download Episode One only
+        env:
+          STEAM_USER: ${{ secrets.STEAM_USER }}
+          STEAM_PASS: ${{ secrets.STEAM_PASS }}
+        run: |
+          set -euo pipefail
+
+          test -n "$STEAM_USER"
+          test -n "$STEAM_PASS"
+
+          cd "$HOME/steamcmd"
+
+          ./steamcmd.sh \
+            +@ShutdownOnFailedCommand 1 \
+            +@NoPromptForPassword 1 \
+            +@sSteamCmdForcePlatformType windows \
+            +login "$STEAM_USER" "$STEAM_PASS" \
+            +download_depot 380 389 \
+            +download_depot 380 380 \
+            +quit | tee "$RUNNER_TEMP/steam-download.log"
+
+          test "$(grep -ic 'Depot download complete' \
+            "$RUNNER_TEMP/steam-download.log")" -ge 2
+
+      - name: Collect Episode One files
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/HL2-EP1"
+
+          for DEPOT in 389 380; do
+            SOURCE=$(find "$HOME" -type d \
+              -path "*/app_380/depot_$DEPOT" \
+              -print -quit 2>/dev/null || true)
+
+            if [ -z "$SOURCE" ]; then
+              echo "ERROR: Depot $DEPOT not downloaded"
+              exit 1
+            fi
+
+            cp -a "$SOURCE/." "$RUNNER_TEMP/HL2-EP1/"
+          done
+
+          du -sh "$RUNNER_TEMP/HL2-EP1"
+
+      - name: Upload Episode One
+        uses: actions/upload-artifact@v4
+        with:
+          name: HL2-Episode-One
+          path: ${{ runner.temp }}/HL2-EP1/
+          compression-level: 6
+          retention-days: 1
+          if-no-files-found: error
