@@ -1,5 +1,5 @@
 
-name: SRB2 iOS V1.1 Packaging Fix
+name: SRB2 iOS V1.2 ARM64 FIX
 
 on:
   workflow_dispatch:
@@ -82,7 +82,12 @@ jobs:
           file "$APP/$EXEC" \
             | tee output/architecture.txt
 
-          lipo -verify_arch arm64 "$APP/$EXEC"
+          echo "Checking ARM64 architecture"
+
+          lipo "$APP/$EXEC" -info
+          lipo "$APP/$EXEC" -verify_arch arm64
+
+          echo "ARM64 verification passed"
 
           for ASSET in \
             legacy.pk3 \
@@ -130,11 +135,11 @@ jobs:
             "$PLIST"
 
           /usr/libexec/PlistBuddy \
-            -c "Set :CFBundleShortVersionString 1.1" \
+            -c "Set :CFBundleShortVersionString 1.2" \
             "$PLIST" || true
 
           /usr/libexec/PlistBuddy \
-            -c "Set :CFBundleVersion 11" \
+            -c "Set :CFBundleVersion 12" \
             "$PLIST" || true
 
           plutil -lint "$PLIST"
@@ -148,10 +153,12 @@ jobs:
           cd package
 
           COPYFILE_DISABLE=1 zip -qry \
-            ../output/SRB2-Mod-Edition-V1.1.ipa \
+            ../output/SRB2-Mod-Edition-V1.2.ipa \
             Payload
 
           cd ..
+
+          unzip -tq output/SRB2-Mod-Edition-V1.2.ipa
 
           ls -lh output/*.ipa
 
@@ -170,6 +177,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: SRB2-IOS-V1.1
+          name: SRB2-IOS-V1.2
           path: output/
           retention-days: 3
