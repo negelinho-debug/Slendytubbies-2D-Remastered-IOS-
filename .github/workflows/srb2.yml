@@ -1,0 +1,125 @@
+
+name: SRB2 iOS V1.0 Mod Edition
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+
+    steps:
+      - name: Prepare tools
+        run: |
+          mkdir -p output
+          brew install git-lfs
+          git lfs install
+          xcodebuild -version
+          cmake --version
+
+      - name: Download engine
+        run: |
+          git clone --recursive \
+            --branch next \
+            https://github.com/srb2-preservation/srb2-legacy.git engine
+
+          git -C engine rev-parse HEAD \
+            > output/engine-version.txt
+
+      - name: Configure signing
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+
+          p = Path("engine/build-ios.sh")
+          s = p.read_text()
+
+          s = s.replace(
+              "-allowProvisioningUpdates",
+              "CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO"
+          )
+
+          p.write_text(s)
+          PY
+
+      - name: Build native iOS
+        run: |
+          cd engine
+          set -o pipefail
+
+          bash build-ios.sh \
+            2>&1 | tee ../output/build.log
+
+      - name: Package IPA
+        run: |
+          IPA=$(find engine/build-ios/device \
+            -name "*.ipa" -print -quit)
+
+          test -n "$IPA"
+
+          mkdir -p package
+          unzip -q "$IPA" -d package
+
+          APP=$(find package/Payload \
+            -maxdepth 1 -name "*.app" -print -quit)
+
+          test -n "$APP"
+
+          PLIST="$APP/Info.plist"
+
+          /usr/libexec/PlistBuddy \
+            -c "Set :CFBundleDisplayName SRB2 Mod Edition" \
+            "$PLIST" || \
+          /usr/libexec/PlistBuddy \
+            -c "Add :CFBundleDisplayName string SRB2 Mod Edition" \
+            "$PLIST"
+
+          /usr/libexec/PlistBuddy \
+            -c "Add :UIFileSharingEnabled bool true" \
+            "$PLIST" || \
+          /usr/libexec/PlistBuddy \
+            -c "Set :UIFileSharingEnabled true" \
+            "$PLIST"
+
+          /usr/libexec/PlistBuddy \
+            -c "Add :LSSupportsOpeningDocumentsInPlace bool true" \
+            "$PLIST" || \
+          /usr/libexec/PlistBuddy \
+            -c "Set :LSSupportsOpeningDocumentsInPlace true" \
+            "$PLIST"
+
+          find "$APP" -type f \
+            > output/files.txt
+
+          cd package
+
+          zip -qry \
+            ../output/SRB2-Mod-Edition-V1.0.ipa \
+            Payload
+
+          cd ..
+
+          ls -lh output/*.ipa
+
+      - name: Collect diagnostics
+        if: always()
+        run: |
+          mkdir -p output
+
+          if [ -d engine/build-ios ]; then
+            find engine/build-ios \
+              -name "*.log" \
+              > output/log-list.txt
+          fi
+
+      - name: Upload IPA and report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SRB2-IOS-V1.0
+          path: output/
+          retention-days: 3
