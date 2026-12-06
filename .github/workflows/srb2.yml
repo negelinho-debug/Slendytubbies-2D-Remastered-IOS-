@@ -1,5 +1,5 @@
 
-name: SRB2 iOS V1.0 Mod Edition
+name: SRB2 iOS V1.1 Packaging Fix
 
 on:
   workflow_dispatch:
@@ -27,10 +27,16 @@ jobs:
             --branch next \
             https://github.com/srb2-preservation/srb2-legacy.git engine
 
+          git -C engine checkout \
+            dacd871cdfbc40cb69a3fba7524c07fbfa929fe3
+
+          git -C engine submodule update \
+            --init --recursive
+
           git -C engine rev-parse HEAD \
             > output/engine-version.txt
 
-      - name: Configure signing
+      - name: Fix build script
         run: |
           python3 <<'PY'
           from pathlib import Path
@@ -43,6 +49,12 @@ jobs:
               "CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO"
           )
 
+          marker = "# Insert app icon"
+          assert marker in s
+
+          s = s.split(marker, 1)[0]
+          s += '\necho "Native build completed"\n'
+
           p.write_text(s)
           PY
 
@@ -51,24 +63,49 @@ jobs:
           cd engine
           set -o pipefail
 
-          bash build-ios.sh \
+          bash -x build-ios.sh \
             2>&1 | tee ../output/build.log
+
+      - name: Verify application
+        run: |
+          APP="engine/build-ios/device/bin/Release/SRB2 Legacy.app"
+
+          test -d "$APP"
+          test -f "$APP/Info.plist"
+
+          EXEC=$(/usr/libexec/PlistBuddy \
+            -c "Print :CFBundleExecutable" \
+            "$APP/Info.plist")
+
+          test -f "$APP/$EXEC"
+
+          file "$APP/$EXEC" \
+            | tee output/architecture.txt
+
+          lipo -verify_arch arm64 "$APP/$EXEC"
+
+          for ASSET in \
+            legacy.pk3 \
+            music.dta \
+            patch.dta \
+            player.dta \
+            rings.dta \
+            srb2.srb \
+            zones.dta
+          do
+            test -s "$APP/$ASSET"
+            echo "OK: $ASSET"
+          done
 
       - name: Package IPA
         run: |
-          IPA=$(find engine/build-ios/device \
-            -name "*.ipa" -print -quit)
+          mkdir -p package/Payload
 
-          test -n "$IPA"
+          cp -R \
+            "engine/build-ios/device/bin/Release/SRB2 Legacy.app" \
+            package/Payload/
 
-          mkdir -p package
-          unzip -q "$IPA" -d package
-
-          APP=$(find package/Payload \
-            -maxdepth 1 -name "*.app" -print -quit)
-
-          test -n "$APP"
-
+          APP="package/Payload/SRB2 Legacy.app"
           PLIST="$APP/Info.plist"
 
           /usr/libexec/PlistBuddy \
@@ -92,13 +129,26 @@ jobs:
             -c "Set :LSSupportsOpeningDocumentsInPlace true" \
             "$PLIST"
 
+          /usr/libexec/PlistBuddy \
+            -c "Set :CFBundleShortVersionString 1.1" \
+            "$PLIST" || true
+
+          /usr/libexec/PlistBuddy \
+            -c "Set :CFBundleVersion 11" \
+            "$PLIST" || true
+
+          plutil -lint "$PLIST"
+
           find "$APP" -type f \
             > output/files.txt
 
+          du -sh "$APP" \
+            > output/size.txt
+
           cd package
 
-          zip -qry \
-            ../output/SRB2-Mod-Edition-V1.0.ipa \
+          COPYFILE_DISABLE=1 zip -qry \
+            ../output/SRB2-Mod-Edition-V1.1.ipa \
             Payload
 
           cd ..
@@ -120,6 +170,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: SRB2-IOS-V1.0
+          name: SRB2-IOS-V1.1
           path: output/
           retention-days: 3
