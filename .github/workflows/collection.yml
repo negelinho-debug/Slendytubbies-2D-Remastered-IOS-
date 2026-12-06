@@ -1,5 +1,5 @@
 
-name: HALF-LIFE COLLECTION iOS V1.0
+name: HALF-LIFE COLLECTION iOS V1.1 NANOG​​L FIX
 
 on:
   workflow_dispatch:
@@ -10,6 +10,7 @@ permissions:
 jobs:
   resources:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
 
     steps:
       - name: Install dependencies
@@ -24,7 +25,8 @@ jobs:
         run: |
           git clone --depth 1 --branch v1.13.0 \
             https://github.com/crazy-max/innoextract.git
-          cmake -S innoextract -B build
+          cmake -S innoextract -B build \
+            -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j2
           sudo cmake --install build
 
@@ -42,6 +44,7 @@ jobs:
       - name: Prepare both campaigns
         run: |
           mkdir -p GameData
+
           cp -r extracted/app/valve GameData/
           cp -r extracted/app/bshift GameData/
 
@@ -57,6 +60,14 @@ jobs:
           test -f GameData/valve/maps/c5a1.bsp
           test -f GameData/bshift/maps/ba_tram1.bsp
           test -f GameData/bshift/maps/ba_outro.bsp
+
+          echo "HALF-LIFE MAPS"
+          find GameData/valve -iname "*.bsp" | wc -l
+
+          echo "BLUE SHIFT MAPS"
+          find GameData/bshift -iname "*.bsp" | wc -l
+
+          du -sh GameData/*
 
           tar -czf GameData.tar.gz GameData
 
@@ -82,19 +93,43 @@ jobs:
           mkdir -p output
           xcodebuild -version
 
-      - name: Download Xash3D
+      - name: Download Xash3D and fix NanoGL
         run: |
           git clone --recursive \
             https://github.com/FWGS/xash3d-fwgs.git engine
 
+          cd engine
+
+          git submodule sync --recursive
+
+          git submodule update --init --checkout \
+            3rdparty/nanogl \
+            3rdparty/zsign \
+            3rdparty/openssl
+
+          git submodule status --recursive \
+            > ../output/submodules.txt
+
+          git -C 3rdparty/nanogl rev-parse HEAD
+
+          test -n "$(find 3rdparty/nanogl \
+            -type f -not -name '.git' -print -quit)"
+
+          echo "NanoGL downloaded successfully"
+
       - name: Prepare SDL
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          mkdir -p /tmp/sdl
+
           gh release download release-3.4.20 \
             --repo libsdl-org/SDL \
             --pattern "*.dmg" \
             --dir /tmp/sdl
 
           DMG=$(find /tmp/sdl -name "*.dmg" | head -1)
+
           hdiutil attach "$DMG" \
             -mountpoint /tmp/sdl-volume
 
@@ -102,14 +137,19 @@ jobs:
             -name SDL3.xcframework | head -1)
 
           test -n "$FRAMEWORK"
+
           cp -R "$FRAMEWORK" engine/
+
           hdiutil detach /tmp/sdl-volume
 
       - name: Build Half-Life SDK
         run: |
           cd engine
+          set -o pipefail
+
           bash scripts/ios/buildhlsdk.sh \
-            mobile_hacks valve
+            mobile_hacks valve \
+            2>&1 | tee ../output/half-life-sdk.log
 
           test -n "$(find build/ios/libs/valve \
             -name '*.dylib' -print -quit)"
@@ -117,8 +157,11 @@ jobs:
       - name: Build Blue Shift SDK
         run: |
           cd engine
+          set -o pipefail
+
           bash scripts/ios/buildhlsdk.sh \
-            bshift bshift
+            bshift bshift \
+            2>&1 | tee ../output/blue-shift-sdk.log
 
           test -n "$(find build/ios/libs/bshift \
             -name '*.dylib' -print -quit)"
@@ -139,16 +182,19 @@ jobs:
               NSString *src = [[[NSBundle mainBundle] bundlePath]
                   stringByAppendingPathComponent:
                   [@"CollectionData" stringByAppendingPathComponent:name]];
+
               NSString *dst = [documentsDirctory.path
                   stringByAppendingPathComponent:name];
 
               if (![NSFileManager.defaultManager
                   fileExistsAtPath:dst]) {
                   NSError *err = nil;
+
                   [NSFileManager.defaultManager
                       copyItemAtPath:src
                       toPath:dst
                       error:&err];
+
                   if (err) NSLog(@"Import error: %@", err);
               }
           }
@@ -160,19 +206,24 @@ jobs:
 
           p = Path("engine/ios/Launcher/Game.m")
           s = p.read_text()
+
           marker = "-(void)initUnsupportedLibList {"
           assert marker in s
 
           patch = '''
               NSString *root = [[NSBundle mainBundle].bundlePath
                   stringByAppendingPathComponent:self.gameDir];
+
               NSMutableArray *bundled = [NSMutableArray array];
+
               for (NSString *item in
                   [NSFileManager.defaultManager enumeratorAtPath:root]) {
+
                   if ([item.pathExtension isEqualToString:@"dylib"]) {
                       [bundled addObject:item];
                   }
               }
+
               if (bundled.count > 0) {
                   self.bundled = YES;
                   self.libList = bundled.copy;
@@ -204,6 +255,9 @@ jobs:
       - name: Package both campaigns
         run: |
           mkdir -p package
+
+          test -f engine/build/xash3d.ipa
+
           unzip -q engine/build/xash3d.ipa \
             -d package
 
@@ -213,38 +267,84 @@ jobs:
           test -n "$APP"
 
           mkdir -p "$APP/CollectionData"
+
           cp -R GameData/valve \
             "$APP/CollectionData/"
+
           cp -R GameData/bshift \
             "$APP/CollectionData/"
 
           /usr/libexec/PlistBuddy \
-            -c "Add :CFBundleDisplayName string Half-Life Collection" \
+            -c "Set :CFBundleDisplayName Half-Life Collection" \
             "$APP/Info.plist" || \
           /usr/libexec/PlistBuddy \
-            -c "Set :CFBundleDisplayName Half-Life Collection" \
+            -c "Add :CFBundleDisplayName string Half-Life Collection" \
+            "$APP/Info.plist"
+
+          /usr/libexec/PlistBuddy \
+            -c "Set :CFBundleShortVersionString 1.1" \
+            "$APP/Info.plist"
+
+          /usr/libexec/PlistBuddy \
+            -c "Set :CFBundleVersion 11" \
             "$APP/Info.plist"
 
           for GAME in valve bshift; do
+
             test -n "$(find "$APP/$GAME" \
               -name '*.dylib' -print -quit)"
 
             printf '\ntouch_enable 1\n' \
               >> "$APP/CollectionData/$GAME/autoexec.cfg"
+
           done
 
           find "$APP" -name "*.dylib" \
             > output/libraries.txt
 
+          {
+            echo "HALF-LIFE COLLECTION V1.1"
+            echo "Architecture: ARM64"
+            echo ""
+            echo "HALF-LIFE MAPS:"
+            find "$APP/CollectionData/valve" \
+              -iname "*.bsp" | wc -l
+            echo ""
+            echo "BLUE SHIFT MAPS:"
+            find "$APP/CollectionData/bshift" \
+              -iname "*.bsp" | wc -l
+            echo ""
+            du -sh "$APP"
+          } > output/REPORT.txt
+
           cd package
+
           zip -qry \
-            ../output/Half-Life-Collection-V1.0.ipa \
+            ../output/Half-Life-Collection-V1.1.ipa \
             Payload
+
+          cd ..
+
+          ls -lh output/*.ipa
+
+      - name: Collect diagnostics
+        if: always()
+        run: |
+          mkdir -p output
+
+          if [ -f engine/build/config.log ]; then
+            cp engine/build/config.log output/config.log
+          fi
+
+          if [ -d engine ]; then
+            git -C engine rev-parse HEAD \
+              > output/engine-version.txt
+          fi
 
       - name: Upload IPA and diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: HALF-LIFE-COLLECTION-V1.0
+          name: HALF-LIFE-COLLECTION-V1.1
           path: output/
           retention-days: 1
