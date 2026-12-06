@@ -1,0 +1,311 @@
+
+name: MK Shaolin Monks iOS - V0.1 ENGINE CHECK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  engine:
+    runs-on: macos-15
+    timeout-minutes: 40
+
+    steps:
+      - name: Download original engine
+        run: |
+          set -e
+
+          mkdir -p report
+
+          git clone --depth 1 \
+            https://github.com/RanggaCasper/ShaolinMonks-Android.git \
+            engine
+
+          git -C engine rev-parse HEAD \
+            > report/engine-commit.txt
+
+          test -d engine/native
+          test -d engine/src
+          test -d engine/sdk/runtime
+
+          echo "ENGINE SOURCE READY"
+
+      - name: Prepare iOS SDK
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos clang++ --version
+
+      - name: Download engine dependencies
+        run: |
+          set -e
+
+          mkdir -p deps
+
+          git clone --depth 1 \
+            --branch release-3.4.16 \
+            https://github.com/libsdl-org/SDL.git \
+            deps/SDL
+
+          git clone --depth 1 \
+            https://github.com/KhronosGroup/Vulkan-Headers.git \
+            deps/Vulkan-Headers
+
+          git clone --depth 1 \
+            --branch 16.0.0 \
+            https://github.com/KhronosGroup/glslang.git \
+            deps/glslang
+
+          git clone --depth 1 \
+            --branch v3.4.0 \
+            https://github.com/marzer/tomlplusplus.git \
+            deps/tomlplusplus
+
+          git clone --depth 1 \
+            --branch v1.91.0 \
+            https://github.com/ocornut/imgui.git \
+            deps/imgui
+
+          for DIR in deps/*; do
+            echo "$DIR $(git -C "$DIR" rev-parse HEAD)"
+          done > report/dependencies.txt
+
+      - name: Scan Android dependencies
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+          import re
+
+          root = Path("engine")
+          output = []
+
+          patterns = [
+              r"android/",
+              r"jni\.h",
+              r"__ANDROID__",
+              r"ANativeWindow",
+              r"SDL_GetAndroid",
+              r"/storage/emulated",
+              r"windows\.h",
+              r"memfd_create",
+              r"pthread_setname_np",
+              r"MAP_FIXED",
+              r"VK_KHR_android_surface",
+              r"image_symbols\.h"
+          ]
+
+          for folder in ["native", "src", "sdk/runtime"]:
+              for p in (root / folder).rglob("*"):
+                  if p.suffix not in [
+                      ".cpp", ".c", ".h", ".hpp"
+                  ]:
+                      continue
+
+                  lines = p.read_text(
+                      errors="ignore"
+                  ).splitlines()
+
+                  for number, line in enumerate(lines, 1):
+                      if any(
+                          re.search(pattern, line)
+                          for pattern in patterns
+                      ):
+                          output.append(
+                              f"{p}:{number}: {line.strip()}"
+                          )
+
+          Path("report/platform-dependencies.txt").write_text(
+              "\n".join(output)
+          )
+
+          print("PLATFORM SCAN COMPLETE")
+          print("Matches:", len(output))
+          PY
+
+      - name: Compile engine for iOS ARM64
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+          import subprocess
+          import re
+
+          root = Path.cwd()
+          engine = root / "engine"
+          deps = root / "deps"
+          report = root / "report"
+
+          objects = root / "objects"
+          objects.mkdir(exist_ok=True)
+
+          logs = report / "compiler"
+          logs.mkdir(exist_ok=True)
+
+          sdk = subprocess.check_output([
+              "xcrun", "--sdk", "iphoneos",
+              "--show-sdk-path"
+          ], text=True).strip()
+
+          commit = subprocess.check_output([
+              "git", "-C", str(engine),
+              "rev-parse", "--short", "HEAD"
+          ], text=True).strip()
+
+          (objects / "build_info.h").write_text(
+              '#define BUILD_COMMIT "' +
+              commit + '"\n'
+          )
+
+          include_dirs = [
+              engine / "native/compat",
+              engine / "sdk/harness/compat",
+              engine / "native",
+              engine / "src",
+              engine / "sdk/runtime",
+              engine / "generated/game",
+              deps / "SDL/include",
+              deps / "Vulkan-Headers/include",
+              deps / "glslang",
+              deps / "tomlplusplus/include",
+              deps / "imgui",
+              objects
+          ]
+
+          flags = [
+              "xcrun", "--sdk", "iphoneos", "clang++",
+              "-target", "arm64-apple-ios16.0",
+              "-isysroot", sdk,
+              "-std=c++20",
+              "-O0",
+              "-fsigned-char",
+              "-fno-strict-aliasing",
+              "-ferror-limit=8"
+          ]
+
+          for directory in include_dirs:
+              flags += ["-I", str(directory)]
+
+          sources = list(
+              (engine / "sdk/runtime").glob("*/*.cpp")
+          )
+
+          excluded = re.compile(
+              r"/runtime/app/|"
+              r"/core/input\.cpp$|"
+              r"/gpu/(d3d12|render_thread)\.cpp$|"
+              r"/audio/xaudio2\.cpp$|"
+              r"/xdk/(dsound|d3d8)\.cpp$"
+          )
+
+          sources = [
+              p for p in sources
+              if not excluded.search(str(p))
+          ]
+
+          sources += list(
+              (engine / "src").glob("*/*.cpp")
+          )
+
+          sources += list(
+              (engine / "native").glob("*.cpp")
+          )
+
+          sources = sorted(set(sources))
+
+          if not sources:
+              raise RuntimeError("No engine sources found")
+
+          results = []
+          passed = 0
+          failed = 0
+
+          compat = engine / "native/compat/crt.h"
+
+          for number, source in enumerate(sources):
+              relative = source.relative_to(engine)
+              name = str(relative).replace("/", "_")
+
+              cmd = flags.copy()
+
+              if compat.exists():
+                  cmd += ["-include", str(compat)]
+
+              if source.name == "vk_shader.cpp":
+                  cmd += ["-DENABLE_HLSL"]
+
+              cmd += [
+                  "-c", str(source),
+                  "-o", str(objects / f"{number}.o")
+              ]
+
+              try:
+                  result = subprocess.run(
+                      cmd,
+                      capture_output=True,
+                      text=True,
+                      timeout=90
+                  )
+
+                  log = result.stdout + result.stderr
+                  success = result.returncode == 0
+
+              except subprocess.TimeoutExpired:
+                  log = "COMPILER TIMEOUT"
+                  success = False
+
+              (logs / (name + ".txt")).write_text(log)
+
+              if success:
+                  passed += 1
+                  status = "PASS"
+              else:
+                  failed += 1
+                  status = "FAIL"
+
+              results.append(f"{status}: {relative}")
+              print(status, relative, flush=True)
+
+          summary = [
+              "MK SHAOLIN MONKS IOS V0.1",
+              "Architecture: ARM64",
+              "Target: iOS 16.0",
+              f"Total sources: {len(sources)}",
+              f"Compiled: {passed}",
+              f"Failed: {failed}",
+              "Game executable: NOT PROVIDED",
+              "Full engine linked: NO",
+              "Playable IPA: NO",
+              "",
+              *results
+          ]
+
+          text = "\n".join(summary)
+
+          (report / "ENGINE-REPORT.txt").write_text(text)
+
+          print(text)
+
+          if failed:
+              raise SystemExit(1)
+          PY
+
+      - name: Save engine configuration
+        if: always()
+        run: |
+          mkdir -p report
+
+          for FILE in CMakeLists.txt config/game.toml sdk/UPSTREAM_COMMIT; do
+            if [ -f "engine/$FILE" ]; then
+              cp "engine/$FILE" \
+                "report/$(basename "$FILE")"
+            fi
+          done
+
+      - name: Upload engine report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MK-SHAOLIN-MONKS-IOS-REPORT
+          path: report/
+          retention-days: 7
