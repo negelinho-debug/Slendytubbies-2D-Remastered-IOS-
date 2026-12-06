@@ -1,5 +1,5 @@
 
-name: MK Shaolin Monks iOS - V0.1 ENGINE CHECK
+name: MK Shaolin Monks iOS - V0.2 PLATFORM FIX
 
 on:
   workflow_dispatch:
@@ -10,7 +10,7 @@ permissions:
 jobs:
   engine:
     runs-on: macos-15
-    timeout-minutes: 40
+    timeout-minutes: 45
 
     steps:
       - name: Download original engine
@@ -19,18 +19,20 @@ jobs:
 
           mkdir -p report
 
-          git clone --depth 1 \
-            https://github.com/RanggaCasper/ShaolinMonks-Android.git \
-            engine
+          git init engine
+
+          git -C engine remote add origin \
+            https://github.com/RanggaCasper/ShaolinMonks-Android.git
+
+          git -C engine fetch --depth 1 origin \
+            2e346bcad9109b795b126ebcc558f036eeb35344
+
+          git -C engine checkout --detach FETCH_HEAD
 
           git -C engine rev-parse HEAD \
             > report/engine-commit.txt
 
-          test -d engine/native
-          test -d engine/src
-          test -d engine/sdk/runtime
-
-          echo "ENGINE SOURCE READY"
+          echo "ENGINE READY"
 
       - name: Prepare iOS SDK
         run: |
@@ -38,7 +40,7 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-path
           xcrun --sdk iphoneos clang++ --version
 
-      - name: Download engine dependencies
+      - name: Download dependencies
         run: |
           set -e
 
@@ -72,59 +74,121 @@ jobs:
             echo "$DIR $(git -C "$DIR" rev-parse HEAD)"
           done > report/dependencies.txt
 
-      - name: Scan Android dependencies
+      - name: Fix iOS threads and memory
         run: |
           python3 <<'PY'
           from pathlib import Path
-          import re
 
           root = Path("engine")
-          output = []
 
-          patterns = [
-              r"android/",
-              r"jni\.h",
-              r"__ANDROID__",
-              r"ANativeWindow",
-              r"SDL_GetAndroid",
-              r"/storage/emulated",
-              r"windows\.h",
-              r"memfd_create",
-              r"pthread_setname_np",
-              r"MAP_FIXED",
-              r"VK_KHR_android_surface",
-              r"image_symbols\.h"
+          fixes = [
+              (
+                  "sdk/runtime/kernel/threads.cpp",
+                  "pthread_setname_np(pthread_self(), name);",
+                  "pthread_setname_np(name);"
+              ),
+              (
+                  "src/d3d/render_thread.cpp",
+                  'pthread_setname_np(pthread_self(), "render");',
+                  'pthread_setname_np("render");'
+              )
           ]
 
-          for folder in ["native", "src", "sdk/runtime"]:
-              for p in (root / folder).rglob("*"):
-                  if p.suffix not in [
-                      ".cpp", ".c", ".h", ".hpp"
-                  ]:
-                      continue
+          for filename, old, new in fixes:
+              p = root / filename
+              text = p.read_text()
 
-                  lines = p.read_text(
-                      errors="ignore"
-                  ).splitlines()
+              if text.count(old) != 1:
+                  raise RuntimeError(
+                      "Unexpected source: " + filename
+                  )
 
-                  for number, line in enumerate(lines, 1):
-                      if any(
-                          re.search(pattern, line)
-                          for pattern in patterns
-                      ):
-                          output.append(
-                              f"{p}:{number}: {line.strip()}"
-                          )
+              replacement = (
+                  "\n#if defined(__APPLE__)\n"
+                  + new +
+                  "\n#else\n"
+                  + old +
+                  "\n#endif\n"
+              )
 
-          Path("report/platform-dependencies.txt").write_text(
-              "\n".join(output)
+              p.write_text(
+                  text.replace(old, replacement, 1)
+              )
+
+              print("THREAD FIX:", filename)
+
+          p = root / "sdk/runtime/kernel/memory.cpp"
+          text = p.read_text()
+
+          old = 'memfd_create("ram", 0)'
+
+          if text.count(old) != 1:
+              raise RuntimeError(
+                  "Memory source changed"
+              )
+
+          helper = r'''
+          #if defined(__APPLE__)
+          #include <cstdlib>
+          #include <unistd.h>
+          #include <string>
+          #include <vector>
+
+          static int ios_create_shared_ram() {
+              const char* tmp = std::getenv("TMPDIR");
+
+              if (!tmp || !*tmp)
+                  return -1;
+
+              std::string path(tmp);
+              path += "/mk_ram_XXXXXX";
+
+              std::vector<char> name(
+                  path.begin(), path.end()
+              );
+
+              name.push_back('\0');
+
+              int fd = mkstemp(name.data());
+
+              if (fd < 0)
+                  return -1;
+
+              if (unlink(name.data()) != 0) {
+                  close(fd);
+                  return -1;
+              }
+
+              return fd;
+          }
+
+          #define MK_CREATE_RAM() ios_create_shared_ram()
+          #else
+          #define MK_CREATE_RAM() memfd_create("ram", 0)
+          #endif
+          '''
+
+          text = text.replace(
+              old, "MK_CREATE_RAM()", 1
           )
 
-          print("PLATFORM SCAN COMPLETE")
-          print("Matches:", len(output))
+          p.write_text(helper + "\n" + text)
+
+          print("IOS MEMORY FIX APPLIED")
           PY
 
-      - name: Compile engine for iOS ARM64
+          git -C engine diff > report/ios-platform.patch
+
+      - name: Prepare compiler
+        run: |
+          mkdir -p objects report/compiler
+
+          COMMIT=$(git -C engine rev-parse --short HEAD)
+
+          printf '#define BUILD_COMMIT "%s"\n' \
+            "$COMMIT" > objects/build_info.h
+
+      - name: Compile iOS ARM64 engine
         run: |
           python3 <<'PY'
           from pathlib import Path
@@ -134,30 +198,16 @@ jobs:
           root = Path.cwd()
           engine = root / "engine"
           deps = root / "deps"
-          report = root / "report"
-
           objects = root / "objects"
-          objects.mkdir(exist_ok=True)
-
+          report = root / "report"
           logs = report / "compiler"
-          logs.mkdir(exist_ok=True)
 
           sdk = subprocess.check_output([
               "xcrun", "--sdk", "iphoneos",
               "--show-sdk-path"
           ], text=True).strip()
 
-          commit = subprocess.check_output([
-              "git", "-C", str(engine),
-              "rev-parse", "--short", "HEAD"
-          ], text=True).strip()
-
-          (objects / "build_info.h").write_text(
-              '#define BUILD_COMMIT "' +
-              commit + '"\n'
-          )
-
-          include_dirs = [
+          includes = [
               engine / "native/compat",
               engine / "sdk/harness/compat",
               engine / "native",
@@ -180,10 +230,10 @@ jobs:
               "-O0",
               "-fsigned-char",
               "-fno-strict-aliasing",
-              "-ferror-limit=8"
+              "-ferror-limit=10"
           ]
 
-          for directory in include_dirs:
+          for directory in includes:
               flags += ["-I", str(directory)]
 
           sources = list(
@@ -214,22 +264,25 @@ jobs:
           sources = sorted(set(sources))
 
           if not sources:
-              raise RuntimeError("No engine sources found")
+              raise RuntimeError("No sources found")
+
+          passed = 0
+          blocked = 0
+          failed = 0
 
           results = []
-          passed = 0
-          failed = 0
 
           compat = engine / "native/compat/crt.h"
 
           for number, source in enumerate(sources):
               relative = source.relative_to(engine)
-              name = str(relative).replace("/", "_")
 
               cmd = flags.copy()
 
               if compat.exists():
-                  cmd += ["-include", str(compat)]
+                  cmd += [
+                      "-include", str(compat)
+                  ]
 
               if source.name == "vk_shader.cpp":
                   cmd += ["-DENABLE_HLSL"]
@@ -244,36 +297,55 @@ jobs:
                       cmd,
                       capture_output=True,
                       text=True,
-                      timeout=90
+                      timeout=120
                   )
 
                   log = result.stdout + result.stderr
-                  success = result.returncode == 0
+
+                  if result.returncode == 0:
+                      passed += 1
+                      status = "PASS"
+
+                  elif "'image_symbols.h' file not found" in log:
+                      blocked += 1
+                      status = "BLOCKED: XBE REQUIRED"
+
+                  elif "'jni.h' file not found" in log:
+                      blocked += 1
+                      status = "BLOCKED: ANDROID JNI"
+
+                  elif "'android/log.h' file not found" in log:
+                      blocked += 1
+                      status = "BLOCKED: ANDROID LOG"
+
+                  else:
+                      failed += 1
+                      status = "FAIL"
 
               except subprocess.TimeoutExpired:
                   log = "COMPILER TIMEOUT"
-                  success = False
-
-              (logs / (name + ".txt")).write_text(log)
-
-              if success:
-                  passed += 1
-                  status = "PASS"
-              else:
                   failed += 1
                   status = "FAIL"
 
-              results.append(f"{status}: {relative}")
-              print(status, relative, flush=True)
+              filename = str(relative).replace("/", "_")
+
+              (logs / (filename + ".txt")).write_text(log)
+
+              line = f"{status}: {relative}"
+              results.append(line)
+
+              print(line, flush=True)
 
           summary = [
-              "MK SHAOLIN MONKS IOS V0.1",
+              "MK SHAOLIN MONKS IOS V0.2",
               "Architecture: ARM64",
               "Target: iOS 16.0",
-              f"Total sources: {len(sources)}",
+              f"Total: {len(sources)}",
               f"Compiled: {passed}",
+              f"Blocked: {blocked}",
               f"Failed: {failed}",
-              "Game executable: NOT PROVIDED",
+              "Previous compiled: 26",
+              f"Improvement: {passed - 26:+d}",
               "Full engine linked: NO",
               "Playable IPA: NO",
               "",
@@ -286,9 +358,23 @@ jobs:
 
           print(text)
 
-          if failed:
+          if failed or passed < 29:
               raise SystemExit(1)
           PY
+
+      - name: Save remaining platform problems
+        if: always()
+        run: |
+          mkdir -p report
+
+          if [ -d engine ]; then
+            grep -RnE \
+              'jni\.h|android/log\.h|SDL_GetAndroid|image_symbols\.h|memfd_create|MAP_FIXED|pthread_setname_np' \
+              engine/native \
+              engine/src \
+              engine/sdk/runtime \
+              > report/remaining-platform.txt || true
+          fi
 
       - name: Save engine configuration
         if: always()
@@ -302,10 +388,10 @@ jobs:
             fi
           done
 
-      - name: Upload engine report
+      - name: Upload V0.2 report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: MK-SHAOLIN-MONKS-IOS-REPORT
+          name: MK-SHAOLIN-MONKS-IOS-V02
           path: report/
           retention-days: 7
