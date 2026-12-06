@@ -1,5 +1,5 @@
 
-name: MK Shaolin Monks iOS - V0.2 PLATFORM FIX
+name: MK Shaolin Monks iOS - V0.3 NATIVE HOST FIX
 
 on:
   workflow_dispatch:
@@ -10,13 +10,12 @@ permissions:
 jobs:
   engine:
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 50
 
     steps:
-      - name: Download original engine
+      - name: Download engine
         run: |
           set -e
-
           mkdir -p report
 
           git init engine
@@ -31,8 +30,6 @@ jobs:
 
           git -C engine rev-parse HEAD \
             > report/engine-commit.txt
-
-          echo "ENGINE READY"
 
       - name: Prepare iOS SDK
         run: |
@@ -74,7 +71,7 @@ jobs:
             echo "$DIR $(git -C "$DIR" rev-parse HEAD)"
           done > report/dependencies.txt
 
-      - name: Fix iOS threads and memory
+      - name: Restore V0.2 platform fixes
         run: |
           python3 <<'PY'
           from pathlib import Path
@@ -98,10 +95,7 @@ jobs:
               p = root / filename
               text = p.read_text()
 
-              if text.count(old) != 1:
-                  raise RuntimeError(
-                      "Unexpected source: " + filename
-                  )
+              assert text.count(old) == 1, filename
 
               replacement = (
                   "\n#if defined(__APPLE__)\n"
@@ -115,17 +109,11 @@ jobs:
                   text.replace(old, replacement, 1)
               )
 
-              print("THREAD FIX:", filename)
-
           p = root / "sdk/runtime/kernel/memory.cpp"
           text = p.read_text()
 
           old = 'memfd_create("ram", 0)'
-
-          if text.count(old) != 1:
-              raise RuntimeError(
-                  "Memory source changed"
-              )
+          assert text.count(old) == 1
 
           helper = r'''
           #if defined(__APPLE__)
@@ -174,12 +162,357 @@ jobs:
 
           p.write_text(helper + "\n" + text)
 
-          print("IOS MEMORY FIX APPLIED")
+          print("V0.2 FIXES RESTORED")
+          PY
+
+      - name: Fix native iOS input
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+
+          p = Path("engine/native/input.cpp")
+          text = p.read_text()
+
+          text = text.replace(
+              "#include <jni.h>",
+              "#if defined(__ANDROID__)\n"
+              "#include <jni.h>\n"
+              "#endif"
+          )
+
+          start = text.index(
+              'extern "C" JNIEXPORT'
+          )
+
+          end = text.index(
+              "void Init() {",
+              start
+          )
+
+          text = (
+              text[:start]
+              + "#if defined(__ANDROID__)\n"
+              + text[start:end]
+              + "#endif\n\n"
+              + text[end:]
+          )
+
+          p.write_text(text)
+
+          print("SDL GAMEPAD AND TOUCH INPUT PRESERVED")
+          PY
+
+      - name: Add iOS performance monitoring
+        run: |
+          cat > engine/native/stats.cpp <<'CPP'
+          #include <SDL3/SDL.h>
+          #include <sys/resource.h>
+          #include <algorithm>
+          #include <atomic>
+          #include <chrono>
+
+          namespace host {
+
+          float VulkanGpuLoad();
+
+          namespace {
+
+          std::atomic<float> g_cpu{-1};
+          std::atomic<float> g_gpu{-1};
+
+          double CpuSeconds() {
+              struct rusage r{};
+
+              if (getrusage(RUSAGE_SELF, &r) != 0)
+                  return -1;
+
+              return
+                  double(r.ru_utime.tv_sec) +
+                  double(r.ru_utime.tv_usec) / 1e6 +
+                  double(r.ru_stime.tv_sec) +
+                  double(r.ru_stime.tv_usec) / 1e6;
+          }
+
+          }
+
+          void SamplePerf() {
+              using clock = std::chrono::steady_clock;
+
+              static auto last = clock::now();
+              static double previous = CpuSeconds();
+
+              auto now = clock::now();
+
+              double dt =
+                  std::chrono::duration<double>(
+                      now - last
+                  ).count();
+
+              if (dt < 1.0)
+                  return;
+
+              double cpu = CpuSeconds();
+
+              int cores = std::max(
+                  1, SDL_GetNumLogicalCPUCores()
+              );
+
+              if (cpu >= 0 && previous >= 0) {
+                  g_cpu = std::clamp(
+                      float(
+                          100.0 * (cpu - previous)
+                          / (dt * cores)
+                      ),
+                      0.0f,
+                      100.0f
+                  );
+              }
+
+              previous = cpu;
+              last = now;
+
+              g_gpu = VulkanGpuLoad();
+          }
+
+          float CpuLoad() { return g_cpu.load(); }
+          float GpuLoad() { return g_gpu.load(); }
+
+          // Temperature unavailable through public API.
+          float CpuTemp() { return -1.0f; }
+          float GpuTemp() { return -1.0f; }
+          float BatteryTemp() { return -1.0f; }
+
+          }
+          CPP
+
+      - name: Configure offline update menu
+        run: |
+          cat > engine/native/update.cpp <<'CPP'
+          #include <SDL3/SDL.h>
+
+          namespace host {
+
+          void CheckForUpdates() {
+              SDL_ShowSimpleMessageBox(
+                  SDL_MESSAGEBOX_INFORMATION,
+                  "Shaolin Monks",
+                  "Offline iOS development build.",
+                  nullptr
+              );
+          }
+
+          }
+          CPP
+
+      - name: Adapt iOS game file paths
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+
+          p = Path("engine/native/game_files.cpp")
+          text = p.read_text()
+
+          text = text.replace(
+              "#include <jni.h>", ""
+          )
+
+          start = text.index(
+              "constexpr const char* kShared"
+          )
+
+          end = text.index(
+              "std::string Sha1(",
+              start
+          )
+
+          replacement = r'''
+          std::vector<fs::path> AssetFolders() {
+              const auto root = ExeDir();
+
+              return {
+                  root,
+                  root / "assets",
+                  root / "ShaolinMonks",
+                  root / "ShaolinMonks" / "assets"
+              };
+          }
+
+          '''
+
+          text = (
+              text[:start]
+              + replacement
+              + text[end:]
+          )
+
+          start = text.index(
+              "void WaitForGame() {"
+          )
+
+          end = text.index(
+              "bool AskOtherRelease(",
+              start
+          )
+
+          replacement = r'''
+          void WaitForGame() {
+              static bool logged = false;
+
+              if (!logged) {
+                  LOGE(
+                      "game: add original Xbox files to %s",
+                      ExeDir().string().c_str()
+                  );
+                  logged = true;
+              }
+
+              for (int i = 0; i < 10; i++) {
+                  SDL_Event e;
+
+                  while (SDL_PollEvent(&e)) {
+                      if (
+                          e.type == SDL_EVENT_QUIT ||
+                          e.type == SDL_EVENT_TERMINATING
+                      ) {
+                          logx::Flush();
+                          std::_Exit(0);
+                      }
+                  }
+
+                  SDL_Delay(100);
+              }
+          }
+
+          '''
+
+          text = (
+              text[:start]
+              + replacement
+              + text[end:]
+          )
+
+          text = "#include <cstdlib>\n" + text
+
+          p.write_text(text)
+
+          print("IOS GAME PATHS PREPARED")
+          PY
+
+      - name: Adapt native iOS host
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+
+          p = Path("engine/native/main.cpp")
+          text = p.read_text()
+
+          text = text.replace(
+              "#include <android/log.h>", ""
+          )
+
+          text = text.replace(
+              "#include <sys/system_properties.h>",
+              "#include <cstdlib>\n"
+              "#include <stdexcept>\n"
+              "#include <filesystem>"
+          )
+
+          start = text.index(
+              "void LogToLogcat() {"
+          )
+
+          end = text.index(
+              "void SetForeground(",
+              start
+          )
+
+          text = text[:start] + text[end:]
+
+          text = text.replace(
+              "    LogToLogcat();", ""
+          )
+
+          start = text.index(
+              '    LOGR("Device:'
+          )
+
+          end = text.index(
+              '    LOGR("RAM:',
+              start
+          )
+
+          text = (
+              text[:start]
+              + '    LOGR("Platform: %s", '
+                'SDL_GetPlatform());\n'
+              + '    LOGR("CPU cores: %d", '
+                'SDL_GetNumLogicalCPUCores());\n'
+              + text[end:]
+          )
+
+          start = text.index(
+              "std::filesystem::path ExeDir() {"
+          )
+
+          end = text.index(
+              "int Instance()",
+              start
+          )
+
+          replacement = r'''
+          std::filesystem::path ExeDir() {
+              const char* home = std::getenv("HOME");
+
+              if (!home || !*home)
+                  throw std::runtime_error(
+                      "iOS HOME unavailable"
+                  );
+
+              auto path =
+                  std::filesystem::path(home)
+                  / "Documents";
+
+              std::filesystem::create_directories(path);
+
+              return path;
+          }
+
+          '''
+
+          text = (
+              text[:start]
+              + replacement
+              + text[end:]
+          )
+
+          text = text.replace(
+              'SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");',
+              ""
+          )
+
+          text = text.replace(
+              '__android_log_print(ANDROID_LOG_ERROR, "BLACK",',
+              'SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,'
+          )
+
+          text = text.replace(
+              '"android_sdl3"',
+              '"ios_sdl3"'
+          )
+
+          text = text.replace(
+              "Android is low on memory",
+              "iOS is low on memory"
+          )
+
+          p.write_text(text)
+
+          print("IOS NATIVE HOST PREPARED")
           PY
 
           git -C engine diff > report/ios-platform.patch
 
-      - name: Prepare compiler
+      - name: Prepare ARM64 compiler
         run: |
           mkdir -p objects report/compiler
 
@@ -188,7 +521,7 @@ jobs:
           printf '#define BUILD_COMMIT "%s"\n' \
             "$COMMIT" > objects/build_info.h
 
-      - name: Compile iOS ARM64 engine
+      - name: Compile native iOS engine
         run: |
           python3 <<'PY'
           from pathlib import Path
@@ -200,7 +533,6 @@ jobs:
           deps = root / "deps"
           objects = root / "objects"
           report = root / "report"
-          logs = report / "compiler"
 
           sdk = subprocess.check_output([
               "xcrun", "--sdk", "iphoneos",
@@ -263,26 +595,22 @@ jobs:
 
           sources = sorted(set(sources))
 
-          if not sources:
-              raise RuntimeError("No sources found")
+          assert sources, "No engine sources"
 
           passed = 0
           blocked = 0
           failed = 0
-
           results = []
-
-          compat = engine / "native/compat/crt.h"
 
           for number, source in enumerate(sources):
               relative = source.relative_to(engine)
 
               cmd = flags.copy()
 
+              compat = engine / "native/compat/crt.h"
+
               if compat.exists():
-                  cmd += [
-                      "-include", str(compat)
-                  ]
+                  cmd += ["-include", str(compat)]
 
               if source.name == "vk_shader.cpp":
                   cmd += ["-DENABLE_HLSL"]
@@ -310,14 +638,6 @@ jobs:
                       blocked += 1
                       status = "BLOCKED: XBE REQUIRED"
 
-                  elif "'jni.h' file not found" in log:
-                      blocked += 1
-                      status = "BLOCKED: ANDROID JNI"
-
-                  elif "'android/log.h' file not found" in log:
-                      blocked += 1
-                      status = "BLOCKED: ANDROID LOG"
-
                   else:
                       failed += 1
                       status = "FAIL"
@@ -329,23 +649,26 @@ jobs:
 
               filename = str(relative).replace("/", "_")
 
-              (logs / (filename + ".txt")).write_text(log)
+              (
+                  report / "compiler" /
+                  (filename + ".txt")
+              ).write_text(log)
 
               line = f"{status}: {relative}"
-              results.append(line)
 
+              results.append(line)
               print(line, flush=True)
 
           summary = [
-              "MK SHAOLIN MONKS IOS V0.2",
+              "MK SHAOLIN MONKS IOS V0.3",
               "Architecture: ARM64",
               "Target: iOS 16.0",
               f"Total: {len(sources)}",
               f"Compiled: {passed}",
               f"Blocked: {blocked}",
               f"Failed: {failed}",
-              "Previous compiled: 26",
-              f"Improvement: {passed - 26:+d}",
+              "Previous compiled: 29",
+              f"Improvement: {passed - 29:+d}",
               "Full engine linked: NO",
               "Playable IPA: NO",
               "",
@@ -358,22 +681,25 @@ jobs:
 
           print(text)
 
-          if failed or passed < 29:
+          if failed or passed < 32:
               raise SystemExit(1)
           PY
 
-      - name: Save remaining platform problems
+      - name: Save remaining dependencies
         if: always()
         run: |
           mkdir -p report
 
           if [ -d engine ]; then
             grep -RnE \
-              'jni\.h|android/log\.h|SDL_GetAndroid|image_symbols\.h|memfd_create|MAP_FIXED|pthread_setname_np' \
+              'jni\.h|android/log\.h|SDL_GetAndroid|image_symbols\.h|VK_KHR_android_surface' \
               engine/native \
               engine/src \
               engine/sdk/runtime \
               > report/remaining-platform.txt || true
+
+            git -C engine diff \
+              > report/ios-platform.patch
           fi
 
       - name: Save engine configuration
@@ -388,10 +714,10 @@ jobs:
             fi
           done
 
-      - name: Upload V0.2 report
+      - name: Upload V0.3 report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: MK-SHAOLIN-MONKS-IOS-V02
+          name: MK-SHAOLIN-MONKS-IOS-V03
           path: report/
           retention-days: 7
