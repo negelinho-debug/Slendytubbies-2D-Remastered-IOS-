@@ -1,0 +1,96 @@
+name: BLUE SHIFT iOS - Files Check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  extract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake build-essential \
+            libboost-all-dev liblzma-dev \
+            zlib1g-dev libbz2-dev
+
+      - name: Build InnoExtract
+        run: |
+          git clone --depth 1 --branch v1.13.0 \
+            https://github.com/crazy-max/innoextract.git
+          cmake -S innoextract -B build \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j2
+          sudo cmake --install build
+          innoextract --version
+
+      - name: Download installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p input
+          gh release download bshift-files \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "half_life_blue_shift.exe" \
+            --dir input
+
+      - name: Extract and check files
+        run: |
+          mkdir -p extracted report
+
+          set +e
+          innoextract \
+            --output-dir extracted \
+            input/half_life_blue_shift.exe \
+            > report/extraction.log 2>&1
+          RESULT=$?
+          set -e
+
+          {
+            echo "BLUE SHIFT IOS CHECK"
+            echo "===================="
+            echo "Extraction code: $RESULT"
+
+            echo ""
+            echo "GAME DIRECTORIES"
+            find extracted -type d \
+              \( -iname bshift -o -iname valve \)
+
+            echo ""
+            echo "GAME CONFIG"
+            find extracted -iname liblist.gam
+
+            echo ""
+            echo "MAPS"
+            find extracted -iname "*.bsp"
+
+            echo ""
+            echo "PAK FILES"
+            find extracted -iname "*.pak"
+
+            echo ""
+            echo "GAME SIZE"
+            du -sh extracted
+
+            echo ""
+            echo "TOTAL MAPS"
+            find extracted -iname "*.bsp" | wc -l
+
+          } > report/REPORT.txt
+
+          cat report/REPORT.txt
+          tail -n 30 report/extraction.log
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: BLUE-SHIFT-REPORT
+          path: report/
+          retention-days: 1
