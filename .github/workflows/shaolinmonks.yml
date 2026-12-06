@@ -1,5 +1,5 @@
 
-name: MK Shaolin Monks iOS - V0.3 NATIVE HOST FIX
+name: MK Shaolin Monks iOS - V0.4 GAME RECOMPILATION
 
 on:
   workflow_dispatch:
@@ -8,716 +8,269 @@ permissions:
   contents: read
 
 jobs:
-  engine:
-    runs-on: macos-15
-    timeout-minutes: 50
+  recompile:
+    runs-on: windows-2022
+    timeout-minutes: 90
+
+    defaults:
+      run:
+        shell: pwsh
 
     steps:
-      - name: Download engine
+      - name: Download original engine
         run: |
-          set -e
-          mkdir -p report
+          New-Item -ItemType Directory -Force report
 
           git init engine
 
-          git -C engine remote add origin \
+          git -C engine remote add origin `
             https://github.com/RanggaCasper/ShaolinMonks-Android.git
 
-          git -C engine fetch --depth 1 origin \
+          git -C engine fetch --depth 1 origin `
             2e346bcad9109b795b126ebcc558f036eeb35344
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Engine download failed"
+          }
 
           git -C engine checkout --detach FETCH_HEAD
 
-          git -C engine rev-parse HEAD \
-            > report/engine-commit.txt
-
-      - name: Prepare iOS SDK
-        run: |
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-path
-          xcrun --sdk iphoneos clang++ --version
-
-      - name: Download dependencies
-        run: |
-          set -e
-
-          mkdir -p deps
-
-          git clone --depth 1 \
-            --branch release-3.4.16 \
-            https://github.com/libsdl-org/SDL.git \
-            deps/SDL
-
-          git clone --depth 1 \
-            https://github.com/KhronosGroup/Vulkan-Headers.git \
-            deps/Vulkan-Headers
-
-          git clone --depth 1 \
-            --branch 16.0.0 \
-            https://github.com/KhronosGroup/glslang.git \
-            deps/glslang
-
-          git clone --depth 1 \
-            --branch v3.4.0 \
-            https://github.com/marzer/tomlplusplus.git \
-            deps/tomlplusplus
-
-          git clone --depth 1 \
-            --branch v1.91.0 \
-            https://github.com/ocornut/imgui.git \
-            deps/imgui
-
-          for DIR in deps/*; do
-            echo "$DIR $(git -C "$DIR" rev-parse HEAD)"
-          done > report/dependencies.txt
-
-      - name: Restore V0.2 platform fixes
-        run: |
-          python3 <<'PY'
-          from pathlib import Path
-
-          root = Path("engine")
-
-          fixes = [
-              (
-                  "sdk/runtime/kernel/threads.cpp",
-                  "pthread_setname_np(pthread_self(), name);",
-                  "pthread_setname_np(name);"
-              ),
-              (
-                  "src/d3d/render_thread.cpp",
-                  'pthread_setname_np(pthread_self(), "render");',
-                  'pthread_setname_np("render");'
-              )
-          ]
-
-          for filename, old, new in fixes:
-              p = root / filename
-              text = p.read_text()
-
-              assert text.count(old) == 1, filename
-
-              replacement = (
-                  "\n#if defined(__APPLE__)\n"
-                  + new +
-                  "\n#else\n"
-                  + old +
-                  "\n#endif\n"
-              )
-
-              p.write_text(
-                  text.replace(old, replacement, 1)
-              )
-
-          p = root / "sdk/runtime/kernel/memory.cpp"
-          text = p.read_text()
-
-          old = 'memfd_create("ram", 0)'
-          assert text.count(old) == 1
-
-          helper = r'''
-          #if defined(__APPLE__)
-          #include <cstdlib>
-          #include <unistd.h>
-          #include <string>
-          #include <vector>
-
-          static int ios_create_shared_ram() {
-              const char* tmp = std::getenv("TMPDIR");
-
-              if (!tmp || !*tmp)
-                  return -1;
-
-              std::string path(tmp);
-              path += "/mk_ram_XXXXXX";
-
-              std::vector<char> name(
-                  path.begin(), path.end()
-              );
-
-              name.push_back('\0');
-
-              int fd = mkstemp(name.data());
-
-              if (fd < 0)
-                  return -1;
-
-              if (unlink(name.data()) != 0) {
-                  close(fd);
-                  return -1;
-              }
-
-              return fd;
+          if ($LASTEXITCODE -ne 0) {
+            throw "Engine checkout failed"
           }
 
-          #define MK_CREATE_RAM() ios_create_shared_ram()
-          #else
-          #define MK_CREATE_RAM() memfd_create("ram", 0)
-          #endif
-          '''
+          git -C engine rev-parse HEAD |
+            Set-Content report/engine-commit.txt
 
-          text = text.replace(
-              old, "MK_CREATE_RAM()", 1
-          )
+          "ENGINE READY" |
+            Set-Content report/STATUS.txt
 
-          p.write_text(helper + "\n" + text)
-
-          print("V0.2 FIXES RESTORED")
-          PY
-
-      - name: Fix native iOS input
+      - name: Download protected game input
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCHIVE_PASSWORD: ${{ secrets.ARCHIVE_PASSWORD }}
         run: |
-          python3 <<'PY'
-          from pathlib import Path
-
-          p = Path("engine/native/input.cpp")
-          text = p.read_text()
-
-          text = text.replace(
-              "#include <jni.h>",
-              "#if defined(__ANDROID__)\n"
-              "#include <jni.h>\n"
-              "#endif"
-          )
-
-          start = text.index(
-              'extern "C" JNIEXPORT'
-          )
-
-          end = text.index(
-              "void Init() {",
-              start
-          )
-
-          text = (
-              text[:start]
-              + "#if defined(__ANDROID__)\n"
-              + text[start:end]
-              + "#endif\n\n"
-              + text[end:]
-          )
-
-          p.write_text(text)
-
-          print("SDL GAMEPAD AND TOUCH INPUT PRESERVED")
-          PY
-
-      - name: Add iOS performance monitoring
-        run: |
-          cat > engine/native/stats.cpp <<'CPP'
-          #include <SDL3/SDL.h>
-          #include <sys/resource.h>
-          #include <algorithm>
-          #include <atomic>
-          #include <chrono>
-
-          namespace host {
-
-          float VulkanGpuLoad();
-
-          namespace {
-
-          std::atomic<float> g_cpu{-1};
-          std::atomic<float> g_gpu{-1};
-
-          double CpuSeconds() {
-              struct rusage r{};
-
-              if (getrusage(RUSAGE_SELF, &r) != 0)
-                  return -1;
-
-              return
-                  double(r.ru_utime.tv_sec) +
-                  double(r.ru_utime.tv_usec) / 1e6 +
-                  double(r.ru_stime.tv_sec) +
-                  double(r.ru_stime.tv_usec) / 1e6;
+          if ($env:ARCHIVE_PASSWORD.Length -lt 20) {
+            throw "ARCHIVE_PASSWORD requires 20 characters"
           }
 
+          gh release download v0.4 `
+            --repo "$env:GITHUB_REPOSITORY" `
+            --pattern "game-input.7z"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Game input archive not found"
           }
 
-          void SamplePerf() {
-              using clock = std::chrono::steady_clock;
+          $seven = "C:\Program Files\7-Zip\7z.exe"
 
-              static auto last = clock::now();
-              static double previous = CpuSeconds();
+          & $seven x game-input.7z `
+            "-p$env:ARCHIVE_PASSWORD" `
+            "-oinput" -y
 
-              auto now = clock::now();
-
-              double dt =
-                  std::chrono::duration<double>(
-                      now - last
-                  ).count();
-
-              if (dt < 1.0)
-                  return;
-
-              double cpu = CpuSeconds();
-
-              int cores = std::max(
-                  1, SDL_GetNumLogicalCPUCores()
-              );
-
-              if (cpu >= 0 && previous >= 0) {
-                  g_cpu = std::clamp(
-                      float(
-                          100.0 * (cpu - previous)
-                          / (dt * cores)
-                      ),
-                      0.0f,
-                      100.0f
-                  );
-              }
-
-              previous = cpu;
-              last = now;
-
-              g_gpu = VulkanGpuLoad();
+          if ($LASTEXITCODE -ne 0) {
+            throw "Archive extraction failed"
           }
 
-          float CpuLoad() { return g_cpu.load(); }
-          float GpuLoad() { return g_gpu.load(); }
+          "GAME INPUT EXTRACTED" |
+            Add-Content report/STATUS.txt
 
-          // Temperature unavailable through public API.
-          float CpuTemp() { return -1.0f; }
-          float GpuTemp() { return -1.0f; }
-          float BatteryTemp() { return -1.0f; }
-
-          }
-          CPP
-
-      - name: Configure offline update menu
+      - name: Prepare original Xbox executable
         run: |
-          cat > engine/native/update.cpp <<'CPP'
-          #include <SDL3/SDL.h>
+          New-Item -ItemType Directory -Force engine/assets
 
-          namespace host {
+          $xbe = Get-ChildItem input `
+            -Recurse -File -Filter default.xbe |
+            Select-Object -First 1
 
-          void CheckForUpdates() {
-              SDL_ShowSimpleMessageBox(
-                  SDL_MESSAGEBOX_INFORMATION,
-                  "Shaolin Monks",
-                  "Offline iOS development build.",
-                  nullptr
-              );
+          if ($xbe) {
+            Copy-Item $xbe.FullName `
+              engine/assets/default.xbe
+          } else {
+            $iso = Get-ChildItem input `
+              -Recurse -File -Filter *.iso |
+              Select-Object -First 1
+
+            if (-not $iso) {
+              throw "No Xbox ISO or default.xbe found"
+            }
+
+            python -I engine/tools/xdvdfs.py `
+              "$($iso.FullName)" `
+              default.xbe `
+              engine/assets/default.xbe
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "Xbox ISO extraction failed"
+            }
           }
 
-          }
-          CPP
-
-      - name: Adapt iOS game file paths
-        run: |
-          python3 <<'PY'
-          from pathlib import Path
-
-          p = Path("engine/native/game_files.cpp")
-          text = p.read_text()
-
-          text = text.replace(
-              "#include <jni.h>", ""
-          )
-
-          start = text.index(
-              "constexpr const char* kShared"
-          )
-
-          end = text.index(
-              "std::string Sha1(",
-              start
-          )
-
-          replacement = r'''
-          std::vector<fs::path> AssetFolders() {
-              const auto root = ExeDir();
-
-              return {
-                  root,
-                  root / "assets",
-                  root / "ShaolinMonks",
-                  root / "ShaolinMonks" / "assets"
-              };
+          if (-not (Test-Path engine/assets/default.xbe)) {
+            throw "default.xbe not found"
           }
 
-          '''
+          $hash = (
+            Get-FileHash engine/assets/default.xbe `
+              -Algorithm SHA1
+          ).Hash.ToLower()
 
-          text = (
-              text[:start]
-              + replacement
-              + text[end:]
-          )
+          $expected = "20e283c44fdb6062a760e4732d765036bac18067"
 
-          start = text.index(
-              "void WaitForGame() {"
-          )
-
-          end = text.index(
-              "bool AskOtherRelease(",
-              start
-          )
-
-          replacement = r'''
-          void WaitForGame() {
-              static bool logged = false;
-
-              if (!logged) {
-                  LOGE(
-                      "game: add original Xbox files to %s",
-                      ExeDir().string().c_str()
-                  );
-                  logged = true;
-              }
-
-              for (int i = 0; i < 10; i++) {
-                  SDL_Event e;
-
-                  while (SDL_PollEvent(&e)) {
-                      if (
-                          e.type == SDL_EVENT_QUIT ||
-                          e.type == SDL_EVENT_TERMINATING
-                      ) {
-                          logx::Flush();
-                          std::_Exit(0);
-                      }
-                  }
-
-                  SDL_Delay(100);
-              }
+          if ($hash -ne $expected) {
+            throw "Unsupported Xbox executable version"
           }
 
-          '''
+          $hash | Set-Content report/xbe-sha1.txt
 
-          text = (
-              text[:start]
-              + replacement
-              + text[end:]
-          )
+          "XBE VERSION VERIFIED" |
+            Add-Content report/STATUS.txt
 
-          text = "#include <cstdlib>\n" + text
-
-          p.write_text(text)
-
-          print("IOS GAME PATHS PREPARED")
-          PY
-
-      - name: Adapt native iOS host
+      - name: Build Xbox recompiler
         run: |
-          python3 <<'PY'
-          from pathlib import Path
+          cmake -S engine/tools -B recomp-tools `
+            -G "Visual Studio 17 2022" `
+            -A x64 `
+            -T ClangCL
 
-          p = Path("engine/native/main.cpp")
-          text = p.read_text()
-
-          text = text.replace(
-              "#include <android/log.h>", ""
-          )
-
-          text = text.replace(
-              "#include <sys/system_properties.h>",
-              "#include <cstdlib>\n"
-              "#include <stdexcept>\n"
-              "#include <filesystem>"
-          )
-
-          start = text.index(
-              "void LogToLogcat() {"
-          )
-
-          end = text.index(
-              "void SetForeground(",
-              start
-          )
-
-          text = text[:start] + text[end:]
-
-          text = text.replace(
-              "    LogToLogcat();", ""
-          )
-
-          start = text.index(
-              '    LOGR("Device:'
-          )
-
-          end = text.index(
-              '    LOGR("RAM:',
-              start
-          )
-
-          text = (
-              text[:start]
-              + '    LOGR("Platform: %s", '
-                'SDL_GetPlatform());\n'
-              + '    LOGR("CPU cores: %d", '
-                'SDL_GetNumLogicalCPUCores());\n'
-              + text[end:]
-          )
-
-          start = text.index(
-              "std::filesystem::path ExeDir() {"
-          )
-
-          end = text.index(
-              "int Instance()",
-              start
-          )
-
-          replacement = r'''
-          std::filesystem::path ExeDir() {
-              const char* home = std::getenv("HOME");
-
-              if (!home || !*home)
-                  throw std::runtime_error(
-                      "iOS HOME unavailable"
-                  );
-
-              auto path =
-                  std::filesystem::path(home)
-                  / "Documents";
-
-              std::filesystem::create_directories(path);
-
-              return path;
+          if ($LASTEXITCODE -ne 0) {
+            throw "Recompiler configuration failed"
           }
 
-          '''
+          cmake --build recomp-tools `
+            --config Release `
+            --target xbe_recomp `
+            --parallel 4
 
-          text = (
-              text[:start]
-              + replacement
-              + text[end:]
-          )
+          if ($LASTEXITCODE -ne 0) {
+            throw "Recompiler build failed"
+          }
 
-          text = text.replace(
-              'SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");',
-              ""
-          )
+          "RECOMPILER BUILT" |
+            Add-Content report/STATUS.txt
 
-          text = text.replace(
-              '__android_log_print(ANDROID_LOG_ERROR, "BLACK",',
-              'SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,'
-          )
-
-          text = text.replace(
-              '"android_sdl3"',
-              '"ios_sdl3"'
-          )
-
-          text = text.replace(
-              "Android is low on memory",
-              "iOS is low on memory"
-          )
-
-          p.write_text(text)
-
-          print("IOS NATIVE HOST PREPARED")
-          PY
-
-          git -C engine diff > report/ios-platform.patch
-
-      - name: Prepare ARM64 compiler
+      - name: Recompile original game
         run: |
-          mkdir -p objects report/compiler
+          $recompiler = Get-ChildItem recomp-tools `
+            -Recurse -File -Filter xbe_recomp.exe |
+            Select-Object -First 1
 
-          COMMIT=$(git -C engine rev-parse --short HEAD)
+          if (-not $recompiler) {
+            throw "Recompiler executable missing"
+          }
 
-          printf '#define BUILD_COMMIT "%s"\n' \
-            "$COMMIT" > objects/build_info.h
+          $exe = $recompiler.FullName
 
-      - name: Compile native iOS engine
+          Push-Location engine
+
+          try {
+            & $exe config/game.toml --xdk sdk/xdk
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "Game recompilation failed"
+            }
+          } finally {
+            Pop-Location
+          }
+
+          "GAME RECOMPILATION COMPLETE" |
+            Add-Content report/STATUS.txt
+
+      - name: Verify generated C++ game code
         run: |
-          python3 <<'PY'
-          from pathlib import Path
-          import subprocess
-          import re
+          $root = "engine/generated/game"
 
-          root = Path.cwd()
-          engine = root / "engine"
-          deps = root / "deps"
-          objects = root / "objects"
-          report = root / "report"
+          if (-not (Test-Path "$root/image_symbols.h")) {
+            throw "image_symbols.h missing"
+          }
 
-          sdk = subprocess.check_output([
-              "xcrun", "--sdk", "iphoneos",
-              "--show-sdk-path"
-          ], text=True).strip()
+          if (-not (Test-Path "$root/x86_func_mapping.cpp")) {
+            throw "Function mapping missing"
+          }
 
-          includes = [
-              engine / "native/compat",
-              engine / "sdk/harness/compat",
-              engine / "native",
-              engine / "src",
-              engine / "sdk/runtime",
-              engine / "generated/game",
-              deps / "SDL/include",
-              deps / "Vulkan-Headers/include",
-              deps / "glslang",
-              deps / "tomlplusplus/include",
-              deps / "imgui",
-              objects
-          ]
-
-          flags = [
-              "xcrun", "--sdk", "iphoneos", "clang++",
-              "-target", "arm64-apple-ios16.0",
-              "-isysroot", sdk,
-              "-std=c++20",
-              "-O0",
-              "-fsigned-char",
-              "-fno-strict-aliasing",
-              "-ferror-limit=10"
-          ]
-
-          for directory in includes:
-              flags += ["-I", str(directory)]
-
-          sources = list(
-              (engine / "sdk/runtime").glob("*/*.cpp")
+          $partitions = @(
+            Get-ChildItem $root `
+              -File -Filter "x86_recomp.*.cpp"
           )
 
-          excluded = re.compile(
-              r"/runtime/app/|"
-              r"/core/input\.cpp$|"
-              r"/gpu/(d3d12|render_thread)\.cpp$|"
-              r"/audio/xaudio2\.cpp$|"
-              r"/xdk/(dsound|d3d8)\.cpp$"
-          )
+          for ($i = 0; $i -lt 128; $i++) {
+            if (-not (Test-Path "$root/x86_recomp.$i.cpp")) {
+              throw "Missing partition $i"
+            }
+          }
 
-          sources = [
-              p for p in sources
-              if not excluded.search(str(p))
-          ]
+          $files = Get-ChildItem $root -Recurse -File
 
-          sources += list(
-              (engine / "src").glob("*/*.cpp")
-          )
+          $size = (
+            $files | Measure-Object Length -Sum
+          ).Sum
 
-          sources += list(
-              (engine / "native").glob("*.cpp")
-          )
+          @(
+            "MK SHAOLIN MONKS IOS V0.4"
+            "Original XBE: VERIFIED"
+            "Recompiler: BUILT"
+            "image_symbols.h: PRESENT"
+            "Function mapping: PRESENT"
+            "Generated partitions: $($partitions.Count)"
+            "Generated files: $($files.Count)"
+            "Generated bytes: $size"
+            "Static recompilation: COMPLETE"
+            "iOS ARM64 compilation: NOT TESTED"
+            "MoltenVK: NOT LINKED"
+            "Playable IPA: NO"
+          ) | Set-Content report/ENGINE-REPORT.txt
 
-          sources = sorted(set(sources))
+          Get-Content report/ENGINE-REPORT.txt
 
-          assert sources, "No engine sources"
-
-          passed = 0
-          blocked = 0
-          failed = 0
-          results = []
-
-          for number, source in enumerate(sources):
-              relative = source.relative_to(engine)
-
-              cmd = flags.copy()
-
-              compat = engine / "native/compat/crt.h"
-
-              if compat.exists():
-                  cmd += ["-include", str(compat)]
-
-              if source.name == "vk_shader.cpp":
-                  cmd += ["-DENABLE_HLSL"]
-
-              cmd += [
-                  "-c", str(source),
-                  "-o", str(objects / f"{number}.o")
-              ]
-
-              try:
-                  result = subprocess.run(
-                      cmd,
-                      capture_output=True,
-                      text=True,
-                      timeout=120
-                  )
-
-                  log = result.stdout + result.stderr
-
-                  if result.returncode == 0:
-                      passed += 1
-                      status = "PASS"
-
-                  elif "'image_symbols.h' file not found" in log:
-                      blocked += 1
-                      status = "BLOCKED: XBE REQUIRED"
-
-                  else:
-                      failed += 1
-                      status = "FAIL"
-
-              except subprocess.TimeoutExpired:
-                  log = "COMPILER TIMEOUT"
-                  failed += 1
-                  status = "FAIL"
-
-              filename = str(relative).replace("/", "_")
-
-              (
-                  report / "compiler" /
-                  (filename + ".txt")
-              ).write_text(log)
-
-              line = f"{status}: {relative}"
-
-              results.append(line)
-              print(line, flush=True)
-
-          summary = [
-              "MK SHAOLIN MONKS IOS V0.3",
-              "Architecture: ARM64",
-              "Target: iOS 16.0",
-              f"Total: {len(sources)}",
-              f"Compiled: {passed}",
-              f"Blocked: {blocked}",
-              f"Failed: {failed}",
-              "Previous compiled: 29",
-              f"Improvement: {passed - 29:+d}",
-              "Full engine linked: NO",
-              "Playable IPA: NO",
-              "",
-              *results
-          ]
-
-          text = "\n".join(summary)
-
-          (report / "ENGINE-REPORT.txt").write_text(text)
-
-          print(text)
-
-          if failed or passed < 32:
-              raise SystemExit(1)
-          PY
-
-      - name: Save remaining dependencies
-        if: always()
+      - name: Protect generated game code
+        env:
+          ARCHIVE_PASSWORD: ${{ secrets.ARCHIVE_PASSWORD }}
         run: |
-          mkdir -p report
+          $seven = "C:\Program Files\7-Zip\7z.exe"
 
-          if [ -d engine ]; then
-            grep -RnE \
-              'jni\.h|android/log\.h|SDL_GetAndroid|image_symbols\.h|VK_KHR_android_surface' \
-              engine/native \
-              engine/src \
-              engine/sdk/runtime \
-              > report/remaining-platform.txt || true
+          Push-Location engine
 
-            git -C engine diff \
-              > report/ios-platform.patch
-          fi
+          try {
+            & $seven a -t7z -mhe=on -mx=3 `
+              "-p$env:ARCHIVE_PASSWORD" `
+              ../MK-GENERATED.7z generated/game
 
-      - name: Save engine configuration
-        if: always()
-        run: |
-          mkdir -p report
+            if ($LASTEXITCODE -ne 0) {
+              throw "Generated archive failed"
+            }
+          } finally {
+            Pop-Location
+          }
 
-          for FILE in CMakeLists.txt config/game.toml sdk/UPSTREAM_COMMIT; do
-            if [ -f "engine/$FILE" ]; then
-              cp "engine/$FILE" \
-                "report/$(basename "$FILE")"
-            fi
-          done
+      - name: Upload protected game code
+        uses: actions/upload-artifact@v4
+        with:
+          name: MK-GENERATED-V04
+          path: MK-GENERATED.7z
+          compression-level: 0
+          retention-days: 1
 
-      - name: Upload V0.3 report
+      - name: Upload V0.4 report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: MK-SHAOLIN-MONKS-IOS-V03
+          name: MK-SHAOLIN-MONKS-IOS-V04
           path: report/
           retention-days: 7
+
+      - name: Cleanup
+        if: always()
+        run: |
+          Remove-Item input -Recurse -Force `
+            -ErrorAction SilentlyContinue
+
+          Remove-Item engine/assets -Recurse -Force `
+            -ErrorAction SilentlyContinue
+
+          Remove-Item engine/generated -Recurse -Force `
+            -ErrorAction SilentlyContinue
+
+          Remove-Item game-input.7z -Force `
+            -ErrorAction SilentlyContinue
+
+          Remove-Item MK-GENERATED.7z -Force `
+            -ErrorAction SilentlyContinue
