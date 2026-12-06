@@ -24,7 +24,7 @@ jobs:
       - name: Download Episode One only
         env:
           STEAM_USER: ${{ secrets.STEAM_USER }}
-          STEAM_PASS: ${{ secrets.STEAM_PASS }}
+          STEAM_PASS: ${{ secrets.STEAM_PASSWORD }}
         run: |
           set -euo pipefail
 
