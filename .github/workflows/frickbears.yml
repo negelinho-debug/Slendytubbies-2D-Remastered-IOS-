@@ -1,0 +1,147 @@
+
+      - name: Download Frickbears 3 automatically
+        run: |
+          mkdir -p input output
+
+          python3 -m venv /tmp/frick-env
+          source /tmp/frick-env/bin/activate
+          pip install requests
+
+          python3 -u <<'PY'
+          import requests
+          import zipfile
+          from pathlib import Path
+          from urllib.parse import urlparse, parse_qs
+
+          GAME_ID = 930477
+          API = "https://gamejolt.com/site-api/web/discover/games"
+
+          session = requests.Session()
+          session.headers.update({
+              "User-Agent": "Mozilla/5.0",
+              "Accept": "application/json",
+              "Referer": "https://gamejolt.com/games/frickbears3/930477"
+          })
+
+          def payload(url, **kwargs):
+              r = session.request(
+                  kwargs.pop("method", "GET"),
+                  url,
+                  timeout=60,
+                  **kwargs
+              )
+              r.raise_for_status()
+              return r.json()["payload"]
+
+          print("Finding Frickbears 3...")
+
+          overview = payload(
+              f"{API}/overview/{GAME_ID}?ignore"
+          )
+
+          builds = [
+              b for b in overview.get("builds", [])
+              if b.get("os_windows")
+              or b.get("os_windows_64")
+          ]
+
+          builds.sort(
+              key=lambda b: b.get("id", 0),
+              reverse=True
+          )
+
+          if not builds:
+              raise RuntimeError(
+                  "No Windows builds found"
+              )
+
+          target = Path("input/frickbears3.zip")
+
+          success = False
+
+          for build in builds:
+              build_id = build["id"]
+              print("Checking build:", build_id)
+
+              try:
+                  result = payload(
+                      f"{API}/builds/get-download-url/{build_id}",
+                      method="POST",
+                      json={"forceDownload": True}
+                  )
+
+                  url = result["url"]
+
+                  token = parse_qs(
+                      urlparse(url).query
+                  ).get("token")
+
+                  if token:
+                      result = payload(
+                          "https://gamejolt.net/"
+                          f"site-api/gameserver/{token[0]}"
+                      )
+                      url = result["url"]
+
+                  if urlparse(url).scheme != "https":
+                      raise RuntimeError(
+                          "Expected HTTPS download"
+                      )
+
+                  with session.get(
+                      url,
+                      stream=True,
+                      timeout=(30, 180)
+                  ) as response:
+
+                      response.raise_for_status()
+
+                      total = 0
+
+                      with target.open("wb") as f:
+                          for chunk in response.iter_content(
+                              chunk_size=1024*1024
+                          ):
+                              if chunk:
+                                  f.write(chunk)
+                                  total += len(chunk)
+
+                  if not zipfile.is_zipfile(target):
+                      raise RuntimeError(
+                          "Downloaded file is not ZIP"
+                      )
+
+                  with zipfile.ZipFile(target) as z:
+                      found = any(
+                          Path(n).name.lower() == "data.win"
+                          for n in z.namelist()
+                      )
+
+                      if not found:
+                          raise RuntimeError(
+                              "No data.win inside archive"
+                          )
+
+                  Path("output/download.txt").write_text(
+                      f"Game ID: {GAME_ID}\n"
+                      f"Build ID: {build_id}\n"
+                      f"Size: {total} bytes\n"
+                      "data.win: FOUND\n"
+                  )
+
+                  print("DOWNLOAD SUCCESS")
+                  success = True
+                  break
+
+              except Exception as e:
+                  print("Download failed:", type(e).__name__)
+                  target.unlink(missing_ok=True)
+
+          if not success:
+              raise RuntimeError(
+                  "Unable to download compatible game archive"
+              )
+          PY
+
+          unzip -tq input/frickbears3.zip
+          ls -lh input/frickbears3.zip
