@@ -1,5 +1,5 @@
 
-name: SRB2 iOS V1.2 ARM64 FIX
+name: SRB2 iOS V1.3 TOUCH FIX
 
 on:
   workflow_dispatch:
@@ -58,6 +58,435 @@ jobs:
           p.write_text(s)
           PY
 
+      - name: Add native touch controls
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+
+          p = Path("engine/src/sdl/i_video.c")
+          s = p.read_text()
+
+          touch = r'''
+          /* SRB2 iOS touch controls V1.3 */
+          #include "../g_input.h"
+          #include "../keys.h"
+
+          typedef struct {
+              bool active;
+              SDL_TouchID device;
+              SDL_FingerID finger;
+              int role;
+              int keys[2];
+          } MobileFinger;
+
+          static MobileFinger mf[16];
+          static unsigned int mobileRefs[256];
+
+          static bool MobileMenu(void)
+          {
+              return menuactive || gamestate != GS_LEVEL;
+          }
+
+          static void MobileKey(int key, bool down)
+          {
+              event_t ev = {0};
+
+              if (key <= 0 || key >= 256)
+                  return;
+
+              if (down) {
+                  if (mobileRefs[key]++ != 0)
+                      return;
+              } else {
+                  if (!mobileRefs[key])
+                      return;
+
+                  if (--mobileRefs[key] != 0)
+                      return;
+              }
+
+              ev.type = down ? ev_keydown : ev_keyup;
+              ev.data1 = key;
+              D_PostEvent(&ev);
+          }
+
+          static void MobileSetKeys(
+              MobileFinger *f, int a, int b)
+          {
+              if (f->keys[0] == a &&
+                  f->keys[1] == b)
+                  return;
+
+              MobileKey(f->keys[0], false);
+              MobileKey(f->keys[1], false);
+
+              f->keys[0] = a;
+              f->keys[1] = b;
+
+              MobileKey(a, true);
+              MobileKey(b, true);
+          }
+
+          static void MobileReleaseAll(void)
+          {
+              for (int i = 0; i < 16; i++) {
+                  if (mf[i].active) {
+                      MobileSetKeys(&mf[i], 0, 0);
+                      mf[i].active = false;
+                  }
+              }
+          }
+
+          static bool MobileInside(
+              float x, float y,
+              float bx, float by,
+              float bw, float bh)
+          {
+              return x >= bx && x <= bx+bw &&
+                     y >= by && y <= by+bh;
+          }
+
+          static int MobileRole(float x, float y)
+          {
+              if (MobileInside(x,y,.03f,.53f,.32f,.42f))
+                  return 1;
+
+              if (MobileInside(x,y,.82f,.73f,.15f,.22f))
+                  return 2;
+
+              if (MobileInside(x,y,.65f,.61f,.15f,.22f))
+                  return 3;
+
+              if (MobileInside(x,y,.83f,.04f,.14f,.13f))
+                  return 4;
+
+              if (MobileInside(x,y,.66f,.04f,.14f,.13f))
+                  return 5;
+
+              if (MobileInside(x,y,.40f,.80f,.10f,.15f))
+                  return 6;
+
+              if (MobileInside(x,y,.52f,.80f,.10f,.15f))
+                  return 7;
+
+              if (MobileInside(x,y,.83f,.47f,.14f,.17f))
+                  return 8;
+
+              return 0;
+          }
+
+          static void MobileUpdate(
+              MobileFinger *f, float x, float y)
+          {
+              bool menu = MobileMenu();
+              int a = 0, b = 0;
+
+              switch (f->role) {
+              case 1: {
+                  float dx = (x-.19f)/.16f;
+                  float dy = (y-.74f)/.21f;
+
+                  if (menu) {
+                      if (SDL_fabsf(dx) > SDL_fabsf(dy)) {
+                          if (dx < -.23f) a = KEY_LEFTARROW;
+                          if (dx >  .23f) a = KEY_RIGHTARROW;
+                      } else {
+                          if (dy < -.23f) a = KEY_UPARROW;
+                          if (dy >  .23f) a = KEY_DOWNARROW;
+                      }
+                  } else {
+                      if (dx < -.23f) a = 'a';
+                      if (dx >  .23f) a = 'd';
+                      if (dy < -.23f) b = 'w';
+                      if (dy >  .23f) b = 's';
+                  }
+                  break;
+              }
+
+              case 2:
+                  a = menu ? KEY_ENTER : KEY_SPACE;
+                  break;
+
+              case 3:
+                  a = menu ? KEY_ESCAPE : KEY_LSHIFT;
+                  break;
+
+              case 4:
+                  a = KEY_ESCAPE;
+                  break;
+
+              case 5:
+                  a = 'p';
+                  break;
+
+              case 6:
+                  a = menu ? KEY_LEFTARROW : '[';
+                  break;
+
+              case 7:
+                  a = menu ? KEY_RIGHTARROW : ']';
+                  break;
+
+              case 8:
+                  a = menu ? KEY_ENTER : 'r';
+                  break;
+              }
+
+              MobileSetKeys(f, a, b);
+          }
+
+          static void MobileTouch(SDL_TouchFingerEvent e)
+          {
+              MobileFinger *f = NULL;
+              int ww, wh, lw, lh;
+              float x, y;
+              SDL_RendererLogicalPresentation mode;
+
+              for (int i = 0; i < 16; i++) {
+                  if (mf[i].active &&
+                      mf[i].device == e.touchID &&
+                      mf[i].finger == e.fingerID) {
+                      f = &mf[i];
+                      break;
+                  }
+              }
+
+              if (e.type == SDL_EVENT_FINGER_UP ||
+                  e.type == SDL_EVENT_FINGER_CANCELED) {
+                  if (f) {
+                      MobileSetKeys(f, 0, 0);
+                      f->active = false;
+                  }
+                  return;
+              }
+
+              if (!window || !renderer ||
+                  rendermode != render_soft)
+                  return;
+
+              SDL_GetWindowSize(window, &ww, &wh);
+
+              if (!SDL_GetRenderLogicalPresentation(
+                    renderer, &lw, &lh, &mode))
+                  return;
+
+              if (lw <= 0 || lh <= 0)
+                  return;
+
+              if (!SDL_RenderCoordinatesFromWindow(
+                    renderer, e.x*ww, e.y*wh, &x, &y))
+                  return;
+
+              x /= (float)lw;
+              y /= (float)lh;
+
+              if (e.type == SDL_EVENT_FINGER_DOWN && !f) {
+                  int role = MobileRole(x, y);
+
+                  if (!role)
+                      return;
+
+                  for (int i = 0; i < 16; i++) {
+                      if (!mf[i].active) {
+                          f = &mf[i];
+                          SDL_zero(*f);
+                          f->active = true;
+                          f->device = e.touchID;
+                          f->finger = e.fingerID;
+                          f->role = role;
+                          break;
+                      }
+                  }
+              }
+
+              if (f && (f->role == 1 ||
+                        e.type == SDL_EVENT_FINGER_DOWN))
+                  MobileUpdate(f, x, y);
+          }
+
+          static void MobileButton(
+              float x, float y, float w, float h,
+              int role, const char *label,
+              int lw, int lh)
+          {
+              bool pressed = false;
+              SDL_FRect r = {
+                  x*lw, y*lh, w*lw, h*lh
+              };
+
+              for (int i = 0; i < 16; i++)
+                  if (mf[i].active && mf[i].role == role)
+                      pressed = true;
+
+              SDL_SetRenderDrawColor(
+                  renderer, 0, pressed ? 110 : 0,
+                  pressed ? 200 : 0, pressed ? 185 : 100);
+
+              SDL_RenderFillRect(renderer, &r);
+
+              SDL_SetRenderDrawColor(
+                  renderer, 255, 255, 255, 180);
+
+              SDL_RenderRect(renderer, &r);
+
+              SDL_SetRenderDrawColor(
+                  renderer, 255, 255, 255, 255);
+
+              SDL_RenderDebugText(
+                  renderer,
+                  r.x + (r.w-SDL_strlen(label)*8)/2,
+                  r.y + (r.h-8)/2,
+                  label);
+          }
+
+          static void MobileDraw(void)
+          {
+              int lw, lh;
+              SDL_RendererLogicalPresentation mode;
+              SDL_BlendMode oldBlend;
+              Uint8 r, g, b, a;
+              bool menu = MobileMenu();
+
+              if (!renderer || rendermode != render_soft)
+                  return;
+
+              if (!SDL_GetRenderLogicalPresentation(
+                    renderer, &lw, &lh, &mode))
+                  return;
+
+              if (lw <= 0 || lh <= 0)
+                  return;
+
+              SDL_GetRenderDrawBlendMode(
+                  renderer, &oldBlend);
+
+              SDL_GetRenderDrawColor(
+                  renderer, &r, &g, &b, &a);
+
+              SDL_SetRenderDrawBlendMode(
+                  renderer, SDL_BLENDMODE_BLEND);
+
+              /* Direction pad */
+              MobileButton(.03f,.53f,.32f,.42f,
+                           1,"",lw,lh);
+
+              SDL_SetRenderDrawColor(
+                  renderer,255,255,255,255);
+
+              SDL_RenderDebugText(
+                  renderer,.18f*lw,.56f*lh,"^");
+
+              SDL_RenderDebugText(
+                  renderer,.06f*lw,.72f*lh,"<");
+
+              SDL_RenderDebugText(
+                  renderer,.29f*lw,.72f*lh,">");
+
+              SDL_RenderDebugText(
+                  renderer,.18f*lw,.88f*lh,"v");
+
+              MobileButton(.82f,.73f,.15f,.22f,
+                           2,menu?"OK":"JUMP",lw,lh);
+
+              MobileButton(.65f,.61f,.15f,.22f,
+                           3,menu?"BACK":"SPIN",lw,lh);
+
+              MobileButton(.83f,.04f,.14f,.13f,
+                           4,"MENU",lw,lh);
+
+              MobileButton(.66f,.04f,.14f,.13f,
+                           5,"PAUSE",lw,lh);
+
+              MobileButton(.40f,.80f,.10f,.15f,
+                           6,"<",lw,lh);
+
+              MobileButton(.52f,.80f,.10f,.15f,
+                           7,">",lw,lh);
+
+              MobileButton(.83f,.47f,.14f,.17f,
+                           8,menu?"OK":"CAM",lw,lh);
+
+              SDL_SetRenderDrawBlendMode(
+                  renderer,oldBlend);
+
+              SDL_SetRenderDrawColor(
+                  renderer,r,g,b,a);
+          }
+
+          '''
+
+          marker = "void I_GetEvent(void)"
+          assert marker in s
+
+          s = s.replace(marker, touch + "\n" + marker, 1)
+
+          start = s.index(marker)
+          before = s[:start]
+          after = s[start:]
+
+          marker = "switch (evt.type)"
+          pos = after.index(marker)
+          brace = after.index("{", pos)
+
+          events = r'''
+              case SDL_EVENT_FINGER_DOWN:
+              case SDL_EVENT_FINGER_MOTION:
+              case SDL_EVENT_FINGER_UP:
+              case SDL_EVENT_FINGER_CANCELED:
+                  MobileTouch(evt.tfinger);
+                  break;
+
+              case SDL_EVENT_WILL_ENTER_BACKGROUND:
+                  MobileReleaseAll();
+                  break;
+          '''
+
+          after = (
+              after[:brace+1] +
+              events +
+              after[brace+1:]
+          )
+
+          after = after.replace(
+              "Impl_HandleWindowEvent(evt.window);",
+              """if (evt.type == SDL_EVENT_WINDOW_FOCUS_LOST)
+                  MobileReleaseAll();
+              Impl_HandleWindowEvent(evt.window);""",
+              1
+          )
+
+          after = after.replace(
+              "Impl_HandleMouseMotionEvent(evt.motion);",
+              """if (evt.motion.which != SDL_TOUCH_MOUSEID)
+                  Impl_HandleMouseMotionEvent(evt.motion);""",
+              1
+          )
+
+          after = after.replace(
+              "Impl_HandleMouseButtonEvent(evt.button, evt.type);",
+              """if (evt.button.which != SDL_TOUCH_MOUSEID)
+                  Impl_HandleMouseButtonEvent(evt.button, evt.type);""",
+              1
+          )
+
+          s = before + after
+
+          marker = "SDL_RenderPresent(renderer);"
+          assert s.count(marker) >= 1
+
+          s = s.replace(
+              marker,
+              "MobileDraw();\n\t\t" + marker
+          )
+
+          p.write_text(s)
+
+          print("Native touch controls installed")
+          PY
+
+          git -C engine diff \
+            > output/touch-patch.diff
+
       - name: Build native iOS
         run: |
           cd engine
@@ -82,12 +511,8 @@ jobs:
           file "$APP/$EXEC" \
             | tee output/architecture.txt
 
-          echo "Checking ARM64 architecture"
-
           lipo "$APP/$EXEC" -info
           lipo "$APP/$EXEC" -verify_arch arm64
-
-          echo "ARM64 verification passed"
 
           for ASSET in \
             legacy.pk3 \
@@ -135,12 +560,30 @@ jobs:
             "$PLIST"
 
           /usr/libexec/PlistBuddy \
-            -c "Set :CFBundleShortVersionString 1.2" \
-            "$PLIST" || true
+            -c "Set :CFBundleShortVersionString 1.3" \
+            "$PLIST"
 
           /usr/libexec/PlistBuddy \
-            -c "Set :CFBundleVersion 12" \
-            "$PLIST" || true
+            -c "Set :CFBundleVersion 13" \
+            "$PLIST"
+
+          python3 - "$PLIST" <<'PY'
+          import plistlib
+          import sys
+
+          p = sys.argv[1]
+
+          with open(p, "rb") as f:
+              d = plistlib.load(f)
+
+          d["UISupportedInterfaceOrientations"] = [
+              "UIInterfaceOrientationLandscapeLeft",
+              "UIInterfaceOrientationLandscapeRight"
+          ]
+
+          with open(p, "wb") as f:
+              plistlib.dump(d, f)
+          PY
 
           plutil -lint "$PLIST"
 
@@ -153,12 +596,12 @@ jobs:
           cd package
 
           COPYFILE_DISABLE=1 zip -qry \
-            ../output/SRB2-Mod-Edition-V1.2.ipa \
+            ../output/SRB2-Mod-Edition-V1.3.ipa \
             Payload
 
           cd ..
 
-          unzip -tq output/SRB2-Mod-Edition-V1.2.ipa
+          unzip -tq output/SRB2-Mod-Edition-V1.3.ipa
 
           ls -lh output/*.ipa
 
@@ -177,6 +620,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: SRB2-IOS-V1.2
+          name: SRB2-IOS-V1.3
           path: output/
           retention-days: 3
