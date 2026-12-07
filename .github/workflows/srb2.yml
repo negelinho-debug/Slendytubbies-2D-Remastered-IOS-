@@ -1,5 +1,5 @@
 
-name: SRB2 iOS V1.3 TOUCH FIX
+name: SRB2 iOS V1.4 TOUCH PLIST FIX
 
 on:
   workflow_dispatch:
@@ -67,7 +67,7 @@ jobs:
           s = p.read_text()
 
           touch = r'''
-          /* SRB2 iOS touch controls V1.3 */
+          /* SRB2 iOS touch controls V1.4 */
           #include "../g_input.h"
           #include "../keys.h"
 
@@ -188,17 +188,21 @@ jobs:
 
                   if (menu) {
                       if (SDL_fabsf(dx) > SDL_fabsf(dy)) {
-                          if (dx < -.23f) a = KEY_LEFTARROW;
-                          if (dx >  .23f) a = KEY_RIGHTARROW;
+                          if (dx < -.23f)
+                              a = KEY_LEFTARROW;
+                          if (dx > .23f)
+                              a = KEY_RIGHTARROW;
                       } else {
-                          if (dy < -.23f) a = KEY_UPARROW;
-                          if (dy >  .23f) a = KEY_DOWNARROW;
+                          if (dy < -.23f)
+                              a = KEY_UPARROW;
+                          if (dy > .23f)
+                              a = KEY_DOWNARROW;
                       }
                   } else {
                       if (dx < -.23f) a = 'a';
-                      if (dx >  .23f) a = 'd';
+                      if (dx > .23f) a = 'd';
                       if (dy < -.23f) b = 'w';
-                      if (dy >  .23f) b = 's';
+                      if (dy > .23f) b = 's';
                   }
                   break;
               }
@@ -310,6 +314,7 @@ jobs:
               int lw, int lh)
           {
               bool pressed = false;
+
               SDL_FRect r = {
                   x*lw, y*lh, w*lw, h*lh
               };
@@ -366,7 +371,6 @@ jobs:
               SDL_SetRenderDrawBlendMode(
                   renderer, SDL_BLENDMODE_BLEND);
 
-              /* Direction pad */
               MobileButton(.03f,.53f,.32f,.42f,
                            1,"",lw,lh);
 
@@ -418,7 +422,9 @@ jobs:
           marker = "void I_GetEvent(void)"
           assert marker in s
 
-          s = s.replace(marker, touch + "\n" + marker, 1)
+          s = s.replace(
+              marker, touch + "\n" + marker, 1
+          )
 
           start = s.index(marker)
           before = s[:start]
@@ -527,7 +533,7 @@ jobs:
             echo "OK: $ASSET"
           done
 
-      - name: Package IPA
+      - name: Package IPA with fixed plist
         run: |
           mkdir -p package/Payload
 
@@ -538,35 +544,6 @@ jobs:
           APP="package/Payload/SRB2 Legacy.app"
           PLIST="$APP/Info.plist"
 
-          /usr/libexec/PlistBuddy \
-            -c "Set :CFBundleDisplayName SRB2 Mod Edition" \
-            "$PLIST" || \
-          /usr/libexec/PlistBuddy \
-            -c "Add :CFBundleDisplayName string SRB2 Mod Edition" \
-            "$PLIST"
-
-          /usr/libexec/PlistBuddy \
-            -c "Add :UIFileSharingEnabled bool true" \
-            "$PLIST" || \
-          /usr/libexec/PlistBuddy \
-            -c "Set :UIFileSharingEnabled true" \
-            "$PLIST"
-
-          /usr/libexec/PlistBuddy \
-            -c "Add :LSSupportsOpeningDocumentsInPlace bool true" \
-            "$PLIST" || \
-          /usr/libexec/PlistBuddy \
-            -c "Set :LSSupportsOpeningDocumentsInPlace true" \
-            "$PLIST"
-
-          /usr/libexec/PlistBuddy \
-            -c "Set :CFBundleShortVersionString 1.3" \
-            "$PLIST"
-
-          /usr/libexec/PlistBuddy \
-            -c "Set :CFBundleVersion 13" \
-            "$PLIST"
-
           python3 - "$PLIST" <<'PY'
           import plistlib
           import sys
@@ -576,6 +553,13 @@ jobs:
           with open(p, "rb") as f:
               d = plistlib.load(f)
 
+          d["CFBundleDisplayName"] = "SRB2 Mod Edition"
+          d["CFBundleShortVersionString"] = "1.4"
+          d["CFBundleVersion"] = "14"
+
+          d["UIFileSharingEnabled"] = True
+          d["LSSupportsOpeningDocumentsInPlace"] = True
+
           d["UISupportedInterfaceOrientations"] = [
               "UIInterfaceOrientationLandscapeLeft",
               "UIInterfaceOrientationLandscapeRight"
@@ -583,9 +567,13 @@ jobs:
 
           with open(p, "wb") as f:
               plistlib.dump(d, f)
+
+          print("Info.plist fixed successfully")
           PY
 
           plutil -lint "$PLIST"
+
+          cp "$PLIST" output/Info.plist
 
           find "$APP" -type f \
             > output/files.txt
@@ -596,14 +584,16 @@ jobs:
           cd package
 
           COPYFILE_DISABLE=1 zip -qry \
-            ../output/SRB2-Mod-Edition-V1.3.ipa \
+            ../output/SRB2-Mod-Edition-V1.4.ipa \
             Payload
 
           cd ..
 
-          unzip -tq output/SRB2-Mod-Edition-V1.3.ipa
+          unzip -tq output/SRB2-Mod-Edition-V1.4.ipa
 
           ls -lh output/*.ipa
+
+          echo "IPA packaging completed successfully"
 
       - name: Collect diagnostics
         if: always()
@@ -620,6 +610,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: SRB2-IOS-V1.3
+          name: SRB2-IOS-V1.4
           path: output/
           retention-days: 3
