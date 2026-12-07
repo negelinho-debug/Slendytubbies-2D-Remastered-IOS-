@@ -1,0 +1,579 @@
+
+name: GRANNY LEGACY iOS V1.0
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare workspace
+        run: |
+          mkdir -p output downloads
+          xcodebuild -version
+          df -h .
+
+      - name: Download Granny Legacy
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git clone --depth 1 \
+            --branch v1.0.1 \
+            https://github.com/Wave351/GrannyLegacy-Decompile.git \
+            game
+
+          gh release download v1.0.1 \
+            --repo Wave351/GrannyLegacy-Decompile \
+            --pattern "GrannyLegacyDecompile-v1.0.1-Assets.zip" \
+            --dir downloads
+
+          unzip -oq \
+            downloads/GrannyLegacyDecompile-v1.0.1-Assets.zip \
+            -d game
+
+          test -d game/Assets/Texture2D
+          test -d game/Assets/Mesh
+          test -d game/Assets/AudioClip
+
+          cat game/ProjectSettings/ProjectVersion.txt
+
+          du -sh game/Assets \
+            > output/resources.txt
+
+      - name: Check original scenes
+        run: |
+          for SCENE in Menu Scene EndScene
+          do
+            test -s "game/Assets/1_Scenes/$SCENE.unity"
+            echo "OK: $SCENE"
+          done
+
+          find game/Assets -name "*.cs" \
+            | wc -l > output/script-count.txt
+
+      - name: Add mobile controls
+        run: |
+          SCRIPTS="game/Assets/Scripts/Assembly-CSharp"
+
+          cat > "$SCRIPTS/LegacyMobileInput.cs" <<'CS'
+          using UnityEngine;
+          using UnityEngine.SceneManagement;
+
+          [DefaultExecutionOrder(-10000)]
+          public class LegacyMobileInput : MonoBehaviour
+          {
+              public static Vector2 Move;
+              public static Vector2 Look;
+
+              public static bool Interact;
+              public static bool InteractDown;
+              public static bool DropDown;
+              public static bool UseDown;
+              public static bool CrouchDown;
+              public static bool PauseDown;
+
+              private int moveId = -1;
+              private int lookId = -1;
+              private int interactId = -1;
+              private Vector2 origin;
+
+              [RuntimeInitializeOnLoadMethod(
+                  RuntimeInitializeLoadType.AfterSceneLoad)]
+              static void Install()
+              {
+                  if (!Application.isMobilePlatform)
+                      return;
+
+                  var obj = new GameObject(
+                      "Legacy Mobile Controls");
+
+                  DontDestroyOnLoad(obj);
+                  obj.AddComponent<LegacyMobileInput>();
+
+                  Application.targetFrameRate = 60;
+                  Input.simulateMouseWithTouches = true;
+                  Screen.sleepTimeout = SleepTimeout.NeverSleep;
+              }
+
+              bool InGame()
+              {
+                  return SceneManager.GetActiveScene().name
+                      == "Scene";
+              }
+
+              Rect Area(float x, float y, float w, float h)
+              {
+                  Rect s = Screen.safeArea;
+
+                  return new Rect(
+                      s.x + x * s.width,
+                      Screen.height - s.yMax + y * s.height,
+                      w * s.width,
+                      h * s.height);
+              }
+
+              void ResetControls()
+              {
+                  Move = Vector2.zero;
+                  Look = Vector2.zero;
+                  Interact = false;
+                  moveId = lookId = interactId = -1;
+              }
+
+              void OnApplicationFocus(bool focus)
+              {
+                  if (!focus) ResetControls();
+              }
+
+              void Update()
+              {
+                  Look = Vector2.zero;
+
+                  InteractDown = false;
+                  DropDown = false;
+                  UseDown = false;
+                  CrouchDown = false;
+                  PauseDown = false;
+
+                  if (!InGame())
+                  {
+                      ResetControls();
+                      return;
+                  }
+
+                  foreach (Touch t in Input.touches)
+                  {
+                      Vector2 p = new Vector2(
+                          t.position.x,
+                          Screen.height - t.position.y);
+
+                      int id = t.fingerId;
+
+                      if (t.phase == TouchPhase.Ended ||
+                          t.phase == TouchPhase.Canceled)
+                      {
+                          if (id == moveId)
+                          {
+                              moveId = -1;
+                              Move = Vector2.zero;
+                          }
+
+                          if (id == lookId)
+                              lookId = -1;
+
+                          if (id == interactId)
+                          {
+                              interactId = -1;
+                              Interact = false;
+                          }
+
+                          continue;
+                      }
+
+                      if (t.phase == TouchPhase.Began)
+                      {
+                          if (Area(.85f,.04f,.13f,.12f).Contains(p))
+                          {
+                              PauseDown = true;
+                              continue;
+                          }
+
+                          if (Paused.IsPaused)
+                              continue;
+
+                          if (Area(.03f,.53f,.30f,.43f).Contains(p))
+                          {
+                              if (moveId == -1)
+                              {
+                                  moveId = id;
+                                  origin = t.position;
+                              }
+                          }
+                          else if (Area(.82f,.65f,.15f,.23f).Contains(p))
+                          {
+                              interactId = id;
+                              Interact = true;
+                              InteractDown = true;
+                          }
+                          else if (Area(.65f,.77f,.15f,.17f).Contains(p))
+                              DropDown = true;
+
+                          else if (Area(.82f,.43f,.15f,.18f).Contains(p))
+                              UseDown = true;
+
+                          else if (Area(.47f,.79f,.15f,.15f).Contains(p))
+                              CrouchDown = true;
+
+                          else if (p.x > Screen.width * .35f &&
+                                   lookId == -1)
+                              lookId = id;
+                      }
+
+                      if (Paused.IsPaused)
+                      {
+                          ResetControls();
+                          continue;
+                      }
+
+                      if (id == moveId)
+                      {
+                          float radius = Screen.height * .12f;
+
+                          Move = Vector2.ClampMagnitude(
+                              (t.position - origin) / radius, 1f);
+                      }
+
+                      if (id == lookId &&
+                          t.phase == TouchPhase.Moved)
+                      {
+                          Look = t.deltaPosition * .12f;
+                      }
+                  }
+
+                  if (Input.touchCount == 0)
+                      ResetControls();
+              }
+
+              void DrawButton(Rect r, string label)
+              {
+                  GUI.color = new Color(1,1,1,.65f);
+                  GUI.Box(r, "");
+
+                  GUI.color = Color.white;
+
+                  var style = new GUIStyle(GUI.skin.label);
+                  style.alignment = TextAnchor.MiddleCenter;
+                  style.fontSize = Mathf.Max(
+                      16, Screen.height / 27);
+
+                  GUI.Label(r, label, style);
+              }
+
+              void OnGUI()
+              {
+                  if (!InGame()) return;
+
+                  DrawButton(
+                      Area(.85f,.04f,.13f,.12f),
+                      "II");
+
+                  if (Paused.IsPaused)
+                      return;
+
+                  Rect pad = Area(.03f,.53f,.30f,.43f);
+
+                  DrawButton(pad, "");
+
+                  float size = pad.height * .30f;
+
+                  Rect stick = new Rect(
+                      pad.center.x - size/2 +
+                      Move.x * pad.width * .25f,
+                      pad.center.y - size/2 -
+                      Move.y * pad.height * .25f,
+                      size, size);
+
+                  DrawButton(stick, "O");
+
+                  DrawButton(
+                      Area(.82f,.65f,.15f,.23f),
+                      "HAND");
+
+                  DrawButton(
+                      Area(.65f,.77f,.15f,.17f),
+                      "DROP");
+
+                  DrawButton(
+                      Area(.82f,.43f,.15f,.18f),
+                      "USE");
+
+                  DrawButton(
+                      Area(.47f,.79f,.15f,.15f),
+                      "CROUCH");
+              }
+          }
+          CS
+
+          python3 <<'PY'
+          from pathlib import Path
+
+          root = Path(
+              "game/Assets/Scripts/Assembly-CSharp"
+          )
+
+          def patch(name, replacements):
+              p = root / name
+              s = p.read_text(encoding="utf-8-sig")
+
+              for old, new in replacements:
+                  count = s.count(old)
+
+                  if not count:
+                      raise RuntimeError(
+                          f"Missing input: {name}: {old}"
+                      )
+
+                  s = s.replace(old, new)
+                  print(name, old, count)
+
+              p.write_text(s, encoding="utf-8")
+
+          patch("MobileFPS.Ported.cs", [
+              ('Input.GetAxisRaw("Horizontal")',
+               '(Application.isMobilePlatform ? LegacyMobileInput.Move.x : Input.GetAxisRaw("Horizontal"))'),
+
+              ('Input.GetAxisRaw("Vertical")',
+               '(Application.isMobilePlatform ? LegacyMobileInput.Move.y : Input.GetAxisRaw("Vertical"))'),
+
+              ('Input.GetAxis("Horizontal")',
+               '(Application.isMobilePlatform ? LegacyMobileInput.Move.x : Input.GetAxis("Horizontal"))'),
+
+              ('Input.GetAxis("Vertical")',
+               '(Application.isMobilePlatform ? LegacyMobileInput.Move.y : Input.GetAxis("Vertical"))'),
+
+              ('Input.GetAxis("Mouse X")',
+               '(Application.isMobilePlatform ? LegacyMobileInput.Look.x : Input.GetAxis("Mouse X"))'),
+
+              ('Input.GetAxis("Mouse Y")',
+               '(Application.isMobilePlatform ? LegacyMobileInput.Look.y : Input.GetAxis("Mouse Y"))'),
+
+              ('Cursor.lockState = CursorLockMode.Locked;',
+               'Cursor.lockState = Application.isMobilePlatform ? CursorLockMode.None : CursorLockMode.Locked;')
+          ])
+
+          patch("CrouchHolder.Ported.cs", [
+              ("Input.GetKeyDown(CrouchKey)",
+               "(Input.GetKeyDown(CrouchKey) || LegacyMobileInput.CrouchDown)")
+          ])
+
+          patch("PickRay.Ported.cs", [
+              ("Input.GetKeyDown(MainInteract)",
+               "(Input.GetKeyDown(MainInteract) || LegacyMobileInput.InteractDown)"),
+
+              ("Input.GetKey(MainInteract)",
+               "(Input.GetKey(MainInteract) || LegacyMobileInput.Interact)"),
+
+              ("Input.GetKeyDown(DropKey)",
+               "(Input.GetKeyDown(DropKey) || LegacyMobileInput.DropDown)"),
+
+              ("Input.GetKeyDown(ShootKey)",
+               "(Input.GetKeyDown(ShootKey) || LegacyMobileInput.UseDown)")
+          ])
+
+          patch("Paused.Ported.cs", [
+              ("Input.GetKeyDown(KeyCode.Escape)",
+               "(Input.GetKeyDown(KeyCode.Escape) || LegacyMobileInput.PauseDown)")
+          ])
+
+          print("Mobile patches completed")
+          PY
+
+          git -C game diff > output/mobile-patch.diff
+
+      - name: Prepare iOS exporter
+        run: |
+          mkdir -p game/Assets/Editor
+
+          cat > game/Assets/Editor/BuildLegacyIOS.cs <<'CS'
+          using System.IO;
+          using UnityEditor;
+          using UnityEditor.Build;
+          using UnityEditor.Build.Reporting;
+          using UnityEngine;
+
+          public static class BuildLegacyIOS
+          {
+              public static void Build()
+              {
+                  PlayerSettings.productName =
+                      "Granny Legacy";
+
+                  PlayerSettings.SetApplicationIdentifier(
+                      NamedBuildTarget.iOS,
+                      "com.grannylegacy.mobile");
+
+                  PlayerSettings.bundleVersion = "1.0";
+                  PlayerSettings.iOS.buildNumber = "1";
+
+                  PlayerSettings.iOS.targetOSVersionString =
+                      "16.0";
+
+                  PlayerSettings.SetScriptingBackend(
+                      NamedBuildTarget.iOS,
+                      ScriptingImplementation.IL2CPP);
+
+                  PlayerSettings.SetArchitecture(
+                      NamedBuildTarget.iOS, 1);
+
+                  PlayerSettings.defaultInterfaceOrientation =
+                      UIOrientation.AutoRotation;
+
+                  PlayerSettings.allowedAutorotateToPortrait =
+                      false;
+
+                  PlayerSettings.allowedAutorotateToPortraitUpsideDown =
+                      false;
+
+                  PlayerSettings.allowedAutorotateToLandscapeLeft =
+                      true;
+
+                  PlayerSettings.allowedAutorotateToLandscapeRight =
+                      true;
+
+                  PlayerSettings.SetManagedStrippingLevel(
+                      NamedBuildTarget.iOS,
+                      ManagedStrippingLevel.Low);
+
+                  PlayerSettings.SetGraphicsAPIs(
+                      BuildTarget.iOS,
+                      new[] {
+                          UnityEngine.Rendering.GraphicsDeviceType.Metal
+                      });
+
+                  PlayerSettings.iOS.appleEnableAutomaticSigning =
+                      false;
+
+                  FixDynamicFonts.Run();
+
+                  string destination = Path.GetFullPath(
+                      Path.Combine(Application.dataPath,
+                          "../../build/iOS"));
+
+                  Directory.CreateDirectory(destination);
+
+                  var options = new BuildPlayerOptions
+                  {
+                      scenes = new[] {
+                          "Assets/1_Scenes/Menu.unity",
+                          "Assets/1_Scenes/Scene.unity",
+                          "Assets/1_Scenes/EndScene.unity"
+                      },
+
+                      locationPathName = destination,
+                      target = BuildTarget.iOS,
+                      options = BuildOptions.None
+                  };
+
+                  var report =
+                      BuildPipeline.BuildPlayer(options);
+
+                  Debug.Log("RESULT: " +
+                      report.summary.result);
+
+                  if (report.summary.result !=
+                      BuildResult.Succeeded)
+                  {
+                      throw new BuildFailedException(
+                          "iOS export failed");
+                  }
+              }
+          }
+          CS
+
+      - name: Unity iOS export
+        uses: game-ci/unity-builder@v4
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+        with:
+          projectPath: game
+          unityVersion: 6000.5.5f1
+          targetPlatform: iOS
+          buildMethod: BuildLegacyIOS.Build
+          allowDirtyBuild: true
+
+      - name: Build ARM64 application
+        run: |
+          set -o pipefail
+
+          PROJECT=$(find build \
+            -name Unity-iPhone.xcodeproj \
+            -print -quit)
+
+          test -n "$PROJECT"
+
+          xcodebuild \
+            -project "$PROJECT" \
+            -scheme Unity-iPhone \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath "$PWD/DerivedData" \
+            ARCHS=arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            build 2>&1 | tee output/xcode.log
+
+      - name: Package IPA
+        run: |
+          APP=$(find DerivedData/Build/Products \
+            -name "*.app" -type d \
+            -print -quit)
+
+          test -n "$APP"
+
+          mkdir -p package/Payload
+
+          ditto "$APP" \
+            "package/Payload/GrannyLegacy.app"
+
+          APP="package/Payload/GrannyLegacy.app"
+
+          EXEC=$(/usr/libexec/PlistBuddy \
+            -c "Print CFBundleExecutable" \
+            "$APP/Info.plist")
+
+          file "$APP/$EXEC" \
+            > output/architecture.txt
+
+          lipo "$APP/$EXEC" -verify_arch arm64
+
+          cd package
+
+          COPYFILE_DISABLE=1 zip -qry \
+            ../output/Granny-Legacy-V1.0.ipa \
+            Payload
+
+          cd ..
+
+          unzip -tq output/Granny-Legacy-V1.0.ipa
+
+          ls -lh output/*.ipa
+
+      - name: Collect diagnostics
+        if: always()
+        run: |
+          mkdir -p output
+
+          LOG="$HOME/Library/Logs/Unity/Editor.log"
+
+          if [ -f "$LOG" ]; then
+            cp "$LOG" output/unity.log
+          fi
+
+          if [ -d game ]; then
+            git -C game rev-parse HEAD \
+              > output/source-version.txt
+
+            find game/Assets -iname "*.dll" \
+              > output/plugins.txt
+          fi
+
+          df -h . > output/storage.txt
+
+      - name: Upload IPA and report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: GRANNY-LEGACY-IOS-V1.0
+          path: output/
+          retention-days: 2
