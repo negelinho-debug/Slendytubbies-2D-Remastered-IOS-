@@ -1,5 +1,5 @@
 
-name: GRANNY LEGACY iOS V1.0
+name: GRANNY LEGACY iOS V1.1 ZIP FIX
 
 on:
   workflow_dispatch:
@@ -35,9 +35,60 @@ jobs:
             --pattern "GrannyLegacyDecompile-v1.0.1-Assets.zip" \
             --dir downloads
 
-          unzip -oq \
-            downloads/GrannyLegacyDecompile-v1.0.1-Assets.zip \
-            -d game
+      - name: Extract resources ZIP FIX
+        run: |
+          set -o pipefail
+
+          df -h .
+
+          python3 -u <<'PY' 2>&1 | tee output/extraction.log
+          import zipfile
+          import shutil
+          from pathlib import Path
+
+          archive = Path(
+              "downloads/GrannyLegacyDecompile-v1.0.1-Assets.zip"
+          )
+
+          assert archive.is_file()
+
+          with zipfile.ZipFile(archive) as z:
+              entries = z.infolist()
+
+              required = sum(
+                  f.file_size for f in entries
+              )
+
+              free = shutil.disk_usage("game").free
+
+              print("Archive bytes:", archive.stat().st_size)
+              print("Required bytes:", required)
+              print("Available bytes:", free)
+              print("Files:", len(entries))
+
+              if free < required + 512 * 1024 * 1024:
+                  raise RuntimeError(
+                      "Not enough disk space"
+                  )
+
+              for i, entry in enumerate(entries):
+                  try:
+                      z.extract(entry, "game")
+
+                  except Exception as e:
+                      print("FAILED:", repr(entry.filename))
+                      print("ERROR:", repr(e))
+                      raise
+
+                  if i % 100 == 0:
+                      print("Extracted:", i, "/", len(entries))
+
+          archive.unlink()
+
+          print("ASSETS EXTRACTED SUCCESSFULLY")
+          PY
+
+          df -h .
 
           test -d game/Assets/Texture2D
           test -d game/Assets/Mesh
@@ -400,8 +451,8 @@ jobs:
                       NamedBuildTarget.iOS,
                       "com.grannylegacy.mobile");
 
-                  PlayerSettings.bundleVersion = "1.0";
-                  PlayerSettings.iOS.buildNumber = "1";
+                  PlayerSettings.bundleVersion = "1.1";
+                  PlayerSettings.iOS.buildNumber = "11";
 
                   PlayerSettings.iOS.targetOSVersionString =
                       "16.0";
@@ -409,9 +460,6 @@ jobs:
                   PlayerSettings.SetScriptingBackend(
                       NamedBuildTarget.iOS,
                       ScriptingImplementation.IL2CPP);
-
-                  PlayerSettings.SetArchitecture(
-                      NamedBuildTarget.iOS, 1);
 
                   PlayerSettings.defaultInterfaceOrientation =
                       UIOrientation.AutoRotation;
@@ -431,6 +479,9 @@ jobs:
                   PlayerSettings.SetManagedStrippingLevel(
                       NamedBuildTarget.iOS,
                       ManagedStrippingLevel.Low);
+
+                  PlayerSettings.SetUseDefaultGraphicsAPIs(
+                      BuildTarget.iOS, false);
 
                   PlayerSettings.SetGraphicsAPIs(
                       BuildTarget.iOS,
@@ -477,6 +528,12 @@ jobs:
               }
           }
           CS
+
+      - name: Check storage before Unity
+        run: |
+          df -h .
+          du -sh game
+          df -h . > output/storage-before-unity.txt
 
       - name: Unity iOS export
         uses: game-ci/unity-builder@v4
@@ -529,7 +586,7 @@ jobs:
           APP="package/Payload/GrannyLegacy.app"
 
           EXEC=$(/usr/libexec/PlistBuddy \
-            -c "Print CFBundleExecutable" \
+            -c "Print :CFBundleExecutable" \
             "$APP/Info.plist")
 
           file "$APP/$EXEC" \
@@ -537,15 +594,37 @@ jobs:
 
           lipo "$APP/$EXEC" -verify_arch arm64
 
+          python3 - "$APP/Info.plist" <<'PY'
+          import plistlib
+          import sys
+
+          path = sys.argv[1]
+
+          with open(path, "rb") as f:
+              p = plistlib.load(f)
+
+          p["CFBundleDisplayName"] = "Granny Legacy"
+          p["CFBundleShortVersionString"] = "1.1"
+          p["CFBundleVersion"] = "11"
+
+          p["UIFileSharingEnabled"] = True
+          p["LSSupportsOpeningDocumentsInPlace"] = True
+
+          with open(path, "wb") as f:
+              plistlib.dump(p, f)
+          PY
+
+          plutil -lint "$APP/Info.plist"
+
           cd package
 
           COPYFILE_DISABLE=1 zip -qry \
-            ../output/Granny-Legacy-V1.0.ipa \
+            ../output/Granny-Legacy-V1.1.ipa \
             Payload
 
           cd ..
 
-          unzip -tq output/Granny-Legacy-V1.0.ipa
+          unzip -tq output/Granny-Legacy-V1.1.ipa
 
           ls -lh output/*.ipa
 
@@ -574,6 +653,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: GRANNY-LEGACY-IOS-V1.0
+          name: GRANNY-LEGACY-IOS-V1.1
           path: output/
           retention-days: 2
