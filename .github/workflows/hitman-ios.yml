@@ -1,5 +1,5 @@
 
-name: HITMAN 47 iOS V0.2 EXTRACTION FIX
+name: HITMAN 47 iOS V0.3 ARM64 PORT
 
 on:
   workflow_dispatch:
@@ -8,128 +8,245 @@ permissions:
   contents: read
 
 jobs:
-  prepare:
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-
-    env:
-      GH_TOKEN: ${{ github.token }}
+  ios:
+    runs-on: macos-15
+    timeout-minutes: 60
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Prepare tools
-        run: |
-          mkdir -p logs original disc game
-          sudo apt-get update
-          sudo apt-get install -y p7zip-full innoextract
+      - name: Prepare directories
+        run: mkdir -p logs objects
 
-      - name: Download ISO from Release
+      - name: Download HMC47
         shell: bash
         run: |
           set -euo pipefail
 
-          gh release download game-data \
-            --pattern "*.iso" \
-            --dir original \
-            --repo "$GITHUB_REPOSITORY" \
-            2>&1 | tee logs/download.log
-
-      - name: Extract ISO
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          7z x original/*.iso -odisc -y \
-            2>&1 | tee logs/iso.log
-
-      - name: Extract Hitman resources
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          {
-            echo "SEARCHING INSTALLER"
-
-            find disc -type f
-
-            SETUP=$(find disc -type f \
-              -iname "setup*.exe" -print -quit)
-
-            if [ -z "$SETUP" ]; then
-              echo "ERROR: Installer not found"
-              exit 1
-            fi
-
-            echo "INSTALLER FOUND: $SETUP"
-
-            innoextract --extract \
-              --output-dir game "$SETUP"
-
-            echo "EXTRACTION COMPLETE"
-
-            du -sh game
-            find game -type f
-
-          } 2>&1 | tee logs/extract.log
-
-      - name: Download HMC47 engine
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          git clone --depth 1 \
+          git clone --recurse-submodules \
             https://github.com/americusmaximus/HMC47.git \
             engine 2>&1 | tee logs/engine.log
 
-      - name: Analyze game resources
+          git -C engine rev-parse HEAD \
+            > logs/commit.txt
+
+      - name: Prepare iOS SDK
         shell: bash
         run: |
           {
-            echo "HITMAN CODENAME 47 IOS V0.2"
-            echo "=========================="
+            xcodebuild -version
+            xcrun --sdk iphoneos --show-sdk-path
+            xcrun --sdk iphoneos clang --version
+          } 2>&1 | tee logs/sdk.log
 
-            echo "GAME SIZE"
-            du -sh game
+      - name: Compile HMC47 for iOS ARM64
+        shell: bash
+        run: |
+          python3 <<'PY'
+          import os
+          import re
+          import subprocess
+          import concurrent.futures
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
 
-            echo "ENGINE SIZE"
-            du -sh engine
+          root = Path("engine").resolve()
+          logs = Path("logs").resolve()
+          objects = Path("objects").resolve()
 
-            echo "GAME EXECUTABLES"
-            find game -iname "*.exe"
+          sdk = subprocess.check_output(
+              ["xcrun", "--sdk", "iphoneos",
+               "--show-sdk-path"],
+              text=True
+          ).strip()
 
-            echo "GAME LIBRARIES"
-            find game -iname "*.dll"
+          clang = subprocess.check_output(
+              ["xcrun", "--sdk", "iphoneos",
+               "--find", "clang"],
+              text=True
+          ).strip()
 
-            echo "GAME ARCHIVES"
-            find game -iname "*.zip" \
-              -o -iname "*.bin" \
-              -o -iname "*.dat"
+          clangpp = subprocess.check_output(
+              ["xcrun", "--sdk", "iphoneos",
+               "--find", "clang++"],
+              text=True
+          ).strip()
 
-            echo "ENGINE PROJECTS"
-            find engine -iname "*.sln" \
-              -o -iname "*.vcxproj" \
-              -o -iname "CMakeLists.txt"
+          projects = sorted(
+              (root / "Source").rglob("*.vcxproj")
+          )
 
-            echo "ARM64 SUPPORT"
-            grep -RinE 'arm64|aarch64|__arm64__' \
-              engine | head -100 || true
+          units = {}
 
-            echo "WINDOWS DEPENDENCIES"
-            grep -RinE \
-              'windows.h|ddraw.h|d3d.h|dsound.h' \
-              engine | head -100 || true
+          for project in projects:
+              tree = ET.parse(project)
 
-            echo "ALL GAME FILES"
-            find game -type f
+              includes = {
+                  project.parent,
+                  root / "SDK",
+                  root / "Source"
+              }
 
-          } 2>&1 | tee logs/report.txt
+              for node in tree.iter():
+                  tag = node.tag.split("}")[-1]
+
+                  if tag != "AdditionalIncludeDirectories":
+                      continue
+
+                  for entry in (node.text or "").split(";"):
+                      entry = entry.strip()
+
+                      entry = entry.replace(
+                          "$(SolutionDir)", str(root) + "/"
+                      )
+                      entry = entry.replace(
+                          "$(ProjectDir)",
+                          str(project.parent) + "/"
+                      )
+
+                      if "$(" in entry or "%(" in entry:
+                          continue
+
+                      entry = entry.replace("\\", "/")
+
+                      path = project.parent / entry
+
+                      if path.is_dir():
+                          includes.add(path.resolve())
+
+              for node in tree.iter():
+                  tag = node.tag.split("}")[-1]
+
+                  if tag != "ClCompile":
+                      continue
+
+                  value = node.attrib.get("Include")
+
+                  if not value:
+                      continue
+
+                  source = (
+                      project.parent /
+                      value.replace("\\", "/")
+                  ).resolve()
+
+                  if source.is_file():
+                      units[source] = sorted(includes)
+
+          if not units:
+              raise SystemExit("No source files found")
+
+          print("Source files:", len(units), flush=True)
+
+          def compile_source(item):
+              source, includes = item
+
+              relative = str(source.relative_to(root))
+              key = re.sub(r"[^a-zA-Z0-9_.-]", "_", relative)
+
+              output = objects / (key + ".o")
+              logfile = logs / (key + ".log")
+
+              is_c = source.suffix.lower() == ".c"
+
+              command = [
+                  clang if is_c else clangpp,
+                  "-target", "arm64-apple-ios16.0",
+                  "-isysroot", sdk,
+                  "-fms-extensions",
+                  "-ferror-limit=8",
+                  "-c", str(source),
+                  "-o", str(output)
+              ]
+
+              if not is_c:
+                  command += ["-std=c++17"]
+
+              for folder in includes:
+                  command += ["-I", str(folder)]
+
+              try:
+                  result = subprocess.run(
+                      command,
+                      stdout=subprocess.PIPE,
+                      stderr=subprocess.STDOUT,
+                      text=True,
+                      timeout=60
+                  )
+
+                  logfile.write_text(
+                      result.stdout,
+                      errors="replace"
+                  )
+
+                  success = result.returncode == 0
+
+              except subprocess.TimeoutExpired:
+                  logfile.write_text("COMPILER TIMEOUT")
+                  success = False
+
+              status = "OK" if success else "FAILED"
+
+              print(status, relative, flush=True)
+
+              return status, relative
+
+          with concurrent.futures.ThreadPoolExecutor(
+              max_workers=4
+          ) as pool:
+              results = list(
+                  pool.map(compile_source, units.items())
+              )
+
+          passed = sum(
+              status == "OK" for status, _ in results
+          )
+
+          failed = len(results) - passed
+
+          report = [
+              "HITMAN 47 iOS V0.3",
+              "TARGET: ARM64 iOS 16.0",
+              f"TOTAL: {len(results)}",
+              f"COMPILED: {passed}",
+              f"FAILED: {failed}",
+              "",
+              "SOURCE RESULTS:"
+          ]
+
+          for status, source in results:
+              report.append(f"{status}: {source}")
+
+          (logs / "arm64-report.txt").write_text(
+              "\n".join(report)
+          )
+
+          print("\n".join(report[:5]))
+
+          PY
+
+      - name: Collect compiler errors
+        if: always()
+        shell: bash
+        run: |
+          grep -hE 'fatal error:|error:' logs/*.log \
+            | sort | uniq -c | sort -nr \
+            > logs/errors.txt || true
+
+          cat logs/errors.txt || true
+
+      - name: Verify compiled ARM64 objects
+        if: always()
+        shell: bash
+        run: |
+          find objects -name "*.o" -exec file {} \; \
+            > logs/arm64-objects.txt
 
       - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: HITMAN-47-V02-REPORT
+          name: HITMAN-47-V03-ARM64-REPORT
           path: logs/
           if-no-files-found: error
           compression-level: 9
