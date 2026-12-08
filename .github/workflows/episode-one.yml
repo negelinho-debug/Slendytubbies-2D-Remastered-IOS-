@@ -1,0 +1,235 @@
+
+name: HALF-LIFE 2 EPISODE ONE iOS V0.1
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    steps:
+      - name: Prepare tools
+        run: |
+          mkdir -p input extracted output package
+          brew install sevenzip
+          df -h .
+
+      - name: Download Episode One resources
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download ep1-files \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "*.rar" \
+            --dir input
+
+          ls -lh input
+
+      - name: Extract game archive
+        run: |
+          set -o pipefail
+
+          RAR=$(find input -iname "*.rar" -print -quit)
+          test -n "$RAR"
+
+          7zz l "$RAR" > output/archive-list.txt
+
+          7zz x "$RAR" \
+            -o"$PWD/extracted" -y \
+            2>&1 | tee output/extraction.log
+
+          du -sh extracted
+
+      - name: Prepare Source game resources
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+          import shutil
+
+          root = Path("extracted")
+
+          report = [
+              "HALF-LIFE 2 EPISODE ONE",
+              "======================="
+          ]
+
+          candidates = [
+              p for p in root.rglob("*")
+              if p.is_dir()
+              and p.name.lower() == "episodic"
+          ]
+
+          for name in ["episodic", "hl2", "platform"]:
+              folders = [
+                  p for p in root.rglob("*")
+                  if p.is_dir()
+                  and p.name.lower() == name
+              ]
+
+              report.append(
+                  f"{name}: {len(folders)} folders"
+              )
+
+          maps = list(root.rglob("*.bsp"))
+          vpks = list(root.rglob("*.vpk"))
+          gcfs = list(root.rglob("*.gcf"))
+
+          report.append(f"BSP maps: {len(maps)}")
+          report.append(f"VPK files: {len(vpks)}")
+          report.append(f"GCF files: {len(gcfs)}")
+
+          for p in maps:
+              report.append(str(p))
+
+          Path("output/REPORT.txt").write_text(
+              "\n".join(report)
+          )
+
+          print("\n".join(report))
+
+          if not candidates:
+              raise RuntimeError(
+                  "Missing episodic folder"
+              )
+
+          game = candidates[0].parent
+          dest = Path("GameData")
+          dest.mkdir(exist_ok=True)
+
+          def ignore(directory, names):
+              return [
+                  name for name in names
+                  if Path(name).suffix.lower() in {
+                      ".exe", ".dll", ".bat",
+                      ".cmd", ".msi", ".so",
+                      ".dylib", ".scr"
+                  }
+                  or (Path(directory) / name).is_symlink()
+              ]
+
+          for name in ["episodic", "hl2", "platform"]:
+              source = game / name
+
+              if not source.is_dir():
+                  raise RuntimeError(
+                      f"Missing required folder: {name}"
+                  )
+
+              shutil.copytree(
+                  source,
+                  dest / name,
+                  ignore=ignore
+              )
+
+          assert (
+              dest / "episodic/gameinfo.txt"
+          ).is_file(), "Missing gameinfo.txt"
+
+          assert (
+              list((dest / "episodic").rglob("*.bsp"))
+              or list((dest / "episodic").rglob("*.vpk"))
+          ), "Missing Episode One map resources"
+
+          print("GAME RESOURCES READY")
+          PY
+
+          du -sh GameData/*
+
+      - name: Download Source iOS engine
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p engine
+
+          gh release download episodic \
+            --repo ksagameng2/source-engine \
+            --pattern "source-engine.ipa" \
+            --dir engine
+
+          unzip -tq engine/source-engine.ipa
+
+          unzip -oq engine/source-engine.ipa \
+            -d package
+
+      - name: Prepare Episode One IPA
+        run: |
+          APP=$(find package/Payload \
+            -maxdepth 1 -name "*.app" \
+            -print -quit)
+
+          test -n "$APP"
+
+          cp -R GameData "$APP/GameData"
+
+          python3 - "$APP/Info.plist" <<'PY'
+          import plistlib
+          import sys
+
+          path = sys.argv[1]
+
+          with open(path, "rb") as f:
+              p = plistlib.load(f)
+
+          p["CFBundleDisplayName"] = "HL2 Episode One"
+          p["CFBundleShortVersionString"] = "0.1"
+          p["CFBundleVersion"] = "1"
+
+          p["UIFileSharingEnabled"] = True
+          p["LSSupportsOpeningDocumentsInPlace"] = True
+
+          with open(path, "wb") as f:
+              plistlib.dump(p, f)
+          PY
+
+          plutil -lint "$APP/Info.plist"
+
+          EXEC=$(/usr/libexec/PlistBuddy \
+            -c "Print :CFBundleExecutable" \
+            "$APP/Info.plist")
+
+          test -s "$APP/$EXEC"
+
+          lipo "$APP/$EXEC" -verify_arch arm64
+
+          file "$APP/$EXEC" \
+            > output/architecture.txt
+
+          test -f \
+            "$APP/GameData/episodic/gameinfo.txt"
+
+          cd package
+
+          COPYFILE_DISABLE=1 zip -qry \
+            ../output/HL2-Episode-One-V0.1.ipa \
+            Payload
+
+          cd ..
+
+          unzip -tq output/HL2-Episode-One-V0.1.ipa
+
+          ls -lh output/*.ipa
+
+      - name: Prepare fallback game data
+        run: |
+          cd GameData
+          zip -qry ../output/EP1-GameData.zip \
+            episodic hl2 platform
+
+      - name: Collect diagnostics
+        if: always()
+        run: |
+          mkdir -p output
+          df -h . > output/storage.txt
+
+      - name: Upload IPA and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: HL2-EPISODE-ONE-IOS-V0.1
+          path: output/
+          retention-days: 2
