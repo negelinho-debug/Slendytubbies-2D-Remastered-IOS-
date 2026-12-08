@@ -1,5 +1,5 @@
 
-name: HITMAN 47 iOS V0.1
+name: HITMAN 47 iOS V0.2 EXTRACTION FIX
 
 on:
   workflow_dispatch:
@@ -10,7 +10,7 @@ permissions:
 jobs:
   prepare:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
 
     env:
       GH_TOKEN: ${{ github.token }}
@@ -24,56 +24,112 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y p7zip-full innoextract
 
-      - name: Download game from Release
+      - name: Download ISO from Release
+        shell: bash
         run: |
+          set -euo pipefail
+
           gh release download game-data \
             --pattern "*.iso" \
             --dir original \
-            --repo "$GITHUB_REPOSITORY"
+            --repo "$GITHUB_REPOSITORY" \
+            2>&1 | tee logs/download.log
 
       - name: Extract ISO
+        shell: bash
         run: |
-          set -o pipefail
+          set -euo pipefail
+
           7z x original/*.iso -odisc -y \
             2>&1 | tee logs/iso.log
 
       - name: Extract Hitman resources
+        shell: bash
         run: |
-          set -o pipefail
-          SETUP=$(find disc -iname "SETUP_HI.EXE" | head -1)
-          test -n "$SETUP"
+          set -euo pipefail
 
-          innoextract --extract \
-            --output-dir game "$SETUP" \
-            2>&1 | tee logs/extract.log
+          {
+            echo "SEARCHING INSTALLER"
+
+            find disc -type f
+
+            SETUP=$(find disc -type f \
+              -iname "setup*.exe" -print -quit)
+
+            if [ -z "$SETUP" ]; then
+              echo "ERROR: Installer not found"
+              exit 1
+            fi
+
+            echo "INSTALLER FOUND: $SETUP"
+
+            innoextract --extract \
+              --output-dir game "$SETUP"
+
+            echo "EXTRACTION COMPLETE"
+
+            du -sh game
+            find game -type f
+
+          } 2>&1 | tee logs/extract.log
 
       - name: Download HMC47 engine
+        shell: bash
         run: |
-          git clone --depth 1 \
-            https://github.com/americusmaximus/HMC47 \
-            engine
+          set -euo pipefail
 
-      - name: Check game and engine
+          git clone --depth 1 \
+            https://github.com/americusmaximus/HMC47.git \
+            engine 2>&1 | tee logs/engine.log
+
+      - name: Analyze game resources
+        shell: bash
         run: |
           {
-            echo "HITMAN 47 IOS REPORT"
-            echo "===================="
-            du -sh game engine
-            echo "GAME FILES"
-            find game -type f
+            echo "HITMAN CODENAME 47 IOS V0.2"
+            echo "=========================="
+
+            echo "GAME SIZE"
+            du -sh game
+
+            echo "ENGINE SIZE"
+            du -sh engine
+
+            echo "GAME EXECUTABLES"
+            find game -iname "*.exe"
+
+            echo "GAME LIBRARIES"
+            find game -iname "*.dll"
+
+            echo "GAME ARCHIVES"
+            find game -iname "*.zip" \
+              -o -iname "*.bin" \
+              -o -iname "*.dat"
+
             echo "ENGINE PROJECTS"
-            find engine -name "*.sln" \
-              -o -name "*.vcxproj" \
-              -o -name CMakeLists.txt
+            find engine -iname "*.sln" \
+              -o -iname "*.vcxproj" \
+              -o -iname "CMakeLists.txt"
+
+            echo "ARM64 SUPPORT"
+            grep -RinE 'arm64|aarch64|__arm64__' \
+              engine | head -100 || true
+
             echo "WINDOWS DEPENDENCIES"
             grep -RinE \
               'windows.h|ddraw.h|d3d.h|dsound.h' \
-              engine/Source | head -100 || true
-          } > logs/report.txt
+              engine | head -100 || true
+
+            echo "ALL GAME FILES"
+            find game -type f
+
+          } 2>&1 | tee logs/report.txt
 
       - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: HITMAN-47-V01-REPORT
+          name: HITMAN-47-V02-REPORT
           path: logs/
+          if-no-files-found: error
+          compression-level: 9
