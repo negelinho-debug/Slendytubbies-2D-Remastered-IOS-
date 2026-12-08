@@ -1,0 +1,79 @@
+
+name: HITMAN 47 iOS V0.1
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare tools
+        run: |
+          mkdir -p logs original disc game
+          sudo apt-get update
+          sudo apt-get install -y p7zip-full innoextract
+
+      - name: Download game from Release
+        run: |
+          gh release download game-data \
+            --pattern "*.iso" \
+            --dir original \
+            --repo "$GITHUB_REPOSITORY"
+
+      - name: Extract ISO
+        run: |
+          set -o pipefail
+          7z x original/*.iso -odisc -y \
+            2>&1 | tee logs/iso.log
+
+      - name: Extract Hitman resources
+        run: |
+          set -o pipefail
+          SETUP=$(find disc -iname "SETUP_HI.EXE" | head -1)
+          test -n "$SETUP"
+
+          innoextract --extract \
+            --output-dir game "$SETUP" \
+            2>&1 | tee logs/extract.log
+
+      - name: Download HMC47 engine
+        run: |
+          git clone --depth 1 \
+            https://github.com/americusmaximus/HMC47 \
+            engine
+
+      - name: Check game and engine
+        run: |
+          {
+            echo "HITMAN 47 IOS REPORT"
+            echo "===================="
+            du -sh game engine
+            echo "GAME FILES"
+            find game -type f
+            echo "ENGINE PROJECTS"
+            find engine -name "*.sln" \
+              -o -name "*.vcxproj" \
+              -o -name CMakeLists.txt
+            echo "WINDOWS DEPENDENCIES"
+            grep -RinE \
+              'windows.h|ddraw.h|d3d.h|dsound.h' \
+              engine/Source | head -100 || true
+          } > logs/report.txt
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: HITMAN-47-V01-REPORT
+          path: logs/
