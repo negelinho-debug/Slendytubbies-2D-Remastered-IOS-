@@ -1,5 +1,5 @@
 
-name: HALF-LIFE 2 EPISODE ONE iOS V0.1
+name: HL2 EPISODE ONE iOS V0.2 RAR FIX
 
 on:
   workflow_dispatch:
@@ -10,16 +10,25 @@ permissions:
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
       - name: Prepare tools
         run: |
-          mkdir -p input extracted output package
-          brew install sevenzip
+          mkdir -p input extracted output package tools
           df -h .
 
-      - name: Download Episode One resources
+          curl -fL --retry 3 \
+            https://www.rarlab.com/rar/unrarsrc-7.3.2.tar.gz \
+            -o tools/unrar.tar.gz
+
+          tar -xzf tools/unrar.tar.gz -C tools
+
+          make -C tools/unrar -j2
+
+          test -x tools/unrar/unrar
+
+      - name: Download Episode One
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -30,22 +39,25 @@ jobs:
 
           ls -lh input
 
-      - name: Extract game archive
+      - name: Extract game RAR FIX
         run: |
           set -o pipefail
 
-          RAR=$(find input -iname "*.rar" -print -quit)
+          RAR=$(find input \
+            -iname "*.rar" -print -quit)
+
           test -n "$RAR"
 
-          7zz l "$RAR" > output/archive-list.txt
+          tools/unrar/unrar l "$RAR" \
+            > output/archive-list.txt
 
-          7zz x "$RAR" \
-            -o"$PWD/extracted" -y \
+          tools/unrar/unrar x -y -p- \
+            "$RAR" "$PWD/extracted/" \
             2>&1 | tee output/extraction.log
 
           du -sh extracted
 
-      - name: Prepare Source game resources
+      - name: Prepare game resources
         run: |
           python3 <<'PY'
           from pathlib import Path
@@ -53,44 +65,11 @@ jobs:
 
           root = Path("extracted")
 
-          report = [
-              "HALF-LIFE 2 EPISODE ONE",
-              "======================="
-          ]
-
           candidates = [
               p for p in root.rglob("*")
               if p.is_dir()
               and p.name.lower() == "episodic"
           ]
-
-          for name in ["episodic", "hl2", "platform"]:
-              folders = [
-                  p for p in root.rglob("*")
-                  if p.is_dir()
-                  and p.name.lower() == name
-              ]
-
-              report.append(
-                  f"{name}: {len(folders)} folders"
-              )
-
-          maps = list(root.rglob("*.bsp"))
-          vpks = list(root.rglob("*.vpk"))
-          gcfs = list(root.rglob("*.gcf"))
-
-          report.append(f"BSP maps: {len(maps)}")
-          report.append(f"VPK files: {len(vpks)}")
-          report.append(f"GCF files: {len(gcfs)}")
-
-          for p in maps:
-              report.append(str(p))
-
-          Path("output/REPORT.txt").write_text(
-              "\n".join(report)
-          )
-
-          print("\n".join(report))
 
           if not candidates:
               raise RuntimeError(
@@ -113,11 +92,18 @@ jobs:
               ]
 
           for name in ["episodic", "hl2", "platform"]:
-              source = game / name
+              source = next(
+                  (
+                      p for p in game.iterdir()
+                      if p.is_dir()
+                      and p.name.lower() == name
+                  ),
+                  None
+              )
 
-              if not source.is_dir():
+              if source is None:
                   raise RuntimeError(
-                      f"Missing required folder: {name}"
+                      f"Missing folder: {name}"
                   )
 
               shutil.copytree(
@@ -126,16 +112,58 @@ jobs:
                   ignore=ignore
               )
 
-          assert (
-              dest / "episodic/gameinfo.txt"
-          ).is_file(), "Missing gameinfo.txt"
+          for name in ["episodic", "hl2"]:
+              folder = dest / name
+
+              info = next(
+                  (
+                      p for p in folder.iterdir()
+                      if p.name.lower() == "gameinfo.txt"
+                  ),
+                  None
+              )
+
+              if info is None:
+                  raise RuntimeError(
+                      f"Missing gameinfo: {name}"
+                  )
+
+              if info.name != "gameinfo.txt":
+                  temp = folder / "gameinfo_temp.txt"
+                  info.rename(temp)
+                  temp.rename(folder / "gameinfo.txt")
+
+          maps = list(
+              (dest / "episodic").rglob("*.bsp")
+          )
+
+          assert maps, "No maps found"
 
           assert (
-              list((dest / "episodic").rglob("*.bsp"))
-              or list((dest / "episodic").rglob("*.vpk"))
-          ), "Missing Episode One map resources"
+              dest / "episodic/maps/ep1_citadel_00.bsp"
+          ).is_file()
 
-          print("GAME RESOURCES READY")
+          assert (
+              dest / "episodic/maps/ep1_c17_06.bsp"
+          ).is_file()
+
+          report = [
+              "EPISODE ONE V0.2",
+              "RAR EXTRACTION: SUCCESS",
+              "episodic: OK",
+              "hl2: OK",
+              "platform: OK",
+              f"Episode One maps: {len(maps)}",
+              ""
+          ]
+
+          report.extend(str(p) for p in maps)
+
+          Path("output/REPORT.txt").write_text(
+              "\n".join(report)
+          )
+
+          print("\n".join(report))
           PY
 
           du -sh GameData/*
@@ -148,18 +176,23 @@ jobs:
 
           gh release download episodic \
             --repo ksagameng2/source-engine \
-            --pattern "source-engine.ipa" \
+            --pattern "*.ipa" \
             --dir engine
 
-          unzip -tq engine/source-engine.ipa
+          IPA=$(find engine \
+            -name "*.ipa" -print -quit)
 
-          unzip -oq engine/source-engine.ipa \
-            -d package
+          test -n "$IPA"
 
-      - name: Prepare Episode One IPA
+          unzip -tq "$IPA"
+          unzip -oq "$IPA" -d package
+
+      - name: Package Episode One IPA
         run: |
           APP=$(find package/Payload \
-            -maxdepth 1 -name "*.app" \
+            -maxdepth 1 \
+            -name "*.app" \
+            -type d \
             -print -quit)
 
           test -n "$APP"
@@ -176,8 +209,8 @@ jobs:
               p = plistlib.load(f)
 
           p["CFBundleDisplayName"] = "HL2 Episode One"
-          p["CFBundleShortVersionString"] = "0.1"
-          p["CFBundleVersion"] = "1"
+          p["CFBundleShortVersionString"] = "0.2"
+          p["CFBundleVersion"] = "2"
 
           p["UIFileSharingEnabled"] = True
           p["LSSupportsOpeningDocumentsInPlace"] = True
@@ -199,26 +232,24 @@ jobs:
           file "$APP/$EXEC" \
             > output/architecture.txt
 
-          test -f \
+          test -s \
             "$APP/GameData/episodic/gameinfo.txt"
+
+          du -sh "$APP" \
+            > output/app-size.txt
 
           cd package
 
           COPYFILE_DISABLE=1 zip -qry \
-            ../output/HL2-Episode-One-V0.1.ipa \
+            ../output/HL2-Episode-One-V0.2.ipa \
             Payload
 
           cd ..
 
-          unzip -tq output/HL2-Episode-One-V0.1.ipa
+          unzip -tq \
+            output/HL2-Episode-One-V0.2.ipa
 
           ls -lh output/*.ipa
-
-      - name: Prepare fallback game data
-        run: |
-          cd GameData
-          zip -qry ../output/EP1-GameData.zip \
-            episodic hl2 platform
 
       - name: Collect diagnostics
         if: always()
@@ -230,6 +261,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: HL2-EPISODE-ONE-IOS-V0.1
+          name: HL2-EPISODE-ONE-IOS-V0.2
           path: output/
           retention-days: 2
