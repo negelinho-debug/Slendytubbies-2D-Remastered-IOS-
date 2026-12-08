@@ -1,101 +1,99 @@
-
 name: BALDI REMASTERED iOS V0.1
 
 on:
   workflow_dispatch:
-
-permissions:
-  contents: read
+    inputs:
+      project_url:
+        description: "Direct Unity project ZIP URL"
+        required: true
+        type: string
 
 jobs:
-  prepare:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
+  unity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Unity project
+        env:
+          PROJECT_URL: ${{ inputs.project_url }}
+        run: |
+          curl -fL --retry 3 "$PROJECT_URL" -o game.zip
+          mkdir extracted
+          unzip -q game.zip -d extracted
+
+          SETTINGS=$(find extracted -type f \
+            -name ProjectVersion.txt -print -quit)
+
+          if [ -z "$SETTINGS" ]; then
+            echo "ERROR: Full Unity project required"
+            exit 1
+          fi
+
+          ROOT=$(dirname "$(dirname "$SETTINGS")")
+          test -d "$ROOT/Assets"
+          mv "$ROOT" GameProject
+
+      - name: Build Unity iOS
+        uses: game-ci/unity-builder@v4
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+        with:
+          projectPath: GameProject
+          unityVersion: auto
+          targetPlatform: iOS
+          allowDirtyBuild: true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: XcodeProject
+          path: build/iOS
+          if-no-files-found: error
+
+  ipa:
+    needs: unity
+    runs-on: macos-15
 
     steps:
-      - name: Setup Node
-        uses: actions/setup-node@v4
+      - uses: actions/download-artifact@v4
         with:
-          node-version: '24'
+          name: XcodeProject
+          path: ios
 
-      - name: Install downloader
+      - name: Compile ARM64
         run: |
-          npm install -g itchio-downloader
-          mkdir -p input extracted output
+          PROJECT=$(find ios -type d \
+            -name Unity-iPhone.xcodeproj -print -quit)
 
-      - name: Download original Baldi
+          test -n "$PROJECT"
+
+          find ios -name "*.sh" -exec chmod +x {} \;
+
+          xcodebuild \
+            -project "$PROJECT" \
+            -scheme Unity-iPhone \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            ARCHS=arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package IPA
         run: |
-          itchio-downloader \
-            --url "https://basically-games.itch.io/baldis-basics-classic-remastered" \
-            --platform windows \
-            --downloadDirectory "$PWD/input" \
-            --retries 3
+          mkdir -p Payload
 
-      - name: Extract game
-        run: |
-          ZIP=$(find input -iname "*.zip" -print -quit)
-          test -n "$ZIP"
-          unzip -tq "$ZIP"
-          unzip -oq "$ZIP" -d extracted
+          APP=$(find build/Build/Products/Release-iphoneos \
+            -maxdepth 1 -name "*.app" -print -quit)
 
-      - name: Check Unity resources
-        run: |
-          python3 <<'PY'
-          from pathlib import Path
-          import re
+          test -n "$APP"
+          cp -R "$APP" Payload/
 
-          root = Path("extracted")
-          files = list(root.rglob("*"))
+          zip -qry BALDI-REMASTERED-V0.1.ipa Payload
 
-          mono = list(root.rglob("Assembly-CSharp.dll"))
-          il2cpp = list(root.rglob("global-metadata.dat"))
-
-          report = [
-              "BALDI CLASSIC REMASTERED IOS",
-              "============================",
-              f"Mono: {bool(mono)}",
-              f"IL2CPP: {bool(il2cpp)}",
-              f"Total files: {len(files)}",
-              "",
-              "UNITY VERSIONS"
-          ]
-
-          for p in root.rglob("globalgamemanagers"):
-              data = p.read_bytes()[:4096]
-              versions = re.findall(
-                  rb'\d{4}\.\d+\.\d+[abfp]\d+',
-                  data
-              )
-              report.extend(
-                  v.decode() for v in versions
-              )
-
-          report.append("")
-          report.append("MANAGED LIBRARIES")
-
-          for p in root.rglob("*.dll"):
-              report.append(
-                  f"{p}: {p.stat().st_size} bytes"
-              )
-
-          report.append("")
-          report.append("SCENES")
-
-          for p in files:
-              if p.is_file() and re.fullmatch(
-                  r'level\d+', p.name
-              ):
-                  report.append(str(p))
-
-          text = "\n".join(report)
-          Path("output/REPORT.txt").write_text(text)
-          print(text)
-          PY
-
-      - name: Upload report
-        if: always()
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: BALDI-REMASTERED-REPORT
-          path: output/
-          retention-days: 2
+          name: BALDI-REMASTERED-iOS
+          path: BALDI-REMASTERED-V0.1.ipa
