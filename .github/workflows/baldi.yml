@@ -1,0 +1,101 @@
+
+name: BALDI REMASTERED iOS V0.1
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install downloader
+        run: |
+          npm install -g itchio-downloader
+          mkdir -p input extracted output
+
+      - name: Download original Baldi
+        run: |
+          itchio-downloader \
+            --url "https://basically-games.itch.io/baldis-basics-classic-remastered" \
+            --platform windows \
+            --downloadDirectory "$PWD/input" \
+            --retries 3
+
+      - name: Extract game
+        run: |
+          ZIP=$(find input -iname "*.zip" -print -quit)
+          test -n "$ZIP"
+          unzip -tq "$ZIP"
+          unzip -oq "$ZIP" -d extracted
+
+      - name: Check Unity resources
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+          import re
+
+          root = Path("extracted")
+          files = list(root.rglob("*"))
+
+          mono = list(root.rglob("Assembly-CSharp.dll"))
+          il2cpp = list(root.rglob("global-metadata.dat"))
+
+          report = [
+              "BALDI CLASSIC REMASTERED IOS",
+              "============================",
+              f"Mono: {bool(mono)}",
+              f"IL2CPP: {bool(il2cpp)}",
+              f"Total files: {len(files)}",
+              "",
+              "UNITY VERSIONS"
+          ]
+
+          for p in root.rglob("globalgamemanagers"):
+              data = p.read_bytes()[:4096]
+              versions = re.findall(
+                  rb'\d{4}\.\d+\.\d+[abfp]\d+',
+                  data
+              )
+              report.extend(
+                  v.decode() for v in versions
+              )
+
+          report.append("")
+          report.append("MANAGED LIBRARIES")
+
+          for p in root.rglob("*.dll"):
+              report.append(
+                  f"{p}: {p.stat().st_size} bytes"
+              )
+
+          report.append("")
+          report.append("SCENES")
+
+          for p in files:
+              if p.is_file() and re.fullmatch(
+                  r'level\d+', p.name
+              ):
+                  report.append(str(p))
+
+          text = "\n".join(report)
+          Path("output/REPORT.txt").write_text(text)
+          print(text)
+          PY
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: BALDI-REMASTERED-REPORT
+          path: output/
+          retention-days: 2
