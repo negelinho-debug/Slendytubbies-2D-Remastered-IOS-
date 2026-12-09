@@ -1,5 +1,5 @@
 
-name: HITMAN 47 iOS V0.5 WINDOWS API FIX
+name: HITMAN 47 iOS V0.6 SYSTEM ARM64 FIX
 
 on:
   workflow_dispatch:
@@ -14,555 +14,358 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Prepare
+      - name: Prepare directories
         run: mkdir -p logs objects compat
 
-      - name: Clone original engine
-        run: |
-          set -euo pipefail
-          git clone https://github.com/americusmaximus/HMC47.git engine
-          git -C engine checkout 29d08d777451a658bd69b70f170222e9611c3655
-          git -C engine submodule update --init --recursive
-          git -C engine rev-parse HEAD > logs/commit.txt
-
-      - name: Create iOS file API compatibility layer
+      - name: Restore V0.5 working code
         shell: bash
         run: |
           set -euo pipefail
 
-          cat > compat/windows.h <<'HMC_HEADER'
-          #pragma once
-          #include <stdint.h>
-          #include <stddef.h>
-          #include <stdlib.h>
-          #include <stdio.h>
-          #include <string.h>
-          #include <strings.h>
-          #include <unistd.h>
-          #include <fcntl.h>
-          #include <sys/stat.h>
-          #include <errno.h>
-          #include <string>
-          #include <algorithm>
+          python3 -m venv "$RUNNER_TEMP/hmc-venv"
 
-          using BOOL = int32_t;
-          using BYTE = uint8_t;
-          using WORD = uint16_t;
-          using DWORD = uint32_t;
-          using LONG = int32_t;
-          using UINT = uint32_t;
-          using HANDLE = void*;
-          using HMODULE = void*;
-          using HINSTANCE = void*;
-          using HWND = void*;
-          using LPVOID = void*;
-          using LPCVOID = const void*;
-          using LPSTR = char*;
-          using LPCSTR = const char*;
-          using LPDWORD = DWORD*;
+          "$RUNNER_TEMP/hmc-venv/bin/pip" \
+            install pyyaml
 
-          struct FILETIME {
-              DWORD dwLowDateTime, dwHighDateTime;
-          };
+          "$RUNNER_TEMP/hmc-venv/bin/python" <<'PY'
+          import subprocess
+          import yaml
+          from pathlib import Path
 
-          using LPFILETIME = FILETIME*;
+          target = "HITMAN 47 iOS V0.5 WINDOWS API FIX"
 
-          #define WINAPI
-          #define CALLBACK
-          #define TRUE 1
-          #define FALSE 0
-          #define INVALID_HANDLE_VALUE ((HANDLE)(intptr_t)-1)
-          #define INVALID_FILE_SIZE 0xffffffffu
-          #define INVALID_SET_FILE_POINTER 0xffffffffu
-          #define GENERIC_READ 0x80000000u
-          #define GENERIC_WRITE 0x40000000u
-          #define FILE_SHARE_READ 1u
-          #define FILE_SHARE_WRITE 2u
-          #define CREATE_NEW 1u
-          #define CREATE_ALWAYS 2u
-          #define OPEN_EXISTING 3u
-          #define OPEN_ALWAYS 4u
-          #define TRUNCATE_EXISTING 5u
-          #define FILE_ATTRIBUTE_NORMAL 0x80u
-          #define FILE_FLAG_SEQUENTIAL_SCAN 0x08000000u
-          #define FILE_FLAG_RANDOM_ACCESS 0x10000000u
-          #define FILE_BEGIN 0u
-          #define FILE_CURRENT 1u
-          #define FILE_END 2u
-          #define _stricmp strcasecmp
-          #define stricmp strcasecmp
-          #define strcmpi strcasecmp
-          #define _strnicmp strncasecmp
+          commits = subprocess.check_output(
+              ["git", "log", "--all", "--format=%H",
+               "--", ".github/workflows"],
+              text=True
+          ).splitlines()
 
-          // Synchronous regular-file subset only;
-          // no Windows share locks, security attributes,
-          // overlapped I/O or Windows DLL loader.
+          found = None
 
-          inline std::string hmc_path(const char* path) {
-              std::string s(path ? path : "");
-              std::replace(s.begin(), s.end(), '\\', '/');
-              return s;
+          for commit in commits:
+              paths = subprocess.check_output(
+                  ["git", "ls-tree", "-r", "--name-only",
+                   commit, ".github/workflows"],
+                  text=True
+              ).splitlines()
+
+              for path in paths:
+                  if not path.endswith((".yml", ".yaml")):
+                      continue
+
+                  try:
+                      raw = subprocess.check_output(
+                          ["git", "show", f"{commit}:{path}"],
+                          text=True
+                      )
+
+                      data = yaml.safe_load(raw)
+
+                  except Exception:
+                      continue
+
+                  if not isinstance(data, dict):
+                      continue
+
+                  if data.get("name") == target:
+                      found = data
+                      Path("logs/base-commit.txt").write_text(
+                          f"{commit}\n{path}\n"
+                      )
+                      break
+
+              if found:
+                  break
+
+          if not found:
+              raise SystemExit("V0.5 workflow not found")
+
+          steps = found["jobs"]["ios"]["steps"]
+
+          required = {
+              "Clone original engine": "clone-v05.sh",
+              "Create iOS file API compatibility layer":
+                  "compat-v05.sh",
+              "Compile engine sources and detect next blockers":
+                  "compile-v05.sh"
           }
 
-          inline int hmc_fd(HANDLE h) {
-              intptr_t v = reinterpret_cast<intptr_t>(h);
-              return v > 0 && v <= INT32_MAX ? int(v-1) : -1;
-          }
+          for name, filename in required.items():
+              matches = [
+                  s for s in steps
+                  if s.get("name") == name and "run" in s
+              ]
 
-          inline HANDLE CreateFileA(
-              LPCSTR path, DWORD access, DWORD,
-              void* security, DWORD mode, DWORD flags,
-              HANDLE templ
+              if len(matches) != 1:
+                  raise SystemExit("Missing V0.5 step: " + name)
+
+              Path(filename).write_text(matches[0]["run"])
+
+          print("V0.5 successfully restored")
+          PY
+
+      - name: Restore original engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -eo pipefail clone-v05.sh \
+            2>&1 | tee logs/engine.log
+
+      - name: Restore V0.5 compatibility
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -eo pipefail compat-v05.sh \
+            2>&1 | tee logs/compat-v05.log
+
+      - name: Apply V0.6 ARM64 system fixes
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cat >> compat/windows.h <<'HMC_SYSTEM'
+
+          // HITMAN 47 V0.6
+          // Native ARM64 system compatibility
+
+          #include <dlfcn.h>
+
+          using WPARAM = uintptr_t;
+          using LPARAM = intptr_t;
+          using LRESULT = intptr_t;
+
+          using FARPROC = intptr_t (*)();
+
+          #define APIENTRY WINAPI
+
+          #define MAX_PATH 260
+
+          #define DLL_PROCESS_DETACH 0u
+          #define DLL_PROCESS_ATTACH 1u
+          #define DLL_THREAD_ATTACH 2u
+          #define DLL_THREAD_DETACH 3u
+
+          #define VK_BACK 0x08
+          #define VK_TAB 0x09
+          #define VK_RETURN 0x0D
+          #define VK_SHIFT 0x10
+          #define VK_DELETE 0x2E
+
+          inline void CopyMemory(
+              void* destination,
+              const void* source,
+              size_t size
           ) {
-              if (!path || security || templ ||
-                  (flags & ~(FILE_ATTRIBUTE_NORMAL |
-                             FILE_FLAG_SEQUENTIAL_SCAN |
-                             FILE_FLAG_RANDOM_ACCESS))) {
-                  errno=EINVAL;
-                  return INVALID_HANDLE_VALUE;
+              memcpy(destination, source, size);
+          }
+
+          inline void MoveMemory(
+              void* destination,
+              const void* source,
+              size_t size
+          ) {
+              memmove(destination, source, size);
+          }
+
+          inline void ZeroMemory(
+              void* destination,
+              size_t size
+          ) {
+              memset(destination, 0, size);
+          }
+
+          inline void FillMemory(
+              void* destination,
+              size_t size,
+              BYTE value
+          ) {
+              memset(destination, value, size);
+          }
+
+          // Only valid native dlopen handles.
+          // Windows PE DLL loading is not supported.
+
+          inline FARPROC GetProcAddress(
+              HMODULE module,
+              LPCSTR name
+          ) {
+              if (!module || !name ||
+                  reinterpret_cast<uintptr_t>(name)
+                      <= 0xffffu) {
+                  return nullptr;
               }
 
-              int f = (access & GENERIC_WRITE) ?
-                  ((access & GENERIC_READ) ?
-                  O_RDWR : O_WRONLY) : O_RDONLY;
-
-              switch(mode) {
-                  case CREATE_NEW:
-                      f |= O_CREAT | O_EXCL;
-                      break;
-                  case CREATE_ALWAYS:
-                      f |= O_CREAT | O_TRUNC;
-                      break;
-                  case OPEN_EXISTING:
-                      break;
-                  case OPEN_ALWAYS:
-                      f |= O_CREAT;
-                      break;
-                  case TRUNCATE_EXISTING:
-                      f |= O_TRUNC;
-                      break;
-                  default:
-                      errno=EINVAL;
-                      return INVALID_HANDLE_VALUE;
-              }
-
-              int fd = open(
-                  hmc_path(path).c_str(), f, 0600
+              return reinterpret_cast<FARPROC>(
+                  dlsym(module, name)
               );
-
-              if (fd < 0)
-                  return INVALID_HANDLE_VALUE;
-
-              struct stat st{};
-
-              if (fstat(fd,&st) != 0 ||
-                  !S_ISREG(st.st_mode)) {
-                  close(fd);
-                  errno=EINVAL;
-                  return INVALID_HANDLE_VALUE;
-              }
-
-              return reinterpret_cast<HANDLE>(
-                  intptr_t(fd)+1
-              );
           }
 
-          inline BOOL CloseHandle(HANDLE h) {
-              return close(hmc_fd(h)) == 0;
-          }
+          HMC_SYSTEM
 
-          inline BOOL ReadFile(
-              HANDLE h, LPVOID buf, DWORD size,
-              LPDWORD count, void* overlap
-          ) {
-              if (count) *count=0;
+          echo "V0.6 system compatibility added"
 
-              if (!count || overlap) {
-                  errno=EINVAL;
-                  return FALSE;
-              }
+      - name: Test V0.6 system functions
+        shell: bash
+        run: |
+          set -euo pipefail
 
-              ssize_t n;
+          cat > compat/system-probe.cpp <<'HMC_TEST'
 
-              do {
-                  n=read(hmc_fd(h),buf,size);
-              } while(n<0 && errno==EINTR);
-
-              if(n<0) return FALSE;
-
-              *count=DWORD(n);
-              return TRUE;
-          }
-
-          inline BOOL WriteFile(
-              HANDLE h, LPCVOID buf, DWORD size,
-              LPDWORD count, void* overlap
-          ) {
-              if (count) *count=0;
-
-              if (!count || overlap) {
-                  errno=EINVAL;
-                  return FALSE;
-              }
-
-              while (*count<size) {
-                  ssize_t n=write(
-                      hmc_fd(h),
-                      static_cast<const char*>(buf)+*count,
-                      size-*count
-                  );
-
-                  if(n<0 && errno==EINTR)
-                      continue;
-
-                  if(n<=0)
-                      return FALSE;
-
-                  *count+=DWORD(n);
-              }
-
-              return TRUE;
-          }
-
-          inline DWORD GetFileSize(
-              HANDLE h, LPDWORD high
-          ) {
-              struct stat st{};
-
-              if(fstat(hmc_fd(h),&st)!=0 ||
-                 st.st_size<0)
-                  return INVALID_FILE_SIZE;
-
-              uint64_t n=uint64_t(st.st_size);
-
-              if(high)
-                  *high=DWORD(n>>32);
-              else if(n>UINT32_MAX) {
-                  errno=EOVERFLOW;
-                  return INVALID_FILE_SIZE;
-              }
-
-              errno=0;
-              return DWORD(n);
-          }
-
-          inline DWORD SetFilePointer(
-              HANDLE h, LONG low,
-              LONG* high, DWORD method
-          ) {
-              if(method>FILE_END) {
-                  errno=EINVAL;
-                  return INVALID_SET_FILE_POINTER;
-              }
-
-              int64_t offset=high ?
-                  int64_t(*high)*4294967296LL+
-                  uint32_t(low) : low;
-
-              off_t n=lseek(
-                  hmc_fd(h),offset,
-                  method==FILE_BEGIN?SEEK_SET:
-                  method==FILE_CURRENT?SEEK_CUR:
-                  SEEK_END
-              );
-
-              if(n<0)
-                  return INVALID_SET_FILE_POINTER;
-
-              if(high)
-                  *high=LONG(uint64_t(n)>>32);
-              else if(uint64_t(n)>UINT32_MAX) {
-                  errno=EOVERFLOW;
-                  return INVALID_SET_FILE_POINTER;
-              }
-
-              errno=0;
-              return DWORD(n);
-          }
-
-          inline BOOL SetCurrentDirectoryA(LPCSTR p) {
-              return chdir(hmc_path(p).c_str())==0;
-          }
-
-          inline BOOL DeleteFileA(LPCSTR p) {
-              return unlink(hmc_path(p).c_str())==0;
-          }
-
-          // Diagnostic errno, not exact Win32 error codes.
-
-          inline DWORD GetLastError() {
-              return DWORD(errno);
-          }
-
-          HMC_HEADER
-
-          cat > compat/probe.cpp <<'HMC_PROBE'
           #include "windows.h"
           #include <cassert>
 
           int main() {
-              char dir[]="/tmp/hmc47-XXXXXX";
-              assert(mkdtemp(dir));
+              static_assert(sizeof(WPARAM) == 8);
+              static_assert(sizeof(LPARAM) == 8);
+              static_assert(sizeof(LRESULT) == 8);
+              static_assert(sizeof(DWORD) == 4);
 
-              std::string file=
-                  std::string(dir)+"/probe.dat";
+              char data[8] = {};
 
-              DWORD n=0;
+              CopyMemory(data, "HMC47", 6);
 
-              auto h=CreateFileA(
-                  file.c_str(),
-                  GENERIC_READ|GENERIC_WRITE,
-                  0,nullptr,CREATE_NEW,0,nullptr
+              assert(!strcmp(data, "HMC47"));
+
+              MoveMemory(data + 1, data, 5);
+
+              assert(!memcmp(data, "HHMC47", 6));
+
+              FillMemory(data, 8, 0x41);
+
+              assert(data[7] == 'A');
+
+              ZeroMemory(data, 8);
+
+              for (char c : data)
+                  assert(c == 0);
+
+              void* module = dlopen(
+                  nullptr, RTLD_NOW
               );
 
-              assert(h!=INVALID_HANDLE_VALUE);
-              assert(WriteFile(
-                  h,"HMC47",5,&n,nullptr
-              ) && n==5);
+              assert(module);
 
-              assert(GetFileSize(h,nullptr)==5);
+              assert(GetProcAddress(
+                  module, "strlen"
+              ));
 
-              assert(SetFilePointer(
-                  h,1,nullptr,FILE_BEGIN
-              )==1);
+              assert(!GetProcAddress(
+                  module,
+                  "hmc47_nonexistent_symbol_123"
+              ));
 
-              char out[5]{};
+              assert(!GetProcAddress(
+                  nullptr, "strlen"
+              ));
 
-              assert(ReadFile(
-                  h,out,4,&n,nullptr
-              ) && n==4 && !strcmp(out,"MC47"));
+              dlclose(module);
 
-              assert(CloseHandle(h));
-              assert(DeleteFileA(file.c_str()));
+              puts("SYSTEM API TEST PASSED");
 
-              assert(CreateFileA(
-                  file.c_str(),GENERIC_READ,
-                  0,nullptr,OPEN_EXISTING,0,nullptr
-              )==INVALID_HANDLE_VALUE);
-
-              assert(rmdir(dir)==0);
-
-              puts("FILE API TEST PASSED");
+              return 0;
           }
-          HMC_PROBE
 
-          xcrun clang++ -std=c++17 \
-            -Icompat compat/probe.cpp \
-            -o /tmp/hmc47-probe
+          HMC_TEST
 
-          /tmp/hmc47-probe \
-            | tee logs/file-api-test.txt
+          xcrun clang++ \
+            -std=c++17 \
+            -Icompat \
+            compat/system-probe.cpp \
+            -o /tmp/hmc-system-test
+
+          /tmp/hmc-system-test \
+            | tee logs/system-api-test.txt
 
           xcrun --sdk iphoneos clang++ \
             -std=c++17 \
             -target arm64-apple-ios16.0 \
             -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" \
             -Icompat \
-            -c compat/probe.cpp \
-            -o objects/file-api-probe.o
+            -c compat/system-probe.cpp \
+            -o objects/system-probe.o
 
-      - name: Compile engine sources and detect next blockers
+          file objects/system-probe.o \
+            | tee logs/system-arm64.txt
+
+      - name: Compile original HMC47 ARM64
         shell: bash
         run: |
-          python3 <<'PYBUILD'
-          import concurrent.futures
-          import hashlib
-          import re
-          import subprocess
-          import xml.etree.ElementTree as ET
+          set -euo pipefail
+
+          python3 <<'PY'
           from pathlib import Path
 
-          root = Path('engine').resolve()
-          logs = Path('logs').resolve()
-          objects = Path('objects').resolve()
-          compat = Path('compat').resolve()
+          path = Path("compile-v05.sh")
 
-          def xcrun(*args):
-              return subprocess.check_output(
-                  ['xcrun', '--sdk', 'iphoneos', *args],
-                  text=True
-              ).strip()
+          text = path.read_text()
 
-          sdk = xcrun('--show-sdk-path')
-          clang = xcrun('--find', 'clang')
-          clangpp = xcrun('--find', 'clang++')
-
-          units = {}
-
-          for project in sorted(
-              (root / 'Source').rglob('*.vcxproj')
-          ):
-              includes = {
-                  project.parent,
-                  root/'SDK',
-                  root/'Source'
-              }
-
-              tree = ET.parse(project)
-
-              for node in tree.iter():
-                  if node.tag.split('}')[-1] == 'AdditionalIncludeDirectories':
-                      for entry in (node.text or '').split(';'):
-                          entry = entry.strip().replace('\\', '/')
-
-                          entry = entry.replace(
-                              '$(SolutionDir)', str(root)+'/'
-                          )
-
-                          entry = entry.replace(
-                              '$(ProjectDir)',
-                              str(project.parent)+'/'
-                          )
-
-                          if not entry or '$(' in entry or '%(' in entry:
-                              continue
-
-                          path = (
-                              project.parent / entry
-                          ).resolve()
-
-                          if path.is_dir():
-                              includes.add(path)
-
-              for node in tree.iter():
-                  if node.tag.split('}')[-1] != 'ClCompile':
-                      continue
-
-                  value = node.get('Include')
-
-                  if value:
-                      source = (
-                          project.parent /
-                          value.replace('\\','/')
-                      ).resolve()
-
-                      if source.is_file():
-                          units.setdefault(
-                              source,set()
-                          ).update(includes)
-
-          if not units:
-              raise SystemExit(
-                  'No engine source files found'
-              )
-
-          def compile_unit(item):
-              source, includes = item
-
-              relative = source.relative_to(
-                  root
-              ).as_posix()
-
-              key = re.sub(
-                  r'[^a-zA-Z0-9_.-]', '_', relative
-              )
-
-              key += '-' + hashlib.sha256(
-                  relative.encode()
-              ).hexdigest()[:8]
-
-              is_c = source.suffix.lower() == '.c'
-
-              out = objects / (key + '.o')
-
-              cmd = [
-                  clang if is_c else clangpp,
-                  '-target','arm64-apple-ios16.0',
-                  '-isysroot',sdk,
-                  '-fms-extensions',
-                  '-ferror-limit=15',
-                  '-I',str(compat),
-                  '-c',str(source),
-                  '-o',str(out)
-              ]
-
-              if not is_c:
-                  cmd += ['-std=c++17']
-
-              if relative.startswith('SDK/zlib/'):
-                  cmd += [
-                      '-include','unistd.h',
-                      '-DHAVE_UNISTD_H=1'
-                  ]
-
-              if relative.startswith('SDK/libexpat/'):
-                  cmd += [
-                      '-DHAVE_ARC4RANDOM_BUF=1'
-                  ]
-
-              for inc in sorted(includes):
-                  cmd += ['-I',str(inc)]
-
-              try:
-                  result = subprocess.run(
-                      cmd,
-                      stdout=subprocess.PIPE,
-                      stderr=subprocess.STDOUT,
-                      text=True,
-                      errors='replace',
-                      timeout=90
-                  )
-
-                  message = result.stdout
-
-                  success = (
-                      result.returncode == 0
-                      and out.is_file()
-                  )
-
-              except subprocess.TimeoutExpired:
-                  message = 'COMPILER TIMEOUT'
-                  success = False
-
-              (logs/(key+'.log')).write_text(message)
-
-              print(
-                  'OK' if success else 'FAILED',
-                  relative,
-                  flush=True
-              )
-
-              return success,relative
-
-          with concurrent.futures.ThreadPoolExecutor(
-              max_workers=4
-          ) as pool:
-              results = list(
-                  pool.map(
-                      compile_unit,
-                      sorted(units.items())
-                  )
-              )
-
-          passed = sum(ok for ok,_ in results)
-
-          report = [
-              'HITMAN 47 V0.5',
-              'TARGET: ARM64 iOS 16.0',
-              'V0.4: 20/128',
-              f'TOTAL: {len(results)}',
-              f'COMPILED: {passed}',
-              f'FAILED: {len(results)-passed}',
-              'NO LINKED GAME OR IPA YET',
-              ''
-          ]
-
-          report += [
-              f'{"OK" if ok else "FAILED"}: {path}'
-              for ok,path in results
-          ]
-
-          (logs/'arm64-report.txt').write_text(
-              '\n'.join(report)+'\n'
+          text = text.replace(
+              "HITMAN 47 V0.5",
+              "HITMAN 47 V0.6"
           )
 
-          print('\n'.join(report[:7]))
+          text = text.replace(
+              "V0.4: 20/128",
+              "V0.5: 32/128"
+          )
 
-          PYBUILD
+          path.write_text(text)
+          PY
 
-      - name: Collect remaining errors and architecture blockers
+          bash -eo pipefail compile-v05.sh \
+            2>&1 | tee logs/compile-v06.log
+
+      - name: Analyze remaining DirectX dependencies
         if: always()
+        shell: bash
+        run: |
+          {
+            echo "HITMAN 47 V0.6 DIRECTX REPORT"
+
+            echo "===== DIRECTPLAY ====="
+
+            grep -RinE \
+              'dplay.h|IDirectPlay|DirectPlayCreate' \
+              engine/Source || true
+
+            echo "===== DIRECTSOUND ====="
+
+            grep -RinE \
+              'dsound.h|IDirectSound|DirectSoundCreate' \
+              engine/Source || true
+
+            echo "===== DIRECTMUSIC ====="
+
+            grep -RinE \
+              'dmusicc.h|dmusici.h|IDirectMusic' \
+              engine/Source || true
+
+            echo "===== ORIGINAL GRAPHICS ====="
+
+            grep -RinE \
+              'Direct3D|DirectDraw|IDirect3D|IDirectDraw|d3d.h|ddraw.h' \
+              engine/Source || true
+
+            echo "===== ARM64 POINTER RISKS ====="
+
+            grep -RinE \
+              'REFTAB_PTR_TO_KEY|REFTAB_KEY_TO_PTR|incompatible with x64' \
+              engine/Source || true
+
+            echo "===== UNIMPLEMENTED ENGINE CODE ====="
+
+            grep -RinE \
+              'TODO NOT IMPLEMENTED' \
+              engine/Source || true
+
+          } > logs/directx-report.txt
+
+      - name: Collect errors and ARM64 report
+        if: always()
+        shell: bash
         run: |
           mkdir -p logs
 
@@ -570,21 +373,21 @@ jobs:
             | sort | uniq -c | sort -nr \
             > logs/errors.txt || true
 
-          grep -RinE \
-            'REFTAB_PTR_TO_KEY|REFTAB_KEY_TO_PTR|TODO NOT IMPLEMENTED|incompatible with x64' \
-            engine/Source \
-            > logs/remaining-blockers.txt || true
-
-          find objects -name '*.o' -exec file {} \; \
+          find objects -name "*.o" \
+            -exec file {} \; \
             > logs/arm64-objects.txt
 
-      - name: Upload V0.5 report
+          cat logs/arm64-report.txt || true
+
+          cat logs/errors.txt || true
+
+      - name: Upload V0.6 report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: HITMAN-47-V05-WINDOWS-REPORT
+          name: HITMAN-47-V06-SYSTEM-REPORT
           path: |
             logs/
             compat/
-          if-no-files-found: error
           compression-level: 9
+          if-no-files-found: error
