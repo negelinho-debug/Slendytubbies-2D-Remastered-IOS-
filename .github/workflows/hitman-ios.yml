@@ -1,5 +1,5 @@
 
-name: HITMAN 47 iOS V0.3 ARM64 PORT
+name: HITMAN 47 iOS V0.4 ORIGINAL GRAPHICS
 
 on:
   workflow_dispatch:
@@ -18,14 +18,20 @@ jobs:
       - name: Prepare directories
         run: mkdir -p logs objects
 
-      - name: Download HMC47
+      - name: Download original HMC47 engine
         shell: bash
         run: |
           set -euo pipefail
 
-          git clone --recurse-submodules \
+          git clone \
             https://github.com/americusmaximus/HMC47.git \
             engine 2>&1 | tee logs/engine.log
+
+          git -C engine checkout \
+            29d08d777451a658bd69b70f170222e9611c3655
+
+          git -C engine submodule update \
+            --init --recursive
 
           git -C engine rev-parse HEAD \
             > logs/commit.txt
@@ -33,17 +39,14 @@ jobs:
       - name: Prepare iOS SDK
         shell: bash
         run: |
-          {
-            xcodebuild -version
-            xcrun --sdk iphoneos --show-sdk-path
-            xcrun --sdk iphoneos clang --version
-          } 2>&1 | tee logs/sdk.log
+          xcodebuild -version > logs/sdk.log
+          xcrun --sdk iphoneos --show-sdk-path \
+            >> logs/sdk.log
 
-      - name: Compile HMC47 for iOS ARM64
+      - name: Compile original engine ARM64
         shell: bash
         run: |
           python3 <<'PY'
-          import os
           import re
           import subprocess
           import concurrent.futures
@@ -54,31 +57,21 @@ jobs:
           logs = Path("logs").resolve()
           objects = Path("objects").resolve()
 
-          sdk = subprocess.check_output(
-              ["xcrun", "--sdk", "iphoneos",
-               "--show-sdk-path"],
-              text=True
-          ).strip()
+          def xcrun(*args):
+              return subprocess.check_output(
+                  ["xcrun", "--sdk", "iphoneos", *args],
+                  text=True
+              ).strip()
 
-          clang = subprocess.check_output(
-              ["xcrun", "--sdk", "iphoneos",
-               "--find", "clang"],
-              text=True
-          ).strip()
-
-          clangpp = subprocess.check_output(
-              ["xcrun", "--sdk", "iphoneos",
-               "--find", "clang++"],
-              text=True
-          ).strip()
-
-          projects = sorted(
-              (root / "Source").rglob("*.vcxproj")
-          )
+          sdk = xcrun("--show-sdk-path")
+          clang = xcrun("--find", "clang")
+          clangpp = xcrun("--find", "clang++")
 
           units = {}
 
-          for project in projects:
+          for project in sorted(
+              (root / "Source").rglob("*.vcxproj")
+          ):
               tree = ET.parse(project)
 
               includes = {
@@ -95,7 +88,6 @@ jobs:
 
                   for entry in (node.text or "").split(";"):
                       entry = entry.strip()
-
                       entry = entry.replace(
                           "$(SolutionDir)", str(root) + "/"
                       )
@@ -107,17 +99,18 @@ jobs:
                       if "$(" in entry or "%(" in entry:
                           continue
 
-                      entry = entry.replace("\\", "/")
+                      if not entry:
+                          continue
 
-                      path = project.parent / entry
+                      path = project.parent / entry.replace(
+                          "\\", "/"
+                      )
 
                       if path.is_dir():
                           includes.add(path.resolve())
 
               for node in tree.iter():
-                  tag = node.tag.split("}")[-1]
-
-                  if tag != "ClCompile":
+                  if node.tag.split("}")[-1] != "ClCompile":
                       continue
 
                   value = node.attrib.get("Include")
@@ -131,18 +124,20 @@ jobs:
                   ).resolve()
 
                   if source.is_file():
-                      units[source] = sorted(includes)
+                      units.setdefault(source, set()).update(
+                          includes
+                      )
 
           if not units:
               raise SystemExit("No source files found")
 
-          print("Source files:", len(units), flush=True)
-
           def compile_source(item):
               source, includes = item
-
               relative = str(source.relative_to(root))
-              key = re.sub(r"[^a-zA-Z0-9_.-]", "_", relative)
+
+              key = re.sub(
+                  r"[^a-zA-Z0-9_.-]", "_", relative
+              )
 
               output = objects / (key + ".o")
               logfile = logs / (key + ".log")
@@ -154,7 +149,7 @@ jobs:
                   "-target", "arm64-apple-ios16.0",
                   "-isysroot", sdk,
                   "-fms-extensions",
-                  "-ferror-limit=8",
+                  "-ferror-limit=12",
                   "-c", str(source),
                   "-o", str(output)
               ]
@@ -162,7 +157,20 @@ jobs:
               if not is_c:
                   command += ["-std=c++17"]
 
-              for folder in includes:
+              # Fix original zlib POSIX functions
+              if relative.startswith("SDK/zlib/"):
+                  command += [
+                      "-include", "unistd.h",
+                      "-DHAVE_UNISTD_H=1"
+                  ]
+
+              # Fix Expat secure random generator
+              if relative.startswith("SDK/libexpat/"):
+                  command += [
+                      "-DHAVE_ARC4RANDOM_BUF=1"
+                  ]
+
+              for folder in sorted(includes):
                   command += ["-I", str(folder)]
 
               try:
@@ -171,7 +179,7 @@ jobs:
                       stdout=subprocess.PIPE,
                       stderr=subprocess.STDOUT,
                       text=True,
-                      timeout=60
+                      timeout=90
                   )
 
                   logfile.write_text(
@@ -205,11 +213,14 @@ jobs:
           failed = len(results) - passed
 
           report = [
-              "HITMAN 47 iOS V0.3",
+              "HITMAN 47 iOS V0.4",
+              "ORIGINAL GRAPHICS",
               "TARGET: ARM64 iOS 16.0",
               f"TOTAL: {len(results)}",
               f"COMPILED: {passed}",
               f"FAILED: {failed}",
+              "V03 COMPILED: 16",
+              f"PROGRESS: {passed - 16:+d}",
               "",
               "SOURCE RESULTS:"
           ]
@@ -221,9 +232,34 @@ jobs:
               "\n".join(report)
           )
 
-          print("\n".join(report[:5]))
+          print("\n".join(report[:8]))
 
           PY
+
+      - name: Analyze Windows and graphics dependencies
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "=== WINDOWS API ==="
+
+            grep -RinE \
+              'windows.h|LoadLibrary|GetProcAddress|CreateFile|VirtualAlloc|WinMain' \
+              engine/Source || true
+
+            echo "=== ORIGINAL GRAPHICS ==="
+
+            grep -RinE \
+              'Direct3D|DirectDraw|IDirect3D|IDirectDraw|d3d.h|ddraw.h' \
+              engine/Source || true
+
+            echo "=== ORIGINAL AUDIO ==="
+
+            grep -RinE \
+              'DirectSound|DirectMusic|dsound.h|EAX' \
+              engine/Source || true
+
+          } > logs/dependencies.txt
 
       - name: Collect compiler errors
         if: always()
@@ -233,20 +269,20 @@ jobs:
             | sort | uniq -c | sort -nr \
             > logs/errors.txt || true
 
-          cat logs/errors.txt || true
+          cat logs/errors.txt
 
-      - name: Verify compiled ARM64 objects
+      - name: Verify ARM64 objects
         if: always()
         shell: bash
         run: |
           find objects -name "*.o" -exec file {} \; \
             > logs/arm64-objects.txt
 
-      - name: Upload diagnostics
+      - name: Upload V04 report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: HITMAN-47-V03-ARM64-REPORT
+          name: HITMAN-47-V04-ORIGINAL-REPORT
           path: logs/
-          if-no-files-found: error
           compression-level: 9
+          if-no-files-found: error
