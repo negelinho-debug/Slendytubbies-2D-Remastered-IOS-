@@ -1,5 +1,5 @@
 
-name: TF2 iOS V0.2 IPA BUILD
+name: TF2 iOS V0.3 ARM64 FIX
 
 on:
   workflow_dispatch:
@@ -19,22 +19,26 @@ jobs:
         with:
           python-version: "3.10"
 
-      - name: Prepare
+      - name: Prepare directories
         run: mkdir -p logs output dist
 
-      - name: Download source engines
+      - name: Download iOS Source Engine
         run: |
           set -euo pipefail
 
           git clone --depth 1 --recurse-submodules \
             https://github.com/ksagameng2/source-engine.git \
-            engine
+            engine 2>&1 | tee logs/engine.log
+
+      - name: Download TF2 source
+        run: |
+          set -euo pipefail
 
           git clone --depth 1 \
             https://github.com/Dim1xs/source-engine-tf2base.git \
-            tf2
+            tf2 2>&1 | tee logs/tf2.log
 
-      - name: Integrate TF2
+      - name: Integrate TF2 client and server
         run: |
           python3 <<'PY'
           from pathlib import Path
@@ -43,6 +47,8 @@ jobs:
           for section in ["client", "server", "shared"]:
               source = Path("tf2/game") / section
               target = Path("engine/game") / section
+
+              assert source.is_dir()
 
               for file in source.rglob("*"):
                   if not file.is_file():
@@ -66,6 +72,9 @@ jobs:
                       f"['{section}_base.vpc', "
                       f"'{section}_tf2base.vpc'],"
                   )
+
+                  assert "games = {" in text
+
                   text = text.replace(
                       "games = {",
                       "games = {" + entry,
@@ -73,6 +82,40 @@ jobs:
                   )
 
               path.write_text(text)
+
+          print("TF2 client and server integrated")
+          PY
+
+      - name: Fix ARM64 architecture
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+
+          p = Path("engine/wscript")
+          s = p.read_text()
+
+          anchor = "\tdefine_platform(conf)"
+
+          assert anchor in s
+
+          s = s.replace(
+              anchor,
+              "\tif conf.options.IOS:\n"
+              "\t\tconf.env.DEST_CPU = 'aarch64'\n"
+              + anchor,
+              1
+          )
+
+          p.write_text(s)
+
+          print("ARM64 architecture corrected")
+          print("Intel SSE flags no longer selected")
+          PY
+
+      - name: Configure direct game launch
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
 
           path = Path(
               "engine/launcher_main/ios/Launchdiag.m"
@@ -83,6 +126,7 @@ jobs:
           start = text.index(
               "void IOS_LaunchDialog( void )"
           )
+
           end = text.index(
               "int IOS_GetArgs(", start
           )
@@ -120,8 +164,21 @@ jobs:
               text[:start] + replacement + text[end:]
           )
 
-          print("TF2 integration prepared")
+          print("Direct launch configured")
           PY
+
+      - name: Check iOS SDK
+        run: |
+          {
+            xcodebuild -version
+            xcrun --sdk iphoneos --show-sdk-path
+            xcrun --sdk iphoneos clang --version
+            uname -m
+
+            echo "Available engine libraries:"
+            find engine/lib -maxdepth 3 -type d
+
+          } 2>&1 | tee logs/sdk.log
 
       - name: Configure iOS ARM64
         run: |
@@ -137,7 +194,7 @@ jobs:
             --prefix="$GITHUB_WORKSPACE/output" \
             2>&1 | tee ../logs/configure.log
 
-      - name: Build native engine
+      - name: Build native ARM64 engine
         run: |
           set -euo pipefail
 
@@ -145,6 +202,12 @@ jobs:
 
           python3 waf build -j4 \
             2>&1 | tee ../logs/build.log
+
+      - name: Install compiled engine
+        run: |
+          set -euo pipefail
+
+          cd engine
 
           python3 waf install \
             2>&1 | tee ../logs/install.log
@@ -154,10 +217,11 @@ jobs:
           set -euo pipefail
 
           APP="$GITHUB_WORKSPACE/Payload/TF2.app"
+
           mkdir -p "$APP"
 
           EXE=$(find output -type f \
-            -name hl2_launcher | head -n 1)
+            -name hl2_launcher -print -quit)
 
           test -n "$EXE"
 
@@ -190,8 +254,8 @@ jobs:
               "CFBundleIdentifier": "com.richi.tf2ios",
               "CFBundleExecutable": "TF2",
               "CFBundlePackageType": "APPL",
-              "CFBundleVersion": "2",
-              "CFBundleShortVersionString": "0.2",
+              "CFBundleVersion": "3",
+              "CFBundleShortVersionString": "0.3",
               "MinimumOSVersion": "16.0",
               "LSRequiresIPhoneOS": True,
               "UIDeviceFamily": [1, 2],
@@ -210,7 +274,7 @@ jobs:
               plistlib.dump(info, f)
           PY
 
-      - name: Check game resources
+      - name: Download game resources
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -239,6 +303,27 @@ jobs:
 
           fi
 
+      - name: Verify native libraries
+        run: |
+          set -euo pipefail
+
+          APP="Payload/TF2.app"
+
+          for LIB in "$APP"/*.dylib; do
+
+            lipo -verify_arch arm64 "$LIB"
+
+            xcrun vtool -show-build "$LIB" \
+              >> logs/libraries.txt
+
+            xcrun vtool -show-build "$LIB" \
+              | grep -Ei 'platform IOS$'
+
+            otool -L "$LIB" \
+              >> logs/dependencies.txt
+
+          done
+
       - name: Sign test application
         run: |
           set -euo pipefail
@@ -246,7 +331,6 @@ jobs:
           APP="Payload/TF2.app"
 
           for LIB in "$APP"/*.dylib; do
-            lipo -verify_arch arm64 "$LIB"
             codesign --force --sign - "$LIB"
           done
 
@@ -259,11 +343,11 @@ jobs:
           if test -f \
             Payload/TF2.app/tf2base/gameinfo.txt; then
 
-            NAME="TF2-IOS-V02-TEST"
+            NAME="TF2-IOS-V03-TEST"
 
           else
 
-            NAME="TF2-IOS-V02-ENGINE-ONLY"
+            NAME="TF2-IOS-V03-ENGINE-ONLY"
 
           fi
 
@@ -277,7 +361,7 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: TF2-V02-IPA
+          name: TF2-V03-IPA
           path: dist/*.ipa
           compression-level: 0
           if-no-files-found: error
@@ -285,6 +369,8 @@ jobs:
       - name: Save diagnostics
         if: always()
         run: |
+          mkdir -p logs
+
           find engine -name config.log \
             -exec cp {} logs/waf-config.log \; \
             2>/dev/null || true
@@ -293,9 +379,16 @@ jobs:
             'error:|fatal error:|failed' \
             logs/*.log > logs/errors.txt || true
 
+          if test -d output; then
+            find output -type f \
+              -exec file {} \; \
+              > logs/binaries.txt
+          fi
+
       - name: Upload report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: TF2-V02-REPORT
+          name: TF2-V03-REPORT
           path: logs/
+          compression-level: 9
