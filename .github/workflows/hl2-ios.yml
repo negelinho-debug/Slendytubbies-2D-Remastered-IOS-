@@ -1,0 +1,83 @@
+
+name: HL2 EP1 SHIELD iOS V0.1
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  engine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare
+        run: mkdir -p input engine report
+
+      - name: Download APK from Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download v0.1 \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "Half-Life-2-Episode-One-v79.apk" \
+            --dir input
+
+      - name: Install analysis tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            binutils-arm-linux-gnueabihf \
+            unzip file
+
+      - name: Extract original Source libraries
+        run: |
+          unzip -q input/*.apk \
+            'lib/armeabi-v7a/*.so' \
+            -d engine
+
+          find engine -name "*.so" \
+            -exec file {} \; \
+            | tee report/architecture.txt
+
+      - name: Analyze engine dependencies
+        run: |
+          for LIB in engine/lib/armeabi-v7a/*.so; do
+            NAME=$(basename "$LIB")
+            
+            arm-linux-gnueabihf-readelf \
+              -W -h -d -r --dyn-syms "$LIB" \
+              > "report/$NAME.txt"
+          done
+
+      - name: Analyze original engine code
+        run: |
+          arm-linux-gnueabihf-objdump -d \
+            engine/lib/armeabi-v7a/libengine.so \
+            > report/engine-disassembly.txt
+
+      - name: Check engine modules
+        run: |
+          cd engine/lib/armeabi-v7a
+
+          for LIB in \
+            libengine.so \
+            libclient.so \
+            libserver.so \
+            libSDL2.so \
+            liblauncher.so \
+            libandroidwrapper.so; do
+            test -f "$LIB"
+            echo "$LIB OK"
+          done | tee ../../../report/modules.txt
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: HL2-EP1-SHIELD-V01-REPORT
+          path: report/
