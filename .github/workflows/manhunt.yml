@@ -1,5 +1,5 @@
 
-name: Manhunt 1 iOS - V1.0 NO JIT TEST
+name: Carcer Recomp V0.1 ARM64
 
 on:
   workflow_dispatch:
@@ -10,95 +10,269 @@ permissions:
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 20
+    timeout-minutes: 25
 
     steps:
-      - name: Download PS2 engine
+      - uses: actions/checkout@v4
+
+      - name: Prepare
         run: |
-          set -e
+          mkdir -p src report
+          mkdir -p output/Payload/Carcer.app
 
-          curl -fL --retry 3 \
-            "https://ios.armsx2.net/ipas/ARMSX2-iOS-2.5.2.ipa" \
-            -o engine.ipa
-
-          echo "0ee580a181560a4e266e19ad0c3eb9cac3ea5da79601f6cf727b1be1c33c63f4  engine.ipa" \
-            | shasum -a 256 -c -
-
-          unzip -tq engine.ipa
-
-      - name: Prepare Manhunt
+      - name: Create MIPS test code
         run: |
-          set -e
+          cat > src/test.hex <<'EOF'
+          24080013
+          24090017
+          01091021
+          03e00008
+          00000000
+          EOF
 
-          mkdir -p unpack Payload
+      - name: Create static translator
+        run: |
+          cat > src/recomp.py <<'PY'
+          from pathlib import Path
 
-          ditto -x -k engine.ipa unpack
+          words = [
+              int(x, 16)
+              for x in Path("src/test.hex")
+              .read_text().splitlines()
+          ]
 
-          APP=$(find unpack/Payload \
-            -maxdepth 1 \
-            -name "*.app" \
-            -print -quit)
+          code = [
+              "#include <stdint.h>",
+              "uint32_t recomp_run(void) {",
+              "uint32_t r[32] = {0};"
+          ]
 
-          test -n "$APP"
+          returned = False
 
-          ditto "$APP" Payload/Manhunt.app
+          for i, w in enumerate(words):
+              op = (w >> 26) & 63
+              rs = (w >> 21) & 31
+              rt = (w >> 16) & 31
+              rd = (w >> 11) & 31
+              fn = w & 63
+              imm = w & 65535
 
-      - name: Configure application
+              if w == 0:
+                  continue
+
+              if op == 9:
+                  if imm >= 32768:
+                      imm -= 65536
+                  if rt:
+                      code.append(
+                          f"r[{rt}] = r[{rs}] + "
+                          f"(uint32_t)({imm});"
+                      )
+
+              elif op == 13:
+                  if rt:
+                      code.append(
+                          f"r[{rt}] = r[{rs}] | {imm}u;"
+                      )
+
+              elif op == 0 and fn == 33:
+                  if rd:
+                      code.append(
+                          f"r[{rd}] = r[{rs}] + r[{rt}];"
+                      )
+
+              elif w == 0x03e00008:
+                  if words[i+1:] != [0]:
+                      raise RuntimeError(
+                          "Unsupported delay slot"
+                      )
+                  code.append("return r[2];")
+                  returned = True
+                  break
+
+              else:
+                  raise RuntimeError(
+                      f"Unsupported opcode: {w:08x}"
+                  )
+
+          if not returned:
+              raise RuntimeError("Missing return")
+
+          code.append("}")
+
+          Path("src/generated.c").write_text(
+              "\n".join(code)
+          )
+
+          print("Static translation complete")
+          PY
+
+          python3 src/recomp.py
+          cp src/generated.c report/
+
+      - name: Test translated code
+        run: |
+          cat > src/test.c <<'EOF'
+          #include <stdint.h>
+          #include <stdio.h>
+
+          extern uint32_t recomp_run(void);
+
+          int main(void) {
+              uint32_t result = recomp_run();
+              printf("Result: %u\n", result);
+              return result == 42 ? 0 : 1;
+          }
+          EOF
+
+          clang src/generated.c src/test.c \
+            -o src/recomp-test
+
+          set -o pipefail
+          ./src/recomp-test | tee report/test.txt
+
+      - name: Create iOS application
+        run: |
+          cat > src/main.m <<'EOF'
+          #import <UIKit/UIKit.h>
+          #include <stdint.h>
+
+          extern uint32_t recomp_run(void);
+
+          @interface AppDelegate :
+              UIResponder <UIApplicationDelegate>
+          @property(nonatomic, strong) UIWindow *window;
+          @end
+
+          @implementation AppDelegate
+
+          - (BOOL)application:(UIApplication *)app
+            didFinishLaunchingWithOptions:
+                (NSDictionary *)options {
+
+              self.window = [[UIWindow alloc]
+                  initWithFrame:UIScreen.mainScreen.bounds];
+
+              UIViewController *vc =
+                  [UIViewController new];
+
+              vc.view.backgroundColor =
+                  UIColor.blackColor;
+
+              UILabel *label = [UILabel new];
+
+              label.frame = vc.view.bounds;
+              label.autoresizingMask =
+                  UIViewAutoresizingFlexibleWidth |
+                  UIViewAutoresizingFlexibleHeight;
+
+              label.textAlignment =
+                  NSTextAlignmentCenter;
+
+              label.numberOfLines = 0;
+              label.textColor = UIColor.whiteColor;
+
+              uint32_t result = recomp_run();
+
+              label.text = [NSString stringWithFormat:
+                  @"CARCER RECOMP\n\n"
+                   "V0.1 ARM64\n\n"
+                   "MIPS TEST: %@\n"
+                   "RESULT: %u",
+                  result == 42 ? @"PASS" : @"FAIL",
+                  result];
+
+              [vc.view addSubview:label];
+
+              self.window.rootViewController = vc;
+              [self.window makeKeyAndVisible];
+
+              return YES;
+          }
+
+          @end
+
+          int main(int argc, char *argv[]) {
+              @autoreleasepool {
+                  return UIApplicationMain(
+                      argc, argv, nil,
+                      NSStringFromClass(
+                          [AppDelegate class]
+                      )
+                  );
+              }
+          }
+          EOF
+
+      - name: Compile iOS ARM64
+        run: |
+          set -o pipefail
+
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+
+          xcrun --sdk iphoneos clang \
+            -target arm64-apple-ios16.0 \
+            -isysroot "$SDK" \
+            -fobjc-arc \
+            -O2 \
+            src/main.m \
+            src/generated.c \
+            -framework UIKit \
+            -framework Foundation \
+            -o output/Payload/Carcer.app/Carcer \
+            2>&1 | tee report/build.log
+
+          file output/Payload/Carcer.app/Carcer \
+            | tee report/architecture.txt
+
+      - name: Create Info.plist
         run: |
           python3 <<'PY'
           import plistlib
-          from pathlib import Path
 
-          p = Path("Payload/Manhunt.app/Info.plist")
-          d = plistlib.loads(p.read_bytes())
+          info = {
+              "CFBundleName": "Carcer Recomp",
+              "CFBundleDisplayName": "Carcer Recomp",
+              "CFBundleIdentifier": "org.carcer.recomp",
+              "CFBundleExecutable": "Carcer",
+              "CFBundlePackageType": "APPL",
+              "CFBundleVersion": "1",
+              "CFBundleShortVersionString": "0.1",
+              "MinimumOSVersion": "16.0",
+              "CFBundleSupportedPlatforms": [
+                  "iPhoneOS"
+              ],
+              "UIDeviceFamily": [1, 2],
+              "UILaunchScreen": {},
+              "UISupportedInterfaceOrientations": [
+                  "UIInterfaceOrientationLandscapeLeft",
+                  "UIInterfaceOrientationLandscapeRight"
+              ]
+          }
 
-          d["CFBundleDisplayName"] = "Manhunt"
-          d["CFBundleName"] = "Manhunt"
-          d["CFBundleIdentifier"] = "com.manhunt1.ios"
-          d["CFBundleShortVersionString"] = "1.0"
-          d["CFBundleVersion"] = "1"
-          d["UIFileSharingEnabled"] = True
-          d["LSSupportsOpeningDocumentsInPlace"] = True
-
-          p.write_bytes(plistlib.dumps(d))
-
-          print("MANHUNT CONFIGURED")
+          with open(
+              "output/Payload/Carcer.app/Info.plist",
+              "wb"
+          ) as f:
+              plistlib.dump(info, f)
           PY
 
-      - name: Prepare signing
+      - name: Package IPA
         run: |
-          rm -rf Payload/Manhunt.app/_CodeSignature
+          cd output
+          zip -qr Carcer-Recomp-V01.ipa Payload
+          ls -lh Carcer-Recomp-V01.ipa
 
-          rm -f \
-            Payload/Manhunt.app/embedded.mobileprovision
-
-      - name: Preserve engine credits
-        run: |
-          mkdir -p Payload/Manhunt.app/OpenSource
-
-          printf '%s\n' \
-            "ARMSX2 2.5.2" \
-            "GPL-3.0" \
-            "https://github.com/ARMSX2/ARMSX2" \
-            > Payload/Manhunt.app/OpenSource/source.txt
-
-      - name: Create IPA
-        run: |
-          mkdir -p output
-
-          zip -qry \
-            output/Manhunt-iOS-V1.0.ipa \
-            Payload
-
-          unzip -tq output/Manhunt-iOS-V1.0.ipa
-
-          ls -lh output
-
-          echo "MANHUNT IPA READY"
-
-      - name: Upload Manhunt
+      - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: MANHUNT-1-IOS
+          name: Carcer-Recomp-V01
           path: output/*.ipa
-          compression-level: 0
+          if-no-files-found: error
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CARCER-V01-REPORT
+          path: report/
