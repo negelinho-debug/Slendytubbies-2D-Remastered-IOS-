@@ -1,5 +1,5 @@
 
-name: OpenArena iOS V0.1
+name: OpenArena iOS V0.2 SWIFT FIX
 
 on:
   workflow_dispatch:
@@ -16,13 +16,21 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Prepare
-        run: mkdir -p report output
+        run: |
+          mkdir -p report output
+          xcodebuild -version
 
       - name: Download engine source
         run: |
-          git clone --depth 1 --recursive \
+          git clone --recursive \
             https://github.com/tomkidd/Quake3-iOS.git \
             engine
+
+          git -C engine checkout \
+            f4b38931a765315fa4c7201dfbed2dd4a9b2d65c
+
+          git -C engine submodule update \
+            --init --recursive
 
           git -C engine rev-parse HEAD \
             > report/engine-version.txt
@@ -47,7 +55,7 @@ jobs:
           ls -lh engine/baseoa \
             | tee report/assets.txt
 
-      - name: Adapt engine for OpenArena
+      - name: Adapt OpenArena engine
         run: |
           cd engine
 
@@ -59,11 +67,14 @@ jobs:
           )
 
           text = project.read_text()
+
           text = text.replace(
               "../../../Library/Application Support/quake3/baseq3",
               "baseoa"
           )
+
           text = text.replace("baseq3", "baseoa")
+
           text = text.replace(
               "NO_VM_COMPILED,",
               "NO_VM_COMPILED,\nSTANDALONE,"
@@ -79,8 +90,10 @@ jobs:
           for path in Path(".").rglob("*"):
               if not path.is_file():
                   continue
+
               if path.suffix not in extensions:
                   continue
+
               if ".git" in path.parts:
                   continue
 
@@ -99,29 +112,52 @@ jobs:
 
           git diff > ../report/source-changes.patch
 
-      - name: Build iOS ARM64
+      - name: Check Xcode schemes
+        run: |
+          xcodebuild \
+            -project engine/Quake3-iOS.xcodeproj \
+            -list \
+            | tee report/schemes.txt
+
+      - name: Resolve Swift packages
+        run: |
+          set -o pipefail
+
+          xcodebuild \
+            -resolvePackageDependencies \
+            -project engine/Quake3-iOS.xcodeproj \
+            -scheme Quake3-iOS \
+            -clonedSourcePackagesDirPath "$PWD/Packages" \
+            2>&1 | tee report/packages.log
+
+      - name: Build iOS ARM64 SWIFT FIX
         run: |
           set -o pipefail
 
           xcodebuild \
             -project engine/Quake3-iOS.xcodeproj \
-            -target Quake3-iOS \
+            -scheme Quake3-iOS \
             -configuration Release \
             -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$PWD/DerivedData" \
+            -clonedSourcePackagesDirPath "$PWD/Packages" \
+            -parallelizeTargets \
             ARCHS=arm64 \
-            ONLY_ACTIVE_ARCH=YES \
+            ONLY_ACTIVE_ARCH=NO \
             IPHONEOS_DEPLOYMENT_TARGET=16.0 \
             PRODUCT_BUNDLE_IDENTIFIER=org.openarena.mobile \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             ENABLE_BITCODE=NO \
             COMPILER_INDEX_STORE_ENABLE=NO \
-            CONFIGURATION_BUILD_DIR="$PWD/build" \
             build 2>&1 | tee report/build.log
 
-      - name: Package IPA
+      - name: Package OpenArena IPA
         run: |
-          APP=$(find build -maxdepth 1 \
+          APP=$(find \
+            DerivedData/Build/Products/Release-iphoneos \
+            -maxdepth 1 \
             -name "*.app" | head -n 1)
 
           test -n "$APP"
@@ -147,30 +183,42 @@ jobs:
 
           cd output
 
-          zip -qr OpenArena-iOS-V01.ipa Payload
+          zip -qr OpenArena-iOS-V02.ipa Payload
 
-          ls -lh OpenArena-iOS-V01.ipa
+          ls -lh OpenArena-iOS-V02.ipa
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: OpenArena-iOS-V01
+          name: OpenArena-iOS-V02
           path: output/*.ipa
           compression-level: 0
           if-no-files-found: error
 
-      - name: Collect errors
+      - name: Collect diagnostics
         if: always()
         run: |
+          mkdir -p report
+
           if [ -f report/build.log ]; then
-            grep -inE 'error:|failed' \
+            grep -inE 'error:|failed|not found' \
               report/build.log \
               > report/errors.txt || true
+          fi
+
+          if [ -d DerivedData ]; then
+            find DerivedData \
+              -name "*.modulemap" \
+              > report/modulemaps.txt
+
+            find DerivedData \
+              -name "*.app" \
+              > report/apps.txt
           fi
 
       - name: Upload report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: OPENARENA-V01-REPORT
+          name: OPENARENA-V02-REPORT
           path: report/
