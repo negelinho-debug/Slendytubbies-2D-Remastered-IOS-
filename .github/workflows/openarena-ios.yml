@@ -1,0 +1,176 @@
+
+name: OpenArena iOS V0.1
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare
+        run: mkdir -p report output
+
+      - name: Download engine source
+        run: |
+          git clone --depth 1 --recursive \
+            https://github.com/tomkidd/Quake3-iOS.git \
+            engine
+
+          git -C engine rev-parse HEAD \
+            > report/engine-version.txt
+
+      - name: Download OpenArena 0.8.8
+        run: |
+          curl -fL --retry 3 \
+            https://downloads.sourceforge.net/project/oarena/openarena-0.8.8.zip \
+            -o openarena.zip
+
+          unzip -q openarena.zip -d game
+
+          DATA=$(find game -type d \
+            -name baseoa | head -n 1)
+
+          test -n "$DATA"
+
+          mkdir -p engine/baseoa
+
+          cp "$DATA"/*.pk3 engine/baseoa/
+
+          ls -lh engine/baseoa \
+            | tee report/assets.txt
+
+      - name: Adapt engine for OpenArena
+        run: |
+          cd engine
+
+          python3 <<'PY'
+          from pathlib import Path
+
+          project = Path(
+              "Quake3-iOS.xcodeproj/project.pbxproj"
+          )
+
+          text = project.read_text()
+          text = text.replace(
+              "../../../Library/Application Support/quake3/baseq3",
+              "baseoa"
+          )
+          text = text.replace("baseq3", "baseoa")
+          text = text.replace(
+              "NO_VM_COMPILED,",
+              "NO_VM_COMPILED,\nSTANDALONE,"
+          )
+
+          project.write_text(text)
+
+          extensions = {
+              ".c", ".h", ".m", ".mm",
+              ".cpp", ".swift"
+          }
+
+          for path in Path(".").rglob("*"):
+              if not path.is_file():
+                  continue
+              if path.suffix not in extensions:
+                  continue
+              if ".git" in path.parts:
+                  continue
+
+              try:
+                  text = path.read_text()
+              except UnicodeError:
+                  continue
+
+              updated = text.replace(
+                  "baseq3", "baseoa"
+              )
+
+              if updated != text:
+                  path.write_text(updated)
+          PY
+
+          git diff > ../report/source-changes.patch
+
+      - name: Build iOS ARM64
+        run: |
+          set -o pipefail
+
+          xcodebuild \
+            -project engine/Quake3-iOS.xcodeproj \
+            -target Quake3-iOS \
+            -configuration Release \
+            -sdk iphoneos \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
+            IPHONEOS_DEPLOYMENT_TARGET=16.0 \
+            PRODUCT_BUNDLE_IDENTIFIER=org.openarena.mobile \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            ENABLE_BITCODE=NO \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            CONFIGURATION_BUILD_DIR="$PWD/build" \
+            build 2>&1 | tee report/build.log
+
+      - name: Package IPA
+        run: |
+          APP=$(find build -maxdepth 1 \
+            -name "*.app" | head -n 1)
+
+          test -n "$APP"
+
+          mkdir -p "$APP/baseoa"
+
+          cp engine/baseoa/*.pk3 \
+            "$APP/baseoa/"
+
+          PLIST="$APP/Info.plist"
+
+          /usr/libexec/PlistBuddy \
+            -c "Set :CFBundleDisplayName OpenArena" \
+            "$PLIST" || \
+          /usr/libexec/PlistBuddy \
+            -c "Add :CFBundleDisplayName string OpenArena" \
+            "$PLIST"
+
+          mkdir -p output/Payload
+
+          cp -R "$APP" \
+            output/Payload/OpenArena.app
+
+          cd output
+
+          zip -qr OpenArena-iOS-V01.ipa Payload
+
+          ls -lh OpenArena-iOS-V01.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenArena-iOS-V01
+          path: output/*.ipa
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Collect errors
+        if: always()
+        run: |
+          if [ -f report/build.log ]; then
+            grep -inE 'error:|failed' \
+              report/build.log \
+              > report/errors.txt || true
+          fi
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: OPENARENA-V01-REPORT
+          path: report/
