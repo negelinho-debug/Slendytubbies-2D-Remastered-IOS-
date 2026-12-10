@@ -1,5 +1,5 @@
 
-name: HL2 EP1 SHIELD iOS V0.1
+name: HL2 EP1 SHIELD iOS V0.2 REAL RECOMP
 
 on:
   workflow_dispatch:
@@ -8,15 +8,16 @@ permissions:
   contents: read
 
 jobs:
-  engine:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+  recompile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
 
     steps:
       - uses: actions/checkout@v4
 
       - name: Prepare
-        run: mkdir -p input engine report
+        run: |
+          mkdir -p input work report output
 
       - name: Download APK from Release
         env:
@@ -27,57 +28,95 @@ jobs:
             --pattern "Half-Life-2-Episode-One-v79.apk" \
             --dir input
 
-      - name: Install analysis tools
+      - name: Install compiler
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            binutils-arm-linux-gnueabihf \
-            unzip file
+            clang llvm unzip file
 
-      - name: Extract original Source libraries
+      - name: Extract original engine
         run: |
-          unzip -q input/*.apk \
-            'lib/armeabi-v7a/*.so' \
-            -d engine
+          unzip -j input/*.apk \
+            'lib/armeabi-v7a/libengine.so' \
+            -d input
 
-          find engine -name "*.so" \
-            -exec file {} \; \
-            | tee report/architecture.txt
+          test -s input/libengine.so
 
-      - name: Analyze engine dependencies
+      - name: Install rev.ng
         run: |
-          for LIB in engine/lib/armeabi-v7a/*.so; do
-            NAME=$(basename "$LIB")
-            
-            arm-linux-gnueabihf-readelf \
-              -W -h -d -r --dyn-syms "$LIB" \
-              > "report/$NAME.txt"
-          done
+          docker pull revng/revng
 
-      - name: Analyze original engine code
+          docker image inspect revng/revng \
+            --format '{{.Id}}' \
+            > report/revng-version.txt
+
+      - name: Decompile ARMv7 engine
         run: |
-          arm-linux-gnueabihf-objdump -d \
-            engine/lib/armeabi-v7a/libengine.so \
-            > report/engine-disassembly.txt
+          set -euo pipefail
 
-      - name: Check engine modules
+          docker run --rm \
+            -v "$PWD/input:/input:ro" \
+            --entrypoint /bin/bash \
+            revng/revng -c '
+              set -o pipefail
+
+              /revng/revng quick artifact \
+                emit-c-as-single-file \
+                /input/libengine.so \
+                | /revng/revng ptml
+            ' > work/engine.c \
+              2> report/recompilation.log
+
+          test -s work/engine.c
+
+          wc -l work/engine.c \
+            | tee report/generated-code.txt
+
+      - name: Compile native ARM64 object
         run: |
-          cd engine/lib/armeabi-v7a
+          set -o pipefail
 
-          for LIB in \
-            libengine.so \
-            libclient.so \
-            libserver.so \
-            libSDL2.so \
-            liblauncher.so \
-            libandroidwrapper.so; do
-            test -f "$LIB"
-            echo "$LIB OK"
-          done | tee ../../../report/modules.txt
+          clang \
+            --target=arm64-apple-ios16.0 \
+            -ffreestanding \
+            -fno-stack-protector \
+            -O1 \
+            -c work/engine.c \
+            -o output/engine-arm64.o \
+            2>&1 | tee report/compile.log
 
-      - name: Upload report
+      - name: Verify native architecture
+        run: |
+          test -s output/engine-arm64.o
+
+          file output/engine-arm64.o \
+            | tee report/native-engine.txt
+
+          grep -E 'Mach-O.*arm64' \
+            report/native-engine.txt
+
+          llvm-nm output/engine-arm64.o \
+            > report/native-symbols.txt
+
+      - name: Upload native object
+        uses: actions/upload-artifact@v4
+        with:
+          name: HL2-EP1-NATIVE-ARM64
+          path: output/engine-arm64.o
+          if-no-files-found: error
+
+      - name: Collect diagnostics
+        if: always()
+        run: |
+          mkdir -p report
+
+          grep -inE 'error|failed|unsupported' \
+            report/*.log \
+            > report/errors.txt || true
+
+      - name: Upload V02 report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: HL2-EP1-SHIELD-V01-REPORT
+          name: HL2-EP1-SHIELD-V02-REPORT
           path: report/
