@@ -1,13 +1,11 @@
 
-name: TF2 iOS V0.4 ENGINE FIX
+name: TF2 iOS V0.4.1 AUTO ENGINE FIX
 
 on:
   workflow_dispatch:
-    inputs:
-      engine_repo:
-        description: Authorized engine repository URL
-        required: true
-        type: string
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -16,6 +14,7 @@ jobs:
 
     env:
       IOS_VERSION: "16.0"
+      ENGINE_REPO: ${{ vars.ENGINE_REPO }}
 
     steps:
       - uses: actions/checkout@v4
@@ -23,15 +22,17 @@ jobs:
       - name: Prepare report
         run: mkdir -p report
 
-      - name: Download engine
-        env:
-          ENGINE_REPO: ${{ inputs.engine_repo }}
+      - name: Download official TF2 SDK
         run: |
-          git clone --recursive "$ENGINE_REPO" engine
+          git clone --depth 1 \
+            https://github.com/ValveSoftware/source-sdk-2013.git \
+            sdk
 
-      - name: Check iOS SDK
+          git -C sdk rev-parse HEAD \
+            > report/sdk-version.txt
+
+      - name: Check ARM64 iOS compiler
         run: |
-          xcodebuild -version
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           echo "SDKROOT=$SDK" >> "$GITHUB_ENV"
 
@@ -43,10 +44,26 @@ jobs:
             test.c -o ios_test
 
           file ios_test | tee report/architecture.log
+
           xcrun vtool -show-build ios_test \
             >> report/architecture.log
 
-      - name: Build iOS dependencies
+      - name: Prepare engine
+        run: |
+          if [ -n "$ENGINE_REPO" ]; then
+            git clone --recursive "$ENGINE_REPO" engine
+          fi
+
+          if [ -f engine/waf ]; then
+            echo "ENGINE_READY=true" >> "$GITHUB_ENV"
+          else
+            echo "ENGINE_READY=false" >> "$GITHUB_ENV"
+            echo "Full engine source unavailable" \
+              > report/engine-status.txt
+          fi
+
+      - name: Build iOS libraries
+        if: env.ENGINE_READY == 'true'
         run: |
           set -o pipefail
 
@@ -63,10 +80,12 @@ jobs:
             zlib:arm64-ios \
             2>&1 | tee report/dependencies.log
 
-      - name: Prepare ARM64 libraries
-        run: |
-          DEPS="$PWD/vcpkg/installed/arm64-ios"
+          echo "DEPS=$PWD/vcpkg/installed/arm64-ios" \
+            >> "$GITHUB_ENV"
 
+      - name: Prepare libraries
+        if: env.ENGINE_READY == 'true'
+        run: |
           mkdir -p engine/lib/darwin/aarch64
 
           cp "$DEPS"/lib/*.a \
@@ -75,26 +94,31 @@ jobs:
           cp "$DEPS/lib/libfreetype.a" \
             engine/lib/darwin/aarch64/libfreetype2.a
 
-          echo "DEPS=$DEPS" >> "$GITHUB_ENV"
+          ls -lh engine/lib/darwin/aarch64 \
+            > report/libraries.txt
 
-          find engine/lib/darwin/aarch64 \
-            -type f > report/libraries.txt
-
-      - name: Configure engine
+      - name: Configure ARM64 engine
+        if: env.ENGINE_READY == 'true'
         run: |
           set -o pipefail
           cd engine
 
-          export CFLAGS="-arch arm64 -Wno-error=unused-command-line-argument -I$DEPS/include -I$DEPS/include/freetype2"
+          export CC="$(xcrun --sdk iphoneos -f clang)"
+          export CXX="$(xcrun --sdk iphoneos -f clang++)"
+
+          export CFLAGS="-target arm64-apple-ios16.0 -isysroot $SDKROOT -Wno-error=unused-command-line-argument -I$DEPS/include -I$DEPS/include/freetype2"
+
           export CXXFLAGS="$CFLAGS"
-          export LDFLAGS="-arch arm64 -L$DEPS/lib"
+
+          export LDFLAGS="-target arm64-apple-ios16.0 -isysroot $SDKROOT -L$DEPS/lib"
 
           python3 waf configure \
             --ios \
             --togles \
             2>&1 | tee ../report/configure.log
 
-      - name: Compile engine
+      - name: Build engine
+        if: env.ENGINE_READY == 'true'
         run: |
           set -o pipefail
           cd engine
@@ -114,16 +138,15 @@ jobs:
 
           if [ -d engine/build ]; then
             find engine/build -type f \
-              \( -name "*.dylib" -o -name "*.a" \) \
-              > report/binaries.txt
+              > report/build-files.txt
           fi
 
           grep -inE 'error:|failed|not found' \
             report/*.log > report/errors.txt || true
 
-      - name: Upload V0.4 report
+      - name: Upload report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: TF2-V04-REPORT
+          name: TF2-V041-REPORT
           path: report/
