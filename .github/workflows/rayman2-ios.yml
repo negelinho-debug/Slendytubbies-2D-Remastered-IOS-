@@ -35,7 +35,7 @@ jobs:
         run: |
           mkdir -p engine/roms
 
-          gh release download v0.1 \
+          gh release download v0.1.1 \
             --repo "$GITHUB_REPOSITORY" \
             --pattern "rayman2.us.z64" \
             --dir engine/roms
