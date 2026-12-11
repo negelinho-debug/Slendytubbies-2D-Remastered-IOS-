@@ -1,5 +1,5 @@
 
-name: Carcer Recomp V0.1 ARM64
+name: Carcer Recomp V0.2 ELF RECOMP
 
 on:
   workflow_dispatch:
@@ -8,9 +8,9 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    runs-on: macos-15
-    timeout-minutes: 25
+  recomp:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
 
     steps:
       - uses: actions/checkout@v4
@@ -18,130 +18,266 @@ jobs:
       - name: Prepare
         run: |
           mkdir -p src report
-          mkdir -p output/Payload/Carcer.app
+          sudo apt-get update
+          sudo apt-get install -y clang lld
 
-      - name: Create MIPS test code
+      - name: Create MIPS ELF program
         run: |
-          cat > src/test.hex <<'EOF'
-          24080013
-          24090017
-          01091021
-          03e00008
-          00000000
+          cat > src/demo.s <<'EOF'
+          .set noreorder
+          .set nomacro
+          .text
+          .globl _start
+          .ent _start
+          _start:
+            addiu $8,$0,0
+            addiu $9,$0,0
+          loop:
+            beq $8,$4,done
+            nop
+            addiu $8,$8,1
+            addu $9,$9,$8
+            bne $8,$4,loop
+            nop
+          done:
+            sw $9,0($5)
+            lw $2,0($5)
+            jr $31
+            nop
+          .end _start
           EOF
 
-      - name: Create static translator
+          clang -target mipsel-none-elf \
+            -march=mips3 -mabi=32 \
+            -mno-abicalls -fno-pic \
+            -c src/demo.s -o src/demo.o
+
+          ld.lld -m elf32ltsmip \
+            -Ttext 0x100000 \
+            -e _start \
+            src/demo.o -o src/demo.elf
+
+          readelf -h -S src/demo.elf \
+            > report/elf.txt
+
+      - name: Static ELF recompilation
         run: |
           cat > src/recomp.py <<'PY'
+          import struct
           from pathlib import Path
 
-          words = [
-              int(x, 16)
-              for x in Path("src/test.hex")
-              .read_text().splitlines()
+          b = Path("src/demo.elf").read_bytes()
+
+          assert b[:6] == b"\x7fELF\x01\x01"
+
+          h = struct.unpack_from(
+              "<16sHHIIIIIHHHHHH", b
+          )
+
+          assert h[1] == 2 and h[2] == 8
+
+          entry = h[4]
+          sections = [
+              struct.unpack_from(
+                  "<10I", b, h[6]+i*h[11]
+              )
+              for i in range(h[12])
           ]
 
-          code = [
+          names = sections[h[13]]
+          names = b[
+              names[4]:names[4]+names[5]
+          ]
+
+          section = next(
+              s for s in sections
+              if names[s[0]:].split(
+                  b"\0",1
+              )[0] == b".text"
+          )
+
+          base = section[3]
+          raw = b[
+              section[4]:
+              section[4]+section[5]
+          ]
+
+          words = list(struct.unpack(
+              "<" + "I"*(len(raw)//4), raw
+          ))
+
+          addresses = {
+              base+i*4
+              for i in range(len(words))
+          }
+
+          assert entry in addresses
+
+          out = [
               "#include <stdint.h>",
-              "uint32_t recomp_run(void) {",
-              "uint32_t r[32] = {0};"
+              "int recomp_run(uint32_t n,"
+              " uint32_t *result) {",
+              "if(n>1000 || !result) return 0;",
+              "uint32_t r[32]={0};",
+              "uint32_t mem[64]={0},a;",
+              "r[4]=n;",
+              f"goto L{entry:x};"
           ]
 
-          returned = False
+          for i,w in enumerate(words):
+              pc = base+i*4
+              op = w >> 26
+              rs = (w >> 21)&31
+              rt = (w >> 16)&31
+              rd = (w >> 11)&31
+              fn = w&63
+              imm = w&65535
 
-          for i, w in enumerate(words):
-              op = (w >> 26) & 63
-              rs = (w >> 21) & 31
-              rt = (w >> 16) & 31
-              rd = (w >> 11) & 31
-              fn = w & 63
-              imm = w & 65535
+              if imm >= 32768:
+                  imm -= 65536
+
+              out.append(f"L{pc:x}: ;")
 
               if w == 0:
                   continue
 
-              if op == 9:
-                  if imm >= 32768:
-                      imm -= 65536
-                  if rt:
-                      code.append(
-                          f"r[{rt}] = r[{rs}] + "
-                          f"(uint32_t)({imm});"
-                      )
+              if w == 0x03e00008:
+                  assert words[i+1] == 0
+                  out.append(
+                      "*result=r[2]; return 1;"
+                  )
 
-              elif op == 13:
+              elif op == 9:
                   if rt:
-                      code.append(
-                          f"r[{rt}] = r[{rs}] | {imm}u;"
+                      out.append(
+                          f"r[{rt}]=r[{rs}]+"
+                          f"(uint32_t)({imm});"
                       )
 
               elif op == 0 and fn == 33:
                   if rd:
-                      code.append(
-                          f"r[{rd}] = r[{rs}] + r[{rt}];"
+                      out.append(
+                          f"r[{rd}]=r[{rs}]+r[{rt}];"
                       )
 
-              elif w == 0x03e00008:
-                  if words[i+1:] != [0]:
-                      raise RuntimeError(
-                          "Unsupported delay slot"
+              elif op in (4,5):
+                  assert words[i+1] == 0
+                  target = pc+4+imm*4
+                  assert target in addresses
+                  assert pc+8 in addresses
+
+                  cmp = "==" if op==4 else "!="
+
+                  out.append(
+                      f"if(r[{rs}]{cmp}r[{rt}]) "
+                      f"goto L{target:x};"
+                  )
+                  out.append(f"goto L{pc+8:x};")
+
+              elif op in (35,43):
+                  out.append(
+                      f"a=r[{rs}]+"
+                      f"(uint32_t)({imm});"
+                  )
+                  out.append(
+                      "if((a&3)||a>=256) return 0;"
+                  )
+
+                  if op == 43:
+                      out.append(
+                          f"mem[a/4]=r[{rt}];"
                       )
-                  code.append("return r[2];")
-                  returned = True
-                  break
+                  elif rt:
+                      out.append(
+                          f"r[{rt}]=mem[a/4];"
+                      )
 
               else:
                   raise RuntimeError(
-                      f"Unsupported opcode: {w:08x}"
+                      f"Unsupported {w:08x}"
                   )
 
-          if not returned:
-              raise RuntimeError("Missing return")
-
-          code.append("}")
+          out += ["return 0;", "}"]
 
           Path("src/generated.c").write_text(
-              "\n".join(code)
+              "\n".join(out)
           )
 
-          print("Static translation complete")
+          print("ELF translation complete")
           PY
 
           python3 src/recomp.py
-          cp src/generated.c report/
 
-      - name: Test translated code
+      - name: Verify translated program
         run: |
           cat > src/test.c <<'EOF'
           #include <stdint.h>
           #include <stdio.h>
 
-          extern uint32_t recomp_run(void);
+          extern int recomp_run(
+              uint32_t, uint32_t *
+          );
 
           int main(void) {
-              uint32_t result = recomp_run();
-              printf("Result: %u\n", result);
-              return result == 42 ? 0 : 1;
+              for(uint32_t n=0;n<=100;n++) {
+                  uint32_t result=0;
+                  if(!recomp_run(n,&result))
+                      return 1;
+                  if(result!=n*(n+1)/2)
+                      return 2;
+              }
+              puts("101 TESTS PASSED");
+              return 0;
           }
           EOF
 
           clang src/generated.c src/test.c \
-            -o src/recomp-test
+            -O2 -o src/test
 
           set -o pipefail
-          ./src/recomp-test | tee report/test.txt
+          ./src/test | tee report/tests.txt
 
-      - name: Create iOS application
+      - name: Upload recompiled source
+        uses: actions/upload-artifact@v4
+        with:
+          name: carcer-generated
+          path: src/generated.c
+
+      - name: Upload ELF report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CARCER-V02-ELF-REPORT
+          path: report/
+
+  ios:
+    needs: recomp
+    runs-on: macos-15
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: carcer-generated
+          path: src
+
+      - name: Prepare iOS app
         run: |
+          mkdir -p output/Payload/Carcer.app
+          mkdir -p report
+
           cat > src/main.m <<'EOF'
           #import <UIKit/UIKit.h>
           #include <stdint.h>
 
-          extern uint32_t recomp_run(void);
+          extern int recomp_run(
+              uint32_t, uint32_t *
+          );
 
           @interface AppDelegate :
               UIResponder <UIApplicationDelegate>
-          @property(nonatomic, strong) UIWindow *window;
+          @property(nonatomic,strong)
+              UIWindow *window;
           @end
 
           @implementation AppDelegate
@@ -151,7 +287,8 @@ jobs:
                 (NSDictionary *)options {
 
               self.window = [[UIWindow alloc]
-                  initWithFrame:UIScreen.mainScreen.bounds];
+                  initWithFrame:
+                  UIScreen.mainScreen.bounds];
 
               UIViewController *vc =
                   [UIViewController new];
@@ -159,32 +296,38 @@ jobs:
               vc.view.backgroundColor =
                   UIColor.blackColor;
 
-              UILabel *label = [UILabel new];
+              int passed=0;
 
+              for(uint32_t n=0;n<=100;n++) {
+                  uint32_t result=0;
+                  if(recomp_run(n,&result)
+                      && result==n*(n+1)/2)
+                      passed++;
+              }
+
+              UILabel *label = [UILabel new];
               label.frame = vc.view.bounds;
+
               label.autoresizingMask =
                   UIViewAutoresizingFlexibleWidth |
                   UIViewAutoresizingFlexibleHeight;
 
-              label.textAlignment =
+              label.numberOfLines=0;
+              label.textAlignment=
                   NSTextAlignmentCenter;
+              label.textColor=UIColor.whiteColor;
 
-              label.numberOfLines = 0;
-              label.textColor = UIColor.whiteColor;
-
-              uint32_t result = recomp_run();
-
-              label.text = [NSString stringWithFormat:
+              label.text=[NSString stringWithFormat:
                   @"CARCER RECOMP\n\n"
-                   "V0.1 ARM64\n\n"
-                   "MIPS TEST: %@\n"
-                   "RESULT: %u",
-                  result == 42 ? @"PASS" : @"FAIL",
-                  result];
+                   "V0.2 ELF ARM64\n\n"
+                   "TESTS: %d / 101\n"
+                   "LOOPS + MEMORY\n"
+                   "NO JIT",
+                   passed];
 
               [vc.view addSubview:label];
 
-              self.window.rootViewController = vc;
+              self.window.rootViewController=vc;
               [self.window makeKeyAndVisible];
 
               return YES;
@@ -192,10 +335,10 @@ jobs:
 
           @end
 
-          int main(int argc, char *argv[]) {
+          int main(int argc,char *argv[]) {
               @autoreleasepool {
                   return UIApplicationMain(
-                      argc, argv, nil,
+                      argc,argv,nil,
                       NSStringFromClass(
                           [AppDelegate class]
                       )
@@ -204,7 +347,7 @@ jobs:
           }
           EOF
 
-      - name: Compile iOS ARM64
+      - name: Compile ARM64
         run: |
           set -o pipefail
 
@@ -213,38 +356,37 @@ jobs:
           xcrun --sdk iphoneos clang \
             -target arm64-apple-ios16.0 \
             -isysroot "$SDK" \
-            -fobjc-arc \
-            -O2 \
-            src/main.m \
-            src/generated.c \
+            -O2 -c src/generated.c \
+            -o src/generated.o
+
+          xcrun --sdk iphoneos clang \
+            -target arm64-apple-ios16.0 \
+            -isysroot "$SDK" \
+            -fobjc-arc -O2 \
+            src/main.m src/generated.o \
             -framework UIKit \
             -framework Foundation \
             -o output/Payload/Carcer.app/Carcer \
             2>&1 | tee report/build.log
-
-          file output/Payload/Carcer.app/Carcer \
-            | tee report/architecture.txt
 
       - name: Create Info.plist
         run: |
           python3 <<'PY'
           import plistlib
 
-          info = {
-              "CFBundleName": "Carcer Recomp",
-              "CFBundleDisplayName": "Carcer Recomp",
-              "CFBundleIdentifier": "org.carcer.recomp",
-              "CFBundleExecutable": "Carcer",
-              "CFBundlePackageType": "APPL",
-              "CFBundleVersion": "1",
-              "CFBundleShortVersionString": "0.1",
-              "MinimumOSVersion": "16.0",
-              "CFBundleSupportedPlatforms": [
-                  "iPhoneOS"
-              ],
-              "UIDeviceFamily": [1, 2],
-              "UILaunchScreen": {},
-              "UISupportedInterfaceOrientations": [
+          info={
+              "CFBundleName":"Carcer Recomp",
+              "CFBundleDisplayName":"Carcer Recomp",
+              "CFBundleIdentifier":"org.carcer.recomp",
+              "CFBundleExecutable":"Carcer",
+              "CFBundlePackageType":"APPL",
+              "CFBundleVersion":"2",
+              "CFBundleShortVersionString":"0.2",
+              "MinimumOSVersion":"16.0",
+              "CFBundleSupportedPlatforms":["iPhoneOS"],
+              "UIDeviceFamily":[1,2],
+              "UILaunchScreen":{},
+              "UISupportedInterfaceOrientations":[
                   "UIInterfaceOrientationLandscapeLeft",
                   "UIInterfaceOrientationLandscapeRight"
               ]
@@ -254,19 +396,18 @@ jobs:
               "output/Payload/Carcer.app/Info.plist",
               "wb"
           ) as f:
-              plistlib.dump(info, f)
+              plistlib.dump(info,f)
           PY
 
       - name: Package IPA
         run: |
           cd output
-          zip -qr Carcer-Recomp-V01.ipa Payload
-          ls -lh Carcer-Recomp-V01.ipa
+          zip -qr Carcer-Recomp-V02.ipa Payload
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Carcer-Recomp-V01
+          name: Carcer-Recomp-V02
           path: output/*.ipa
           if-no-files-found: error
 
@@ -274,5 +415,5 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: CARCER-V01-REPORT
+          name: CARCER-V02-IOS-REPORT
           path: report/
