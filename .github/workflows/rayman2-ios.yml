@@ -1,0 +1,168 @@
+
+name: Rayman 2 Recomp iOS V0.1
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare
+        run: |
+          mkdir -p report output
+
+      - name: Download recomp source
+        run: |
+          git clone --recursive \
+            --branch v0.1.22 \
+            https://github.com/n64hub/rayman-2-recomp.git \
+            engine
+
+          git -C engine rev-parse HEAD \
+            > report/version.txt
+
+      - name: Download game from Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p engine/roms
+
+          gh release download v0.1 \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "rayman2.us.z64" \
+            --dir engine/roms
+
+      - name: Verify ROM
+        run: |
+          python3 <<'PY'
+          import hashlib
+          from pathlib import Path
+
+          p = Path("engine/roms/rayman2.us.z64")
+          data = p.read_bytes()
+
+          assert len(data) == 33554432
+          assert data[:4] == bytes.fromhex("80371240")
+
+          expected = "50558356b059ad3fbaf5fe95380512b9dceaaf52"
+          assert hashlib.sha1(data).hexdigest() == expected
+
+          print("Rayman 2 USA ROM verified")
+          PY
+
+      - name: Install build tools
+        run: |
+          brew install cmake ninja llvm
+
+      - name: Recompile original game
+        run: |
+          set -o pipefail
+          cd engine
+
+          LLVM="$(brew --prefix llvm)/bin"
+
+          bash tools/recompile.sh \
+            -DCMAKE_C_COMPILER="$LLVM/clang" \
+            -DCMAKE_CXX_COMPILER="$LLVM/clang++" \
+            2>&1 | tee ../report/recomp.log
+
+          test -d RecompiledFuncs
+
+      - name: Compile game code for iOS
+        run: |
+          set -o pipefail
+          cd engine
+
+          mkdir -p ios-objects
+
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+
+          COMMON=(
+            -target arm64-apple-ios16.0
+            -isysroot "$SDK"
+            -O2
+            -fno-strict-aliasing
+            -Iinclude
+            -Ilib/N64ModernRuntime/librecomp/include
+            -Ilib/N64ModernRuntime/ultramodern/include
+            -Ilib/N64ModernRuntime/N64Recomp/include
+            -Ilib/N64ModernRuntime/thirdparty
+            -Ilib/N64ModernRuntime/thirdparty/sse2neon
+          )
+
+          (
+            set -e
+            count=0
+
+            while IFS= read -r -d '' SRC; do
+              count=$((count+1))
+
+              echo "Compiling $SRC"
+
+              if [[ "$SRC" == *.cpp ]]; then
+                xcrun --sdk iphoneos clang++ \
+                  "${COMMON[@]}" \
+                  -std=c++20 \
+                  -c "$SRC" \
+                  -o "ios-objects/$count.o"
+              else
+                xcrun --sdk iphoneos clang \
+                  "${COMMON[@]}" \
+                  -std=gnu17 \
+                  -Wno-implicit-function-declaration \
+                  -c "$SRC" \
+                  -o "ios-objects/$count.o"
+              fi
+            done < <(
+              find RecompiledFuncs -type f \
+                \( -name "*.c" -o -name "*.cpp" \) \
+                -print0
+            )
+
+            test "$count" -gt 0
+
+            echo "Compiled files: $count"
+          ) 2>&1 | tee ../report/ios-build.log
+
+      - name: Create native game library
+        run: |
+          xcrun libtool -static \
+            -o output/libRayman2.a \
+            engine/ios-objects/*.o
+
+          xcrun lipo -info output/libRayman2.a \
+            | tee report/architecture.txt
+
+          ls -lh output/libRayman2.a
+
+      - name: Upload native library
+        uses: actions/upload-artifact@v4
+        with:
+          name: RAYMAN2-IOS-ARM64
+          path: output/libRayman2.a
+          if-no-files-found: error
+
+      - name: Collect diagnostics
+        if: always()
+        run: |
+          if [ -f engine/recomp.log ]; then
+            cp engine/recomp.log report/full-recomp.log
+          fi
+
+          grep -inE 'error:|failed' report/*.log \
+            > report/errors.txt || true
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: RAYMAN2-V01-REPORT
+          path: report/
