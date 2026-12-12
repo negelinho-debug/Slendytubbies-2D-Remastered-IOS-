@@ -1,0 +1,105 @@
+name: WCA V0.1 - MODEL DOWNLOADER
+
+on:
+  workflow_dispatch:
+    inputs:
+      download:
+        description: "Download models after checking permissions"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  models:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Prepare models
+        env:
+          SKETCHFAB_TOKEN: ${{ secrets.SKETCHFAB_TOKEN }}
+          DOWNLOAD: ${{ inputs.download }}
+        run: |
+          mkdir -p WCA-MODELS
+
+          python3 <<'PY'
+          import os
+          import json
+          import urllib.request
+          import zipfile
+          from pathlib import Path
+
+          models = {
+              "Action_Tubby":
+                  "ba6b0c8d7dbb48b68745862b40ceb2b6",
+              "Survival_Pack":
+                  "e6a323aa6fbc4d2cb0e70f2298af0e97",
+              "Fortress":
+                  "c410bc0115404e4e9bb466b961b369eb",
+              "Animations":
+                  "0587181d60b94540a34ad2d3db708e25"
+          }
+
+          root = Path("WCA-MODELS")
+          report = []
+          token = os.environ.get("SKETCHFAB_TOKEN")
+          download = os.environ.get("DOWNLOAD") == "true"
+
+          for name, uid in models.items():
+              print("Checking:", name)
+              entry = {"name": name, "uid": uid}
+
+              try:
+                  api = f"https://api.sketchfab.com/v3/models/{uid}"
+
+                  with urllib.request.urlopen(api, timeout=60) as r:
+                      info = json.load(r)
+
+                  entry["title"] = info.get("name")
+                  entry["license"] = info.get("license")
+                  entry["author"] = info.get("user", {}).get("username")
+                  entry["downloadable"] = info.get("isDownloadable")
+
+                  if download and token and entry["downloadable"]:
+                      req = urllib.request.Request(
+                          api + "/download",
+                          headers={"Authorization": "Bearer " + token}
+                      )
+
+                      with urllib.request.urlopen(req, timeout=60) as r:
+                          data = json.load(r)
+
+                      url = data["gltf"]["url"]
+                      archive = root / (name + ".zip")
+                      urllib.request.urlretrieve(url, archive)
+
+                      with zipfile.ZipFile(archive) as z:
+                          entry["files"] = z.namelist()
+                          entry["valid_zip"] = z.testzip() is None
+
+                      entry["size"] = archive.stat().st_size
+                      entry["status"] = "DOWNLOADED"
+                  else:
+                      entry["status"] = "CHECKED"
+
+              except Exception as e:
+                  entry["status"] = "ERROR"
+                  entry["error"] = type(e).__name__
+                  print(name, type(e).__name__)
+
+              report.append(entry)
+
+          (root / "REPORT.json").write_text(
+              json.dumps(report, indent=2),
+              encoding="utf-8"
+          )
+
+          print("MODEL CHECK COMPLETE")
+          PY
+
+      - name: Upload models and report
+        uses: actions/upload-artifact@v4
+        with:
+          name: WCA-CHAPTER-1-MODELS
+          path: WCA-MODELS/
+          retention-days: 7
