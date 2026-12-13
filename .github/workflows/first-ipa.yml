@@ -1,0 +1,343 @@
+name: WCA V0.3 - FIRST IPA DEMO
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unity:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download models
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p downloads
+          gh release download models-v1 \
+            --repo "$GITHUB_REPOSITORY" \
+            --dir downloads \
+            --pattern "*.zip"
+
+      - name: Create Unity project
+        run: |
+          mkdir -p Assets/Models
+          mkdir -p Assets/Editor
+          mkdir -p Assets/Scripts
+          mkdir -p ProjectSettings
+          mkdir -p Packages
+
+          echo "m_EditorVersion: 2022.3.62f1" \
+            > ProjectSettings/ProjectVersion.txt
+
+          cat > Packages/manifest.json <<'EOF'
+          {
+            "dependencies": {
+              "com.unity.cloud.gltfast": "6.0.1",
+              "com.unity.modules.animation": "1.0.0",
+              "com.unity.modules.physics": "1.0.0",
+              "com.unity.modules.imgui": "1.0.0",
+              "com.unity.modules.inputlegacy": "1.0.0",
+              "com.unity.modules.imageconversion": "1.0.0",
+              "com.unity.modules.unitywebrequest": "1.0.0",
+              "com.unity.modules.unitywebrequesttexture": "1.0.0",
+              "com.unity.modules.jsonserialize": "1.0.0"
+            }
+          }
+          EOF
+
+          python3 <<'PY'
+          import zipfile
+          from pathlib import Path
+
+          for archive in Path("downloads").glob("*.zip"):
+              target = Path("Assets/Models") / archive.stem
+              target.mkdir(parents=True, exist_ok=True)
+              with zipfile.ZipFile(archive) as z:
+                  for item in z.infolist():
+                      dest = (target / item.filename).resolve()
+                      if not dest.is_relative_to(target.resolve()):
+                          raise RuntimeError("Unsafe archive path")
+                  z.extractall(target)
+              print("Imported:", archive.name)
+          PY
+
+      - name: Create mobile controls
+        run: |
+          cat > Assets/Scripts/WCAPlayer.cs <<'EOF'
+          using UnityEngine;
+
+          public class WCAPlayer : MonoBehaviour
+          {
+              bool started;
+              float yaw, pitch;
+              int moveFinger = -1;
+              Vector2 origin;
+              Vector2 movement;
+
+              void Start()
+              {
+                  Application.targetFrameRate = 60;
+              }
+
+              void Update()
+              {
+                  if (!started) return;
+
+                  foreach (Touch t in Input.touches)
+                  {
+                      if (t.phase == TouchPhase.Began &&
+                          t.position.x < Screen.width * 0.45f &&
+                          moveFinger == -1)
+                      {
+                          moveFinger = t.fingerId;
+                          origin = t.position;
+                      }
+
+                      if (t.fingerId == moveFinger)
+                      {
+                          movement = Vector2.ClampMagnitude(
+                              (t.position - origin) / 80f, 1f);
+
+                          if (t.phase == TouchPhase.Ended ||
+                              t.phase == TouchPhase.Canceled)
+                          {
+                              moveFinger = -1;
+                              movement = Vector2.zero;
+                          }
+                      }
+                      else if (t.phase == TouchPhase.Moved &&
+                               t.position.x > Screen.width * 0.45f)
+                      {
+                          yaw += t.deltaPosition.x * 0.15f;
+                          pitch -= t.deltaPosition.y * 0.15f;
+                      }
+                  }
+
+                  pitch = Mathf.Clamp(pitch, -80f, 80f);
+
+                  transform.rotation =
+                      Quaternion.Euler(pitch, yaw, 0);
+
+                  Vector3 direction =
+                      Quaternion.Euler(0, yaw, 0) *
+                      new Vector3(movement.x, 0, movement.y);
+
+                  transform.position +=
+                      direction * 4f * Time.deltaTime;
+              }
+
+              void OnGUI()
+              {
+                  GUI.matrix = Matrix4x4.Scale(
+                      new Vector3(Screen.width / 844f,
+                                  Screen.height / 390f, 1));
+
+                  GUI.skin.label.fontSize = 22;
+                  GUI.skin.button.fontSize = 18;
+
+                  if (!started)
+                  {
+                      GUI.Box(new Rect(0, 0, 844, 390), "");
+                      GUI.Label(new Rect(30, 30, 700, 40),
+                          "SLENDYTUBBIES III: WHAT COMES AFTER");
+
+                      if (GUI.Button(new Rect(35, 100, 280, 55),
+                          "CHAPTER 1 - FORTRESS"))
+                          started = true;
+
+                      GUI.Label(new Rect(35, 340, 600, 35),
+                          "V0.3 - Technical Demo");
+                  }
+                  else
+                  {
+                      GUI.Box(new Rect(35, 245, 110, 110), "MOVE");
+                      if (GUI.Button(new Rect(710, 20, 100, 40),
+                          "PAUSE"))
+                      {
+                          started = false;
+                          movement = Vector2.zero;
+                          moveFinger = -1;
+                      }
+                  }
+              }
+          }
+          EOF
+
+      - name: Create scene and build script
+        run: |
+          cat > Assets/Editor/WCABuild.cs <<'EOF'
+          using UnityEngine;
+          using UnityEditor;
+          using UnityEditor.SceneManagement;
+          using UnityEditor.Build.Reporting;
+          using System;
+          using System.IO;
+          using System.Linq;
+
+          public class WCABuild
+          {
+              static GameObject ImportModel(
+                  string folder, float size, Vector3 position)
+              {
+                  string path = AssetDatabase.GetAllAssetPaths()
+                      .FirstOrDefault(p =>
+                          p.StartsWith("Assets/Models/" + folder + "/")
+                          && new[]{".fbx", ".gltf", ".glb", ".obj"}
+                          .Contains(Path.GetExtension(p).ToLower()));
+
+                  if (path == null)
+                      throw new Exception("Missing model: " + folder);
+
+                  GameObject asset =
+                      AssetDatabase.LoadAssetAtPath<GameObject>(path);
+
+                  if (asset == null)
+                      throw new Exception("Import failed: " + path);
+
+                  GameObject model =
+                      UnityEngine.Object.Instantiate(asset);
+
+                  var renderers =
+                      model.GetComponentsInChildren<Renderer>();
+
+                  if (renderers.Length == 0)
+                      throw new Exception("No meshes: " + path);
+
+                  Bounds b = renderers[0].bounds;
+                  foreach (var r in renderers)
+                      b.Encapsulate(r.bounds);
+
+                  float scale = size / Mathf.Max(
+                      0.001f, b.size.x, b.size.y, b.size.z);
+
+                  model.transform.localScale *= scale;
+
+                  b = renderers[0].bounds;
+                  foreach (var r in renderers)
+                      b.Encapsulate(r.bounds);
+
+                  model.transform.position += position -
+                      new Vector3(b.center.x, b.min.y, b.center.z);
+
+                  return model;
+              }
+
+              public static void Build()
+              {
+                  AssetDatabase.Refresh();
+
+                  var scene = EditorSceneManager.NewScene(
+                      NewSceneSetup.EmptyScene);
+
+                  var ground = GameObject.CreatePrimitive(
+                      PrimitiveType.Plane);
+                  ground.transform.localScale =
+                      new Vector3(15, 1, 15);
+                  ground.transform.position =
+                      new Vector3(0, -0.05f, 0);
+
+                  ImportModel("fortress", 45f, Vector3.zero);
+                  ImportModel("tubby", 1.8f,
+                      new Vector3(2, 0, -27));
+
+                  var sun = new GameObject("Light")
+                      .AddComponent<Light>();
+                  sun.type = LightType.Directional;
+                  sun.intensity = 1f;
+                  sun.transform.rotation =
+                      Quaternion.Euler(50, -30, 0);
+
+                  var camera = new GameObject("Player");
+                  camera.AddComponent<Camera>();
+                  camera.AddComponent<WCAPlayer>();
+                  camera.transform.position =
+                      new Vector3(0, 1.7f, -32);
+
+                  Directory.CreateDirectory("Assets/Scenes");
+                  string scenePath = "Assets/Scenes/Fortress.unity";
+                  EditorSceneManager.SaveScene(scene, scenePath);
+
+                  PlayerSettings.productName = "What Comes After";
+                  PlayerSettings.companyName = "WCA Fan Project";
+                  PlayerSettings.bundleVersion = "0.3";
+                  PlayerSettings.defaultInterfaceOrientation =
+                      UIOrientation.LandscapeLeft;
+
+                  PlayerSettings.SetApplicationIdentifier(
+                      BuildTargetGroup.iOS, "com.wca.fangame");
+
+                  PlayerSettings.iOS.targetOSVersionString = "16.0";
+
+                  Directory.CreateDirectory("build/iOS");
+
+                  var report = BuildPipeline.BuildPlayer(
+                      new[]{scenePath},
+                      "build/iOS/WCA",
+                      BuildTarget.iOS,
+                      BuildOptions.None);
+
+                  if (report.summary.result != BuildResult.Succeeded)
+                      throw new Exception("Unity build failed");
+              }
+          }
+          EOF
+
+      - name: Unity iOS build and license return
+        uses: game-ci/unity-builder@v4
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+        with:
+          unityVersion: 2022.3.62f1
+          targetPlatform: iOS
+          buildMethod: WCABuild.Build
+          allowDirtyBuild: true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WCA-XCODE
+          path: build/iOS/WCA
+          if-no-files-found: error
+
+  ipa:
+    needs: unity
+    runs-on: macos-15
+
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: WCA-XCODE
+          path: Xcode
+
+      - name: Build iPhone application
+        run: |
+          xcodebuild \
+            -project Xcode/Unity-iPhone.xcodeproj \
+            -scheme Unity-iPhone \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/WCA" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          APP=$(find "$RUNNER_TEMP/WCA/Build/Products/Release-iphoneos" \
+            -maxdepth 1 -name "*.app" -print -quit)
+          test -n "$APP"
+          cp -R "$APP" Payload/
+          zip -qry WCA-V0.3-DEMO.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WCA-V0.3-FIRST-IPA
+          path: WCA-V0.3-DEMO.ipa
