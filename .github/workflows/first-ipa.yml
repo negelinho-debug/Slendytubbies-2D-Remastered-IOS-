@@ -1,4 +1,4 @@
-name: WCA V0.3 - FIRST IPA DEMO
+name: WCA V0.3.1 - RETURN LICENSE FIX
 
 on:
   workflow_dispatch:
@@ -7,8 +7,9 @@ permissions:
   contents: read
 
 jobs:
-  unity:
-    runs-on: ubuntu-latest
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 90
 
     steps:
       - uses: actions/checkout@v4
@@ -31,7 +32,7 @@ jobs:
           mkdir -p ProjectSettings
           mkdir -p Packages
 
-          echo "m_EditorVersion: 2022.3.62f1" \
+          echo "m_EditorVersion: 2022.3.62f3" \
             > ProjectSettings/ProjectVersion.txt
 
           cat > Packages/manifest.json <<'EOF'
@@ -54,15 +55,26 @@ jobs:
           import zipfile
           from pathlib import Path
 
+          allowed = {
+              ".fbx", ".gltf", ".glb", ".obj",
+              ".mtl", ".bin", ".png", ".jpg",
+              ".jpeg", ".tga", ".bmp", ".txt"
+          }
+
           for archive in Path("downloads").glob("*.zip"):
               target = Path("Assets/Models") / archive.stem
               target.mkdir(parents=True, exist_ok=True)
+
               with zipfile.ZipFile(archive) as z:
                   for item in z.infolist():
                       dest = (target / item.filename).resolve()
+
                       if not dest.is_relative_to(target.resolve()):
                           raise RuntimeError("Unsafe archive path")
-                  z.extractall(target)
+
+                      if dest.suffix.lower() in allowed:
+                          z.extract(item, target)
+
               print("Imported:", archive.name)
           PY
 
@@ -74,7 +86,8 @@ jobs:
           public class WCAPlayer : MonoBehaviour
           {
               bool started;
-              float yaw, pitch;
+              float yaw;
+              float pitch;
               int moveFinger = -1;
               Vector2 origin;
               Vector2 movement;
@@ -82,6 +95,7 @@ jobs:
               void Start()
               {
                   Application.targetFrameRate = 60;
+                  Screen.sleepTimeout = SleepTimeout.NeverSleep;
               }
 
               void Update()
@@ -143,20 +157,30 @@ jobs:
                   if (!started)
                   {
                       GUI.Box(new Rect(0, 0, 844, 390), "");
-                      GUI.Label(new Rect(30, 30, 700, 40),
+
+                      GUI.Label(
+                          new Rect(30, 30, 780, 40),
                           "SLENDYTUBBIES III: WHAT COMES AFTER");
 
-                      if (GUI.Button(new Rect(35, 100, 280, 55),
+                      if (GUI.Button(
+                          new Rect(35, 100, 280, 55),
                           "CHAPTER 1 - FORTRESS"))
+                      {
                           started = true;
+                      }
 
-                      GUI.Label(new Rect(35, 340, 600, 35),
-                          "V0.3 - Technical Demo");
+                      GUI.Label(
+                          new Rect(35, 340, 600, 35),
+                          "V0.3.1 - Technical Demo");
                   }
                   else
                   {
-                      GUI.Box(new Rect(35, 245, 110, 110), "MOVE");
-                      if (GUI.Button(new Rect(710, 20, 100, 40),
+                      GUI.Box(
+                          new Rect(35, 245, 110, 110),
+                          "MOVE");
+
+                      if (GUI.Button(
+                          new Rect(710, 20, 100, 40),
                           "PAUSE"))
                       {
                           started = false;
@@ -182,22 +206,30 @@ jobs:
           public class WCABuild
           {
               static GameObject ImportModel(
-                  string folder, float size, Vector3 position)
+                  string folder,
+                  float size,
+                  Vector3 position)
               {
                   string path = AssetDatabase.GetAllAssetPaths()
                       .FirstOrDefault(p =>
-                          p.StartsWith("Assets/Models/" + folder + "/")
-                          && new[]{".fbx", ".gltf", ".glb", ".obj"}
-                          .Contains(Path.GetExtension(p).ToLower()));
+                          p.StartsWith(
+                              "Assets/Models/" + folder + "/",
+                              StringComparison.OrdinalIgnoreCase)
+                          && new[]{
+                              ".fbx", ".gltf", ".glb", ".obj"
+                          }.Contains(
+                              Path.GetExtension(p).ToLower()));
 
                   if (path == null)
-                      throw new Exception("Missing model: " + folder);
+                      throw new Exception(
+                          "Missing model: " + folder);
 
                   GameObject asset =
                       AssetDatabase.LoadAssetAtPath<GameObject>(path);
 
                   if (asset == null)
-                      throw new Exception("Import failed: " + path);
+                      throw new Exception(
+                          "Import failed: " + path);
 
                   GameObject model =
                       UnityEngine.Object.Instantiate(asset);
@@ -209,20 +241,28 @@ jobs:
                       throw new Exception("No meshes: " + path);
 
                   Bounds b = renderers[0].bounds;
+
                   foreach (var r in renderers)
                       b.Encapsulate(r.bounds);
 
                   float scale = size / Mathf.Max(
-                      0.001f, b.size.x, b.size.y, b.size.z);
+                      0.001f,
+                      b.size.x,
+                      b.size.y,
+                      b.size.z);
 
                   model.transform.localScale *= scale;
 
                   b = renderers[0].bounds;
+
                   foreach (var r in renderers)
                       b.Encapsulate(r.bounds);
 
                   model.transform.position += position -
-                      new Vector3(b.center.x, b.min.y, b.center.z);
+                      new Vector3(
+                          b.center.x,
+                          b.min.y,
+                          b.center.z);
 
                   return model;
               }
@@ -236,42 +276,69 @@ jobs:
 
                   var ground = GameObject.CreatePrimitive(
                       PrimitiveType.Plane);
+
                   ground.transform.localScale =
                       new Vector3(15, 1, 15);
+
                   ground.transform.position =
                       new Vector3(0, -0.05f, 0);
 
-                  ImportModel("fortress", 45f, Vector3.zero);
-                  ImportModel("tubby", 1.8f,
+                  ImportModel(
+                      "fortress",
+                      45f,
+                      Vector3.zero);
+
+                  ImportModel(
+                      "tubby",
+                      1.8f,
                       new Vector3(2, 0, -27));
 
                   var sun = new GameObject("Light")
                       .AddComponent<Light>();
+
                   sun.type = LightType.Directional;
                   sun.intensity = 1f;
+
                   sun.transform.rotation =
                       Quaternion.Euler(50, -30, 0);
 
                   var camera = new GameObject("Player");
-                  camera.AddComponent<Camera>();
+
+                  var cam = camera.AddComponent<Camera>();
+                  cam.clearFlags = CameraClearFlags.SolidColor;
+                  cam.backgroundColor =
+                      new Color(0.15f, 0.19f, 0.25f);
+
                   camera.AddComponent<WCAPlayer>();
+
                   camera.transform.position =
                       new Vector3(0, 1.7f, -32);
 
                   Directory.CreateDirectory("Assets/Scenes");
-                  string scenePath = "Assets/Scenes/Fortress.unity";
-                  EditorSceneManager.SaveScene(scene, scenePath);
 
-                  PlayerSettings.productName = "What Comes After";
-                  PlayerSettings.companyName = "WCA Fan Project";
-                  PlayerSettings.bundleVersion = "0.3";
+                  string scenePath =
+                      "Assets/Scenes/Fortress.unity";
+
+                  EditorSceneManager.SaveScene(
+                      scene, scenePath);
+
+                  PlayerSettings.productName =
+                      "What Comes After";
+
+                  PlayerSettings.companyName =
+                      "WCA Fan Project";
+
+                  PlayerSettings.bundleVersion = "0.3.1";
+
                   PlayerSettings.defaultInterfaceOrientation =
                       UIOrientation.LandscapeLeft;
 
                   PlayerSettings.SetApplicationIdentifier(
-                      BuildTargetGroup.iOS, "com.wca.fangame");
+                      BuildTargetGroup.iOS,
+                      "com.wca.fangame");
 
-                  PlayerSettings.iOS.targetOSVersionString = "16.0";
+                  PlayerSettings.iOS.targetOSVersionString =
+                      "16.0";
 
                   Directory.CreateDirectory("build/iOS");
 
@@ -281,44 +348,64 @@ jobs:
                       BuildTarget.iOS,
                       BuildOptions.None);
 
-                  if (report.summary.result != BuildResult.Succeeded)
+                  if (report.summary.result !=
+                      BuildResult.Succeeded)
+                  {
                       throw new Exception("Unity build failed");
+                  }
               }
           }
           EOF
 
-      - name: Unity iOS build and license return
-        uses: game-ci/unity-builder@v4
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install Unity CLI
+        run: |
+          npm install -g @rage-against-the-pixel/unity-cli
+          unity-cli --version
+
+      - name: Install Unity
+        run: |
+          unity-cli setup-unity \
+            --unity-version 2022.3.62f3 \
+            --changeset 96770f904ca7 \
+            --build-targets iOS
+
+      - name: Activate Unity Personal
+        id: activate
         env:
-          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
-          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_USERNAME: ${{ secrets.UNITY_USERNAME || secrets.UNITY_EMAIL }}
           UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
-        with:
-          unityVersion: 2022.3.62f1
-          targetPlatform: iOS
-          buildMethod: WCABuild.Build
-          allowDirtyBuild: true
+        run: |
+          unity-cli activate-license --license personal
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: WCA-XCODE
-          path: build/iOS/WCA
-          if-no-files-found: error
+      - name: Build Unity iOS
+        run: |
+          unity-cli run \
+            --unity-project "$GITHUB_WORKSPACE" \
+            -batchmode \
+            -nographics \
+            -quit \
+            -buildTarget iOS \
+            -executeMethod WCABuild.Build
 
-  ipa:
-    needs: unity
-    runs-on: macos-15
+          test -d build/iOS/WCA/Unity-iPhone.xcodeproj
 
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: WCA-XCODE
-          path: Xcode
+      - name: Return Unity License
+        if: always() && steps.activate.outcome == 'success'
+        continue-on-error: true
+        run: |
+          unity-cli return-license \
+            --license personal \
+            --when auto
 
-      - name: Build iPhone application
+      - name: Build Xcode application
         run: |
           xcodebuild \
-            -project Xcode/Unity-iPhone.xcodeproj \
+            -project build/iOS/WCA/Unity-iPhone.xcodeproj \
             -scheme Unity-iPhone \
             -configuration Release \
             -sdk iphoneos \
@@ -331,13 +418,20 @@ jobs:
       - name: Package IPA
         run: |
           mkdir -p Payload
-          APP=$(find "$RUNNER_TEMP/WCA/Build/Products/Release-iphoneos" \
-            -maxdepth 1 -name "*.app" -print -quit)
-          test -n "$APP"
-          cp -R "$APP" Payload/
-          zip -qry WCA-V0.3-DEMO.ipa Payload
 
-      - uses: actions/upload-artifact@v4
+          APP=$(find \
+            "$RUNNER_TEMP/WCA/Build/Products/Release-iphoneos" \
+            -maxdepth 1 -name "*.app" -print -quit)
+
+          test -n "$APP"
+
+          cp -R "$APP" Payload/
+
+          zip -qry WCA-V0.3.1-DEMO.ipa Payload
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
         with:
-          name: WCA-V0.3-FIRST-IPA
-          path: WCA-V0.3-DEMO.ipa
+          name: WCA-V0.3.1-FIRST-IPA
+          path: WCA-V0.3.1-DEMO.ipa
+          if-no-files-found: error
