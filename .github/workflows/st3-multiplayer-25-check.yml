@@ -1,4 +1,5 @@
-name: ST3 FishNet iOS V0.1
+
+name: ST3 FishNet iOS V0.2 LOW RAM FIX
 
 on:
   workflow_dispatch:
@@ -23,71 +24,174 @@ jobs:
             https://github.com/nobrowebport/S3OnlinePort.git source
 
           git -C source lfs pull
-          mkdir -p App/Web
 
-          cp source/index.html App/Web/
+          mkdir -p App/Web
           cp source/S3WebGL.* App/Web/
 
-      - name: Check and patch WebGL
-        run: |
           python3 <<'PY'
           from pathlib import Path
 
-          root = Path("App/Web")
-
-          files = [
-              "index.html",
-              "S3WebGL.data",
-              "S3WebGL.wasm",
-              "S3WebGL.loader.js",
-              "S3WebGL.framework.js"
-          ]
-
-          for name in files:
-              p = root / name
-              assert p.exists(), f"Missing: {name}"
+          for ext in ["data", "wasm", "loader.js", "framework.js"]:
+              p = Path("App/Web/S3WebGL." + ext)
+              assert p.exists(), f"Missing: {p}"
               with p.open("rb") as f:
-                  header = f.read(128)
-              assert not header.startswith(
-                  b"version https://git-lfs"
-              ), f"LFS error: {name}"
-              print(name, p.stat().st_size)
-
-          p = root / "index.html"
-          text = p.read_text()
-
-          text = text.replace(
-              "https://nobrowebport.github.io/S3OnlinePort/",
-              "./"
-          )
-
-          text = text.replace(
-              "https://media.githubusercontent.com/media/nobrowebport/S3OnlinePort/main/",
-              "./"
-          )
-
-          diagnostics = """
-          <script>
-          window.addEventListener('error', function(e) {
-              const box = document.getElementById('error-text');
-              if(box) box.textContent = e.message || 'Resource error';
-          });
-
-          window.addEventListener('unhandledrejection', function(e) {
-              const box = document.getElementById('error-text');
-              if(box) box.textContent = String(e.reason);
-          });
-          </script>
-          """
-
-          text = text.replace(
-              "</head>", diagnostics + "</head>"
-          )
-
-          p.write_text(text)
+                  assert not f.read(128).startswith(
+                      b"version https://git-lfs"
+                  ), f"LFS error: {p}"
+              print(p.name, round(p.stat().st_size / 1048576, 2), "MB")
           PY
 
-      - name: Create iOS application
+      - name: Create LOW RAM loader
+        run: |
+          cat > App/Web/index.html <<'EOF'
+          <!DOCTYPE html>
+          <html>
+          <head>
+          <meta charset="utf-8">
+          <meta name="viewport"
+            content="width=device-width,initial-scale=1">
+          <style>
+          html,body {
+            margin:0;
+            background:black;
+            width:100%;
+            height:100%;
+            overflow:hidden;
+            color:white;
+            font-family:Arial;
+          }
+          canvas {
+            width:100vw;
+            height:100vh;
+            display:block;
+          }
+          #status {
+            position:fixed;
+            top:45%;
+            width:100%;
+            text-align:center;
+            font-size:24px;
+          }
+          </style>
+          </head>
+          <body>
+
+          <canvas id="game"
+            width="640" height="360"></canvas>
+
+          <div id="status">ST3 V0.2 - Starting...</div>
+
+          <script>
+
+          const canvas = document.getElementById("game");
+          const status = document.getElementById("status");
+
+          function report(message) {
+            console.log(message);
+            if (window.webkit?.messageHandlers?.diagnostic) {
+              window.webkit.messageHandlers.diagnostic
+                .postMessage(String(message));
+            }
+          }
+
+          function fail(message) {
+            status.style.display = "block";
+            status.textContent = String(message);
+            report(message);
+          }
+
+          window.addEventListener("error", e => {
+            fail(e.message || "Resource error");
+          });
+
+          window.addEventListener("unhandledrejection", e => {
+            fail(String(e.reason));
+          });
+
+          canvas.addEventListener("webglcontextlost", () => {
+            fail("WebGL context lost");
+          });
+
+          const originalContext =
+            HTMLCanvasElement.prototype.getContext;
+
+          HTMLCanvasElement.prototype.getContext =
+            function(type, options) {
+
+              if (type.startsWith("webgl") ||
+                  type === "experimental-webgl") {
+
+                report("Creating " + type + " context");
+
+                options = Object.assign({}, options || {}, {
+                  antialias:false,
+                  preserveDrawingBuffer:false
+                });
+              }
+
+              return originalContext.call(this, type, options);
+            };
+
+          const config = {
+            dataUrl:"./S3WebGL.data",
+            frameworkUrl:"./S3WebGL.framework.js",
+            codeUrl:"./S3WebGL.wasm",
+            streamingAssetsUrl:"./StreamingAssets",
+
+            companyName:"DefaultCompany",
+            productName:"Slendytubbies 3",
+            productVersion:"1.0",
+
+            devicePixelRatio:1,
+            matchWebGLToCanvasSize:false
+          };
+
+          report("Resolution: 640x360");
+          report("Loading local Unity files");
+
+          const loader = document.createElement("script");
+          loader.src = "./S3WebGL.loader.js";
+
+          loader.onload = function() {
+
+            report("Unity loader ready");
+
+            let lastProgress = -1;
+
+            createUnityInstance(canvas, config, progress => {
+
+              const percent = Math.round(progress * 100);
+
+              status.textContent = "LOADING... " + percent + "%";
+
+              if (percent !== lastProgress) {
+                report("Loading: " + percent + "%");
+                lastProgress = percent;
+              }
+
+            }).then(instance => {
+
+              window.unityInstance = instance;
+              report("UNITY INITIALIZED");
+              status.style.display = "none";
+
+            }).catch(error => {
+
+              fail("Unity error: " + error);
+
+            });
+          };
+
+          loader.onerror = () => fail("Loader missing");
+
+          document.body.appendChild(loader);
+
+          </script>
+          </body>
+          </html>
+          EOF
+
+      - name: Create native iOS app
         run: |
           cat > App/main.m <<'EOF'
           #import <UIKit/UIKit.h>
@@ -95,25 +199,33 @@ jobs:
           #import <GCDWebServer/GCDWebServer.h>
 
           @interface AppDelegate : UIResponder
-          <UIApplicationDelegate, WKNavigationDelegate>
+          <UIApplicationDelegate,
+           WKNavigationDelegate,
+           WKScriptMessageHandler>
 
           @property(nonatomic,strong) UIWindow *window;
           @property(nonatomic,strong) WKWebView *web;
           @property(nonatomic,strong) GCDWebServer *server;
+          @property(nonatomic,strong) NSMutableArray *logs;
 
           @end
 
           @implementation AppDelegate
 
-          - (BOOL)application:(UIApplication *)application
+          - (BOOL)application:(UIApplication *)app
           didFinishLaunchingWithOptions:(NSDictionary *)options {
+
+              self.logs = [NSMutableArray new];
 
               self.window = [[UIWindow alloc]
                   initWithFrame:UIScreen.mainScreen.bounds];
 
               UIViewController *vc = [UIViewController new];
+
               vc.view.backgroundColor = UIColor.blackColor;
+
               self.window.rootViewController = vc;
+
               [self.window makeKeyAndVisible];
 
               NSString *path = [
@@ -132,17 +244,13 @@ jobs:
               NSError *error = nil;
 
               BOOL started = [self.server startWithOptions:@{
-                  GCDWebServerOption_Port: @18765,
-                  GCDWebServerOption_BindToLocalhost: @YES
+                  GCDWebServerOption_Port:@18765,
+                  GCDWebServerOption_BindToLocalhost:@YES
               } error:&error];
 
               if (!started) {
-                  UILabel *label = [[UILabel alloc]
-                      initWithFrame:vc.view.bounds];
-                  label.textColor = UIColor.whiteColor;
-                  label.numberOfLines = 0;
-                  label.text = error.localizedDescription;
-                  [vc.view addSubview:label];
+                  [self showError:
+                      error.localizedDescription ?: @"Server failed"];
                   return YES;
               }
 
@@ -150,14 +258,20 @@ jobs:
                   [WKWebViewConfiguration new];
 
               config.allowsInlineMediaPlayback = YES;
+
               config.mediaTypesRequiringUserActionForPlayback =
                   WKAudiovisualMediaTypeNone;
+
+              [config.userContentController
+                  addScriptMessageHandler:self
+                  name:@"diagnostic"];
 
               self.web = [[WKWebView alloc]
                   initWithFrame:vc.view.bounds
                   configuration:config];
 
               self.web.navigationDelegate = self;
+
               self.web.autoresizingMask =
                   UIViewAutoresizingFlexibleWidth |
                   UIViewAutoresizingFlexibleHeight;
@@ -167,29 +281,75 @@ jobs:
 
               [vc.view addSubview:self.web];
 
-              NSURL *url = [NSURL URLWithString:
-                  @"http://localhost:18765/index.html"];
-
               [self.web loadRequest:
-                  [NSURLRequest requestWithURL:url]];
+                  [NSURLRequest requestWithURL:
+                      [NSURL URLWithString:
+                      @"http://localhost:18765/index.html"]]];
 
               return YES;
+          }
+
+          - (void)userContentController:
+              (WKUserContentController *)controller
+              didReceiveScriptMessage:(WKScriptMessage *)message {
+
+              [self.logs addObject:
+                  [message.body description]];
+
+              if (self.logs.count > 20) {
+                  [self.logs removeObjectAtIndex:0];
+              }
+          }
+
+          - (void)applicationDidReceiveMemoryWarning:
+              (UIApplication *)application {
+
+              [self.logs addObject:@"iOS MEMORY WARNING"];
+          }
+
+          - (void)showError:(NSString *)message {
+
+              UIView *view =
+                  self.window.rootViewController.view;
+
+              [self.web removeFromSuperview];
+
+              UITextView *log = [[UITextView alloc]
+                  initWithFrame:view.bounds];
+
+              log.autoresizingMask =
+                  UIViewAutoresizingFlexibleWidth |
+                  UIViewAutoresizingFlexibleHeight;
+
+              log.backgroundColor = UIColor.blackColor;
+              log.textColor = UIColor.whiteColor;
+
+              log.font = [UIFont monospacedSystemFontOfSize:14
+                  weight:UIFontWeightRegular];
+
+              log.editable = NO;
+
+              log.text = [NSString stringWithFormat:
+                  @"ST3 V0.2 DIAGNOSTICS\n\n%@\n\n%@",
+                  message,
+                  [self.logs componentsJoinedByString:@"\n"]];
+
+              [view addSubview:log];
           }
 
           - (void)webViewWebContentProcessDidTerminate:
               (WKWebView *)webView {
 
-              [webView loadHTMLString:
-                  @"<body style='background:black;color:white'>"
-                  @"WebGL process terminated. Possible RAM limit."
-                  @"</body>"
-                  baseURL:nil];
+              [self showError:
+                  @"WebKit terminated. RAM or engine error."];
           }
 
           @end
 
           int main(int argc, char *argv[]) {
+
               @autoreleasepool {
+
                   return UIApplicationMain(
                       argc, argv, nil,
                       NSStringFromClass([AppDelegate class])
@@ -202,6 +362,7 @@ jobs:
         run: |
           cat > project.yml <<'EOF'
           name: ST3
+
           options:
             deploymentTarget:
               iOS: "16.0"
@@ -228,8 +389,8 @@ jobs:
                 path: Info.plist
                 properties:
                   CFBundleDisplayName: ST3 FishNet
-                  CFBundleShortVersionString: "0.1"
-                  CFBundleVersion: "1"
+                  CFBundleShortVersionString: "0.2"
+                  CFBundleVersion: "2"
                   UIRequiresFullScreen: true
                   UIStatusBarHidden: true
                   UILaunchScreen: {}
@@ -247,6 +408,7 @@ jobs:
 
           cat > Podfile <<'EOF'
           platform :ios, '16.0'
+
           target 'ST3' do
             pod 'GCDWebServer', '3.5.4'
           end
@@ -272,11 +434,11 @@ jobs:
             out/Build/Products/Release-iphoneos/ST3.app \
             Payload/
 
-          zip -qry ST3-FishNet-V0.1.ipa Payload
+          zip -qry ST3-FishNet-V0.2.ipa Payload
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: ST3-FishNet-iOS-V0.1
-          path: ST3-FishNet-V0.1.ipa
+          name: ST3-FishNet-V0.2-LOW-RAM
+          path: ST3-FishNet-V0.2.ipa
           compression-level: 0
