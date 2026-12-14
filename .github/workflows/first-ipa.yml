@@ -1,4 +1,4 @@
-name: WCA V0.3.3 - MODEL NAME FIX
+name: WCA V1.0.2 - GRAPHICS AND CAMERA
 
 on:
   workflow_dispatch:
@@ -9,40 +9,24 @@ permissions:
 jobs:
   build:
     runs-on: macos-15-intel
-    timeout-minutes: 90
+    timeout-minutes: 100
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download and rename models
+      - name: Download models from Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p downloads
+          gh release download models-v1 --repo "$GITHUB_REPOSITORY" --dir downloads --pattern '*.zip' --clobber
+          ls -lh downloads
 
-          gh release download models-v1 \
-            --repo "$GITHUB_REPOSITORY" \
-            --dir downloads \
-            --pattern "*.zip"
-
-          cd downloads
-
-          mv slendytubbies-iii-action-tubby-mixamo-rig.zip tubby.zip
-          mv slendytubbies-3-survival-pack-model-port.zip survival.zip
-          mv slendytubbies-iii-more-anims.zip animations.zip
-
-          ls -lh
-
-      - name: Create Unity project
+      - name: Prepare Unity project and assets
         run: |
-          mkdir -p Assets/Models
-          mkdir -p Assets/Editor
-          mkdir -p Assets/Scripts
-          mkdir -p ProjectSettings
-          mkdir -p Packages
+          mkdir -p Assets/Models Assets/Editor Assets/Scripts Assets/Generated ProjectSettings Packages
 
-          echo "m_EditorVersion: 2022.3.62f3" \
-            > ProjectSettings/ProjectVersion.txt
+          printf 'm_EditorVersion: 2022.3.62f3\n' > ProjectSettings/ProjectVersion.txt
 
           cat > Packages/manifest.json <<'EOF'
           {
@@ -51,6 +35,7 @@ jobs:
               "com.unity.modules.animation": "1.0.0",
               "com.unity.modules.physics": "1.0.0",
               "com.unity.modules.imgui": "1.0.0",
+              "com.unity.modules.audio": "1.0.0",
               "com.unity.modules.imageconversion": "1.0.0",
               "com.unity.modules.unitywebrequest": "1.0.0",
               "com.unity.modules.unitywebrequesttexture": "1.0.0",
@@ -62,178 +47,912 @@ jobs:
           rm -f Packages/packages-lock.json
 
           python3 <<'PY'
-          import zipfile
+          import zipfile, shutil, stat
           from pathlib import Path
 
-          formats = {".fbx", ".gltf", ".glb", ".obj"}
-
-          allowed = formats | {
-              ".mtl", ".bin", ".png", ".jpg",
-              ".jpeg", ".tga", ".bmp", ".txt",
-              ".psd", ".tif", ".tiff", ".exr"
+          mapping = {
+              'fortress.zip': 'fortress',
+              'slendytubbies-iii-action-tubby-mixamo-rig.zip': 'tubby',
+              'slendytubbies-3-survival-pack-model-port.zip': 'survival',
+              'slendytubbies-iii-more-anims.zip': 'animations'
           }
 
-          for archive in Path("downloads").glob("*.zip"):
-              target = Path("Assets/Models") / archive.stem
+          formats = {'.fbx','.obj','.gltf','.glb','.dae'}
+
+          allowed = formats | {
+              '.bin','.mtl','.png','.jpg','.jpeg',
+              '.tga','.bmp','.tif','.tiff','.psd',
+              '.exr','.webp','.ktx2','.dds',
+              '.txt','.zip','.json'
+          }
+
+          def unpack(archive, target, depth=0):
               target.mkdir(parents=True, exist_ok=True)
 
               with zipfile.ZipFile(archive) as z:
                   for item in z.infolist():
-                      dest = (target / item.filename).resolve()
+                      p = (target / item.filename).resolve()
 
-                      if not dest.is_relative_to(target.resolve()):
-                          raise RuntimeError("Unsafe archive path")
+                      if not p.is_relative_to(target.resolve()):
+                          raise RuntimeError('Unsafe path')
 
-                      if not item.is_dir() and dest.suffix.lower() in allowed:
-                          z.extract(item, target)
+                      if item.is_dir() or stat.S_ISLNK(item.external_attr >> 16):
+                          continue
 
-              print("Extracted:", archive.name)
+                      if p.suffix.lower() not in allowed:
+                          continue
 
-              models = [
-                  p for p in target.rglob("*")
-                  if p.suffix.lower() in formats
+                      p.parent.mkdir(parents=True, exist_ok=True)
+
+                      with z.open(item) as src, p.open('wb') as dst:
+                          shutil.copyfileobj(src,dst)
+
+              if depth < 2:
+                  for inner in list(target.rglob('*.zip')):
+                      unpack(inner, inner.parent / (inner.stem+'_unpacked'), depth+1)
+                      inner.unlink()
+
+          report = []
+
+          for filename, folder in mapping.items():
+              archive = Path('downloads') / filename
+
+              if not archive.exists():
+                  raise RuntimeError('Missing archive: '+filename)
+
+              target = Path('Assets/Models') / folder
+
+              if target.exists():
+                  shutil.rmtree(target)
+
+              unpack(archive,target)
+
+              entries = [
+                  str(p) for p in target.rglob('*')
+                  if p.is_file()
               ]
 
-              for model in models:
-                  print("MODEL FOUND:", model)
+              report += [f'[{folder}]'] + entries
 
-              if archive.stem in ("fortress", "tubby") and not models:
-                  raise RuntimeError(
-                      "No supported 3D files in " + archive.name
-                  )
+              if folder in ('fortress','tubby','survival'):
+                  if not any(Path(p).suffix.lower() in formats for p in entries):
+                      raise RuntimeError('No supported models: '+folder)
 
-          for required in ("fortress", "tubby"):
-              if not (Path("Assets/Models") / required).is_dir():
-                  raise RuntimeError("Missing folder: " + required)
-
-          print("MODEL CHECK COMPLETE")
+          Path('model-inventory.txt').write_text('\n'.join(report))
+          print('\n'.join(report))
           PY
 
-      - name: Create mobile controls
+      - name: Create chapter gameplay
         run: |
-          cat > Assets/Scripts/WCAPlayer.cs <<'EOF'
+          cat > Assets/Scripts/WCAChapter.cs <<'EOF'
           using UnityEngine;
+          using System;
 
-          public class WCAPlayer : MonoBehaviour
+          public class WCAChapter : MonoBehaviour
           {
-              bool started;
+              public CharacterController body;
+              public Camera view;
+              public Light torch;
+
+              public Transform richard;
+              public Transform finn;
+              public Transform soldierA;
+              public Transform soldierB;
+
+              public Transform[] crowd;
+              public Transform bull;
+              public Transform berserker;
+              public Transform avatar;
+
+              public Vector3 spawn;
+              public Vector3 gathering;
+
+              public Transform[] actorRoots;
+              public Transform[] actorVisuals;
+
+              public bool approximateEnemies;
+              public Material sceneFxMaterial;
+
+              LineRenderer[] sceneFlashes;
+              Transform[] sceneActors;
+
+              int sceneBeat;
+              float sceneClock;
+
+              int state = 0;
+              int language = 0;
+              int moveId = -1;
+              int lookId = -1;
+
+              float timer;
               float yaw;
               float pitch;
+              float vertical;
+              float walkTime;
 
-              int moveFinger = -1;
+              bool running;
+              bool crouching;
+              bool third;
+              bool paused;
+              bool jump;
 
               Vector2 origin;
-              Vector2 movement;
+              Vector2 move;
+
+              Vector3 lastPos;
+
+              GUIStyle label;
+              GUIStyle button;
+
+              string[] introRU = {
+                  "После связи Стража с военными поступил новый сигнал бедствия.",
+                  "Источник сигнала — старая заброшенная крепость.",
+                  "На поиски отправились Ричард, Финн и их отряд."
+              };
+
+              string[] introUA = {
+                  "Після зв’язку Вартового з військовими надійшов новий сигнал лиха.",
+                  "Джерело сигналу — стара покинута фортеця.",
+                  "На пошуки вирушили Річард, Фінн та їхній загін."
+              };
+
+              string[] introEN = {
+                  "After the Guardian contacted the military, another distress call arrived.",
+                  "The signal came from an abandoned fortress.",
+                  "Richard, Finn and their team were sent to investigate."
+              };
+
+              string[,] lines = {
+                  {
+                      "Ричард: Сигнал точно пришёл отсюда?",
+                      "Річард: Сигнал точно надійшов звідси?",
+                      "Richard: Did the signal really come from here?"
+                  },
+                  {
+                      "Солдат: Радар указал на это место.",
+                      "Солдат: Радар указав на це місце.",
+                      "Soldier: The radar pointed to this location."
+                  },
+                  {
+                      "Финн: Но где же бедствие?",
+                      "Фінн: Але де ж лихо?",
+                      "Finn: But where is the emergency?"
+                  },
+                  {
+                      "Солдат: Кажется, это ловушка!",
+                      "Солдат: Здається, це пастка!",
+                      "Soldier: It looks like a trap!"
+                  },
+                  {
+                      "Ричард: Сколько их?",
+                      "Річард: Скільки їх?",
+                      "Richard: How many are there?"
+                  },
+                  {
+                      "Финн: Их слишком много!",
+                      "Фінн: Їх надто багато!",
+                      "Finn: There are too many!"
+                  },
+                  {
+                      "Ричард: Финн!",
+                      "Річард: Фінн!",
+                      "Richard: Finn!"
+                  }
+              };
+
+              string T(string ru, string ua, string en)
+              {
+                  return language == 0 ? ru :
+                      language == 1 ? ua : en;
+              }
+
+              string Intro(int i)
+              {
+                  return language == 0 ? introRU[i] :
+                      language == 1 ? introUA[i] : introEN[i];
+              }
 
               void Start()
               {
-                  Application.targetFrameRate = 60;
-                  Screen.sleepTimeout = SleepTimeout.NeverSleep;
+                  Application.targetFrameRate = 30;
+
+                  QualitySettings.vSyncCount = 0;
+                  QualitySettings.shadows = ShadowQuality.All;
+                  QualitySettings.shadowDistance = 28f;
+                  QualitySettings.shadowCascades = 2;
+                  QualitySettings.antiAliasing = 2;
+
+                  language = Mathf.Clamp(
+                      PlayerPrefs.GetInt("wca-lang",0),0,2);
+
+                  SetupSceneEffects();
+                  ResetScene();
+                  state = 0;
+              }
+
+              void SetupSceneEffects()
+              {
+                  sceneActors = new[]{
+                      richard,finn,soldierA,soldierB
+                  };
+
+                  sceneFlashes =
+                      new LineRenderer[sceneActors.Length];
+
+                  for(int i=0;i<sceneFlashes.Length;i++)
+                  {
+                      var fx = new GameObject(
+                          "Stylized scene flash "+i);
+
+                      fx.transform.SetParent(transform,false);
+
+                      var line = fx.AddComponent<LineRenderer>();
+
+                      line.useWorldSpace = true;
+                      line.positionCount = 2;
+                      line.startWidth = .065f;
+                      line.endWidth = .025f;
+
+                      line.startColor =
+                          new Color(1f,.93f,.55f,1f);
+
+                      line.endColor =
+                          new Color(1f,.70f,.25f,.75f);
+
+                      line.sharedMaterial = sceneFxMaterial;
+
+                      line.shadowCastingMode =
+                          UnityEngine.Rendering.ShadowCastingMode.Off;
+
+                      line.receiveShadows = false;
+                      line.enabled = false;
+
+                      sceneFlashes[i] = line;
+                  }
+              }
+
+              void ClearSceneEffects()
+              {
+                  if(sceneFlashes != null)
+                      foreach(var f in sceneFlashes)
+                          if(f) f.enabled = false;
+              }
+
+              void ResetSceneEffects()
+              {
+                  sceneClock = 0;
+                  sceneBeat = 0;
+
+                  ClearSceneEffects();
+
+                  if(sceneActors != null)
+                      foreach(var a in sceneActors)
+                          if(a)
+                              a.rotation = Quaternion.identity;
+              }
+
+              void PlaySceneEffects()
+              {
+                  if(sceneFlashes == null ||
+                     crowd == null ||
+                     crowd.Length == 0)
+                      return;
+
+                  sceneClock += Time.deltaTime;
+
+                  const float beatLength = .70f;
+
+                  int beat = Mathf.FloorToInt(
+                      sceneClock / beatLength);
+
+                  float phase =
+                      sceneClock - beat * beatLength;
+
+                  ClearSceneEffects();
+
+                  // Predetermined cartoon story cues.
+                  while(sceneBeat < beat)
+                  {
+                      if(sceneBeat % 2 == 1)
+                      {
+                          int index = sceneBeat / 2;
+
+                          if(index < crowd.Length / 2 &&
+                             crowd[index])
+                              crowd[index].gameObject.SetActive(false);
+                      }
+
+                      sceneBeat++;
+                  }
+
+                  if(phase > .13f)
+                      return;
+
+                  int targetIndex = Mathf.Min(
+                      beat / 2,crowd.Length-1);
+
+                  var target = crowd[targetIndex];
+
+                  if(!target ||
+                     !target.gameObject.activeSelf)
+                      return;
+
+                  for(int i=0;i<sceneActors.Length;i++)
+                  {
+                      if((beat+i)%2 != 0)
+                          continue;
+
+                      var a = sceneActors[i];
+
+                      if(!a || !a.gameObject.activeSelf)
+                          continue;
+
+                      Vector3 delta =
+                          target.position-a.position;
+
+                      delta.y = 0;
+
+                      if(delta.sqrMagnitude > .01f)
+                          a.rotation =
+                              Quaternion.LookRotation(delta);
+
+                      var flash = sceneFlashes[i];
+
+                      flash.SetPosition(
+                          0,a.position+Vector3.up*1.22f+
+                          a.forward*.38f);
+
+                      flash.SetPosition(
+                          1,target.position+Vector3.up*.95f);
+
+                      flash.enabled = true;
+                  }
+              }
+
+              void ResetScene()
+              {
+                  ResetSceneEffects();
+
+                  body.enabled = false;
+                  transform.position = spawn;
+                  body.enabled = true;
+
+                  yaw = pitch = vertical = 0;
+                  move = Vector2.zero;
+
+                  moveId = lookId = -1;
+
+                  running = crouching = third = paused = false;
+
+                  timer = walkTime = 0;
+
+                  lastPos = spawn;
+
+                  torch.enabled = false;
+
+                  if(avatar)
+                      avatar.gameObject.SetActive(false);
+
+                  view.transform.localPosition =
+                      new Vector3(0,1.55f,0);
+
+                  view.transform.localRotation =
+                      Quaternion.identity;
+
+                  transform.rotation = Quaternion.identity;
+
+                  for(int i=0;i<crowd.Length;i++)
+                  {
+                      crowd[i].gameObject.SetActive(false);
+
+                      crowd[i].position =
+                          gathering+new Vector3(
+                              (i%8-3.5f)*1.15f,
+                              0,
+                              3+i/8*1.2f);
+                  }
+
+                  if(bull)
+                  {
+                      bull.gameObject.SetActive(false);
+                      bull.position =
+                          gathering+new Vector3(2,0,4);
+                  }
+
+                  if(berserker)
+                  {
+                      berserker.gameObject.SetActive(false);
+                      berserker.position =
+                          gathering+new Vector3(-2,0,4);
+                  }
+
+                  if(finn)
+                  {
+                      finn.gameObject.SetActive(true);
+                      finn.localRotation = Quaternion.identity;
+                  }
+              }
+
+              void Begin()
+              {
+                  ResetScene();
+                  state = 1;
+              }
+
+              void Advance()
+              {
+                  state++;
+                  timer = 0;
+
+                  if(state == 11)
+                      ClearSceneEffects();
+
+                  if(state == 8)
+                  {
+                      foreach(var c in crowd)
+                          c.gameObject.SetActive(true);
+
+                      if(berserker)
+                          berserker.gameObject.SetActive(true);
+                  }
+
+                  if(state == 11 && bull)
+                      bull.gameObject.SetActive(true);
+
+                  if(state == 12 && finn)
+                      finn.gameObject.SetActive(false);
+
+                  if(state == 13)
+                  {
+                      PlayerPrefs.SetInt(
+                          "wca-chapter1-complete",1);
+
+                      PlayerPrefs.Save();
+                  }
               }
 
               void Update()
               {
-                  if (!started) return;
-
-                  foreach (Touch t in Input.touches)
+                  if(paused || state == 0 || state >= 13)
                   {
-                      if (t.phase == TouchPhase.Began &&
-                          t.position.x < Screen.width * 0.45f &&
-                          moveFinger == -1)
-                      {
-                          moveFinger = t.fingerId;
-                          origin = t.position;
-                      }
+                      ClearSceneEffects();
+                      return;
+                  }
 
-                      if (t.fingerId == moveFinger)
-                      {
-                          movement = Vector2.ClampMagnitude(
-                              (t.position - origin) / 80f, 1f);
+                  timer += Time.deltaTime;
 
-                          if (t.phase == TouchPhase.Ended ||
-                              t.phase == TouchPhase.Canceled)
+                  if(state >= 4 && state <= 11)
+                      UpdateCamera();
+
+                  if(state >= 1 && state <= 3 && timer > 4)
+                  {
+                      Advance();
+                  }
+                  else if(state == 4)
+                  {
+                      Control();
+
+                      walkTime += Vector3.Distance(
+                          lastPos,transform.position);
+
+                      lastPos = transform.position;
+
+                      if(walkTime > 9 || timer > 35)
+                          Advance();
+                  }
+                  else if(state >= 5 && state <= 7 && timer > 5)
+                  {
+                      Advance();
+                  }
+                  else if(state >= 8 && state <= 10)
+                  {
+                      Control();
+
+                      foreach(var c in crowd)
+                      {
+                          if(c.gameObject.activeSelf)
                           {
-                              moveFinger = -1;
-                              movement = Vector2.zero;
+                              var target =
+                                  gathering+new Vector3(0,0,-1);
+
+                              var d = target-c.position;
+                              d.y = 0;
+
+                              if(d.magnitude > 2)
+                              {
+                                  c.position +=
+                                      d.normalized*.5f*Time.deltaTime;
+
+                                  c.rotation =
+                                      Quaternion.LookRotation(d);
+                              }
                           }
                       }
-                      else if (t.phase == TouchPhase.Moved &&
-                               t.position.x > Screen.width * 0.45f)
+
+                      PlaySceneEffects();
+
+                      if(timer > 5)
+                          Advance();
+                  }
+                  else if(state == 11)
+                  {
+                      if(bull && finn)
                       {
-                          yaw += t.deltaPosition.x * 0.15f;
-                          pitch -= t.deltaPosition.y * 0.15f;
+                          var d = finn.position-bull.position;
+                          d.y = 0;
+
+                          if(d.magnitude > 1.3f)
+                          {
+                              bull.position +=
+                                  d.normalized*2f*Time.deltaTime;
+
+                              bull.rotation =
+                                  Quaternion.LookRotation(d);
+                          }
+                      }
+
+                      if(timer > 4)
+                          Advance();
+                  }
+                  else if(state == 12 && timer > 3)
+                  {
+                      Advance();
+                  }
+
+                  for(int i=0;i<actorRoots.Length;i++)
+                  {
+                      if(actorRoots[i] &&
+                         actorVisuals[i] &&
+                         actorRoots[i].gameObject.activeInHierarchy)
+                      {
+                          var p = actorVisuals[i].localPosition;
+
+                          p.y =
+                              Mathf.Sin(Time.time*2f+i)*.012f;
+
+                          actorVisuals[i].localPosition = p;
+                      }
+                  }
+              }
+
+              bool OverButton(Vector2 p)
+              {
+                  return p.y > Screen.height*.83f ||
+                      (p.x > Screen.width*.65f &&
+                       p.y < Screen.height*.45f);
+              }
+
+              void Control()
+              {
+                  foreach(Touch t in Input.touches)
+                  {
+                      if(t.phase == TouchPhase.Began &&
+                         !OverButton(t.position))
+                      {
+                          if(t.position.x < Screen.width*.46f &&
+                             moveId < 0)
+                          {
+                              moveId = t.fingerId;
+                              origin = t.position;
+                          }
+                          else if(lookId < 0)
+                          {
+                              lookId = t.fingerId;
+                          }
+                      }
+
+                      if(t.fingerId == moveId)
+                      {
+                          move = Vector2.ClampMagnitude(
+                              (t.position-origin)/
+                              (Screen.height*.12f),1);
+
+                          if(t.phase == TouchPhase.Ended ||
+                             t.phase == TouchPhase.Canceled)
+                          {
+                              moveId = -1;
+                              move = Vector2.zero;
+                          }
+                      }
+
+                      if(t.fingerId == lookId)
+                      {
+                          if(t.phase == TouchPhase.Moved)
+                          {
+                              yaw += t.deltaPosition.x*.14f;
+                              pitch -= t.deltaPosition.y*.14f;
+                          }
+
+                          if(t.phase == TouchPhase.Ended ||
+                             t.phase == TouchPhase.Canceled)
+                              lookId = -1;
                       }
                   }
 
-                  if (Input.touchCount == 0)
+                  if(Input.touchCount == 0)
                   {
-                      moveFinger = -1;
-                      movement = Vector2.zero;
+                      moveId = lookId = -1;
+                      move = Vector2.zero;
                   }
 
-                  pitch = Mathf.Clamp(pitch, -80f, 80f);
+                  if(!Application.isMobilePlatform)
+                  {
+                      move = new Vector2(
+                          Input.GetAxisRaw("Horizontal"),
+                          Input.GetAxisRaw("Vertical"));
+
+                      if(Input.GetMouseButton(1))
+                      {
+                          yaw += Input.GetAxis("Mouse X")*3;
+                          pitch -= Input.GetAxis("Mouse Y")*3;
+                      }
+
+                      if(Input.GetKeyDown(KeyCode.Space))
+                          jump = true;
+                  }
+
+                  pitch = Mathf.Clamp(pitch,-75,75);
 
                   transform.rotation =
-                      Quaternion.Euler(pitch, yaw, 0);
+                      Quaternion.Euler(0,yaw,0);
 
-                  Vector3 direction =
-                      Quaternion.Euler(0, yaw, 0) *
-                      new Vector3(movement.x, 0, movement.y);
+                  view.transform.localRotation =
+                      Quaternion.Euler(pitch,0,0);
 
-                  transform.position +=
-                      direction * 4f * Time.deltaTime;
+                  body.height = crouching ? 1.1f : 1.8f;
+
+                  body.center =
+                      new Vector3(0,body.height*.5f,0);
+
+                  if(body.isGrounded && vertical < 0)
+                      vertical = -2;
+
+                  if(jump && body.isGrounded && !crouching)
+                      vertical = 4.8f;
+
+                  jump = false;
+
+                  vertical -= 9.81f*Time.deltaTime;
+
+                  var direction =
+                      transform.rotation*
+                      new Vector3(move.x,0,move.y);
+
+                  body.Move(
+                      (direction*
+                       (crouching?1.8f:running?5.5f:3.3f)+
+                       Vector3.up*vertical)*Time.deltaTime);
+
+                  UpdateCamera();
+
+                  if(transform.position.y < -10)
+                  {
+                      body.enabled = false;
+                      transform.position = spawn;
+                      body.enabled = true;
+                      vertical = 0;
+                  }
+              }
+
+              void UpdateCamera()
+              {
+                  Vector3 eye = Vector3.up*
+                      (crouching ? .95f : 1.55f);
+
+                  Vector3 anchor =
+                      transform.TransformPoint(eye);
+
+                  Quaternion rotation =
+                      Quaternion.Euler(pitch,yaw,0);
+
+                  Vector3 back =
+                      -(rotation*Vector3.forward);
+
+                  float distance = third ? 3.2f : 0f;
+
+                  if(third && Physics.SphereCast(
+                      anchor,.18f,back,
+                      out RaycastHit hit,distance,
+                      1<<0,QueryTriggerInteraction.Ignore))
+                  {
+                      distance =
+                          Mathf.Max(0,hit.distance-.22f);
+                  }
+
+                  view.transform.SetPositionAndRotation(
+                      anchor+back*distance,rotation);
+
+                  if(avatar)
+                      avatar.gameObject.SetActive(
+                          third && distance > .7f);
               }
 
               void OnGUI()
               {
                   GUI.matrix = Matrix4x4.Scale(
                       new Vector3(
-                          Screen.width / 844f,
-                          Screen.height / 390f, 1));
+                          Screen.width/844f,
+                          Screen.height/390f,1));
 
-                  GUI.skin.label.fontSize = 22;
-                  GUI.skin.button.fontSize = 18;
-
-                  if (!started)
+                  if(label == null)
                   {
-                      GUI.Box(
-                          new Rect(0, 0, 844, 390), "");
+                      label = new GUIStyle(GUI.skin.label)
+                      {
+                          fontSize = 18,
+                          alignment = TextAnchor.MiddleCenter,
+                          wordWrap = true
+                      };
+
+                      label.normal.textColor = Color.white;
+
+                      button = new GUIStyle(GUI.skin.button)
+                      {
+                          fontSize = 16,
+                          wordWrap = true
+                      };
+                  }
+
+                  if(state == 0 || paused || state == 13)
+                  {
+                      GUI.Box(new Rect(0,0,844,390),"");
 
                       GUI.Label(
-                          new Rect(30, 30, 780, 40),
-                          "SLENDYTUBBIES III: WHAT COMES AFTER");
+                          new Rect(35,25,774,62),
+                          state == 13 ?
+                          T("ГЛАВА 1 ЗАВЕРШЕНА",
+                            "ГЛАВУ 1 ЗАВЕРШЕНО",
+                            "CHAPTER 1 COMPLETE") :
+                          "SLENDYTUBBIES III — WHAT COMES AFTER",
+                          label);
 
-                      if (GUI.Button(
-                          new Rect(35, 100, 280, 55),
-                          "CHAPTER 1 - FORTRESS"))
+                      if(GUI.Button(
+                          new Rect(270,105,304,48),
+                          paused ?
+                          T("Продолжить","Продовжити","Resume") :
+                          T("Глава 1 — Крепость",
+                            "Глава 1 — Фортеця",
+                            "Chapter 1 — Fortress"),button))
                       {
-                          started = true;
+                          if(paused)
+                              paused = false;
+                          else
+                              Begin();
+                      }
+
+                      if(GUI.Button(
+                          new Rect(270,166,304,45),
+                          "RU / UA / EN: "+
+                          new[]{"RU","UA","EN"}[language],
+                          button))
+                      {
+                          language = (language+1)%3;
+
+                          PlayerPrefs.SetInt(
+                              "wca-lang",language);
+
+                          PlayerPrefs.Save();
+                      }
+
+                      if(paused && GUI.Button(
+                          new Rect(270,225,304,45),
+                          T("Главное меню",
+                            "Головне меню",
+                            "Main menu"),button))
+                      {
+                          paused = false;
+                          state = 0;
                       }
 
                       GUI.Label(
-                          new Rect(35, 340, 600, 35),
-                          "V0.3.3 - Technical Demo");
+                          new Rect(40,330,764,45),
+                          approximateEnemies ?
+                          "V1.0.2 — TEST / TEMPORARY ENEMY MODELS" :
+                          "V1.0.2 — CHAPTER TEST",label);
+
+                      return;
+                  }
+
+                  if(state <= 3 || state == 12)
+                  {
+                      GUI.DrawTexture(
+                          new Rect(0,0,844,390),
+                          Texture2D.blackTexture);
+
+                      GUI.Label(
+                          new Rect(90,110,664,170),
+                          state <= 3 ?
+                          Intro(state-1) :
+                          lines[6,language],label);
+
+                      if(GUI.Button(
+                          new Rect(665,320,135,45),
+                          T("Далее","Далі","Next"),button))
+                          Advance();
+
+                      return;
+                  }
+
+                  if(GUI.Button(
+                      new Rect(710,15,110,42),
+                      T("Пауза","Пауза","Pause"),button))
+                  {
+                      paused = true;
+                      move = Vector2.zero;
+                      moveId = lookId = -1;
+                  }
+
+                  if(state == 4 ||
+                     (state >= 8 && state <= 10))
+                  {
+                      GUI.Box(
+                          new Rect(45,245,100,100),"");
+
+                      GUI.Box(
+                          new Rect(
+                              80+move.x*28,
+                              280-move.y*28,30,30),"");
+
+                      if(GUI.Button(
+                          new Rect(700,218,110,40),
+                          T("Бег","Біг","Run")+
+                          (running?" ✓":""),button))
+                          running = !running;
+
+                      if(GUI.Button(
+                          new Rect(700,264,110,40),
+                          T("Прыжок","Стрибок","Jump"),button))
+                          jump = true;
+
+                      if(GUI.Button(
+                          new Rect(700,310,110,40),
+                          T("Присесть","Присісти","Crouch"),button))
+                          crouching = !crouching;
+
+                      if(GUI.Button(
+                          new Rect(565,310,125,40),
+                          T("Фонарик","Ліхтарик","Torch"),button))
+                          torch.enabled = !torch.enabled;
+                  }
+
+                  if(state >= 4 && state <= 11 &&
+                     GUI.Button(
+                         new Rect(565,264,125,40),
+                         third?"1P":"3P",button))
+                  {
+                      third = !third;
+                      UpdateCamera();
+                  }
+
+                  if(state == 4)
+                  {
+                      GUI.Label(
+                          new Rect(220,20,420,50),
+                          T("Осмотри крепость",
+                            "Оглянь фортецю",
+                            "Explore the fortress"),label);
                   }
                   else
                   {
-                      GUI.Box(
-                          new Rect(35, 245, 110, 110),
-                          "MOVE");
+                      int line = Mathf.Clamp(state-5,0,5);
 
-                      if (GUI.Button(
-                          new Rect(710, 20, 100, 40),
-                          "PAUSE"))
-                      {
-                          started = false;
-                          movement = Vector2.zero;
-                          moveFinger = -1;
-                      }
+                      GUI.Box(
+                          new Rect(165,300,390,74),"");
+
+                      GUI.Label(
+                          new Rect(175,305,370,62),
+                          lines[line,language],label);
+
+                      if(state >= 5 && state <= 7 &&
+                         GUI.Button(
+                             new Rect(675,70,145,38),
+                             T("Далее","Далі","Next"),button))
+                          Advance();
                   }
               }
           }
           EOF
 
-      - name: Create scene and build script
+      - name: Create scene and iOS build method
         run: |
           cat > Assets/Editor/WCABuild.cs <<'EOF'
           using UnityEngine;
@@ -243,92 +962,539 @@ jobs:
           using System;
           using System.IO;
           using System.Linq;
+          using System.Collections.Generic;
 
-          public class WCABuild
+          public static class WCABuild
           {
-              static GameObject ImportModel(
-                  string folder,
-                  float size,
-                  Vector3 position)
+              static readonly string[] formats = {
+                  ".fbx",".obj",".gltf",".glb",".dae"
+              };
+
+              static readonly List<string> report =
+                  new List<string>();
+
+              static List<Transform> roots =
+                  new List<Transform>();
+
+              static List<Transform> visuals =
+                  new List<Transform>();
+
+              static int materialIndex;
+
+              static Dictionary<string,Material> sharedFixes =
+                  new Dictionary<string,Material>();
+
+              static int animatedActors;
+
+              static bool AddIdleAnimation(
+                  GameObject model,string folder)
               {
-                  string[] formats = {
-                      ".fbx", ".gltf", ".glb", ".obj"
-                  };
-
-                  var paths = AssetDatabase.GetAllAssetPaths()
-                      .Where(p =>
-                          p.StartsWith(
-                              "Assets/Models/" + folder + "/",
-                              StringComparison.OrdinalIgnoreCase)
-                          && formats.Contains(
-                              Path.GetExtension(p).ToLower()))
-                      .ToArray();
-
-                  if (paths.Length == 0)
-                      throw new Exception(
-                          "Missing model: " + folder);
-
-                  GameObject asset = null;
-                  string selectedPath = null;
-
-                  foreach (string path in paths)
+                  foreach(var a in model.GetComponentsInChildren<Animator>(true))
                   {
-                      Debug.Log("Trying model: " + path);
-
-                      var candidate =
-                          AssetDatabase.LoadAssetAtPath<GameObject>(path);
-
-                      if (candidate == null)
-                          continue;
-
-                      if (candidate.GetComponentsInChildren<Renderer>(true)
-                          .Length == 0)
-                          continue;
-
-                      asset = candidate;
-                      selectedPath = path;
-                      break;
+                      if(a.runtimeAnimatorController)
+                      {
+                          animatedActors++;
+                          return true;
+                      }
                   }
 
-                  if (asset == null)
-                      throw new Exception(
-                          "No importable model in: " + folder);
+                  foreach(var a in model.GetComponentsInChildren<Animation>(true))
+                  {
+                      if(a.clip)
+                      {
+                          a.playAutomatically = true;
+                          animatedActors++;
+                          return true;
+                      }
+                  }
 
-                  Debug.Log("Selected model: " + selectedPath);
+                  foreach(var candidate in Paths("animations").Concat(Paths(folder)))
+                  {
+                      foreach(var clip in AssetDatabase.LoadAllAssetsAtPath(candidate).OfType<AnimationClip>())
+                      {
+                          if(!Named(
+                              clip.name,
+                              new[]{"idle","stand","breath"}) ||
+                              clip.length < .05f)
+                              continue;
 
-                  GameObject model =
-                      UnityEngine.Object.Instantiate(asset);
+                          var bindings =
+                              AnimationUtility.GetCurveBindings(clip)
+                              .Where(x=>!string.IsNullOrEmpty(x.path))
+                              .ToArray();
 
-                  var renderers =
-                      model.GetComponentsInChildren<Renderer>(true);
+                          if(bindings.Length == 0)
+                              continue;
 
-                  Bounds b = renderers[0].bounds;
+                          foreach(var t in model.GetComponentsInChildren<Transform>(true))
+                          {
+                              if(bindings.Count(
+                                  x=>t.Find(x.path)!=null) <
+                                  bindings.Length*.9f)
+                                  continue;
 
-                  foreach (var r in renderers)
+                              var anim =
+                                  t.GetComponent<Animation>();
+
+                              if(!anim)
+                                  anim =
+                                      t.gameObject.AddComponent<Animation>();
+
+                              var copy =
+                                  UnityEngine.Object.Instantiate(clip);
+
+                              copy.legacy = true;
+                              copy.wrapMode = WrapMode.Loop;
+
+                              AssetDatabase.CreateAsset(
+                                  copy,
+                                  "Assets/Generated/idle_"+
+                                  animatedActors+".anim");
+
+                              anim.AddClip(copy,"idle");
+                              anim.clip = copy;
+                              anim.playAutomatically = true;
+
+                              animatedActors++;
+                              return true;
+                          }
+                      }
+                  }
+
+                  return false;
+              }
+
+              static Material MakeMat(
+                  string name,
+                  Color color,
+                  Texture texture=null)
+              {
+                  var m = new Material(
+                      Shader.Find("Standard"));
+
+                  m.color = color;
+                  m.SetFloat("_Metallic",0);
+                  m.SetFloat("_Glossiness",.12f);
+
+                  if(texture)
+                      m.mainTexture = texture;
+
+                  AssetDatabase.CreateAsset(
+                      m,
+                      "Assets/Generated/"+name+"_"+
+                      (materialIndex++)+".mat");
+
+                  return m;
+              }
+
+              static IEnumerable<string> Paths(string folder)
+              {
+                  return AssetDatabase.GetAllAssetPaths()
+                      .Where(p=>p.StartsWith(
+                          "Assets/Models/"+folder+"/",
+                          StringComparison.OrdinalIgnoreCase)
+                          && formats.Contains(
+                              Path.GetExtension(p)
+                              .ToLowerInvariant()))
+                      .OrderBy(p=>Array.IndexOf(
+                          formats,
+                          Path.GetExtension(p)
+                          .ToLowerInvariant()))
+                      .ThenBy(p=>p);
+              }
+
+              static GameObject Pick(string folder)
+              {
+                  foreach(var p in Paths(folder))
+                  {
+                      var go =
+                          AssetDatabase.LoadAssetAtPath<GameObject>(p);
+
+                      if(go &&
+                         go.GetComponentsInChildren<Renderer>(true)
+                         .Length > 0)
+                      {
+                          report.Add(folder+": "+p);
+                          return go;
+                      }
+                  }
+
+                  throw new Exception(
+                      "Missing importable model: "+folder);
+              }
+
+              static bool Named(
+                  string name,string[] words)
+              {
+                  var n = name.ToLowerInvariant();
+                  return words.Any(w=>n.Contains(w));
+              }
+
+              static GameObject FindEnemy(
+                  string[] words,string[] excludes)
+              {
+                  foreach(var p in Paths("survival"))
+                  {
+                      var go =
+                          AssetDatabase.LoadAssetAtPath<GameObject>(p);
+
+                      if(!go)
+                          continue;
+
+                      foreach(var t in go.GetComponentsInChildren<Transform>(true))
+                      {
+                          if(Named(t.name,words) &&
+                             !Named(t.name,excludes) &&
+                             t.GetComponentsInChildren<Renderer>(true)
+                             .Length > 0)
+                          {
+                              report.Add(
+                                  "Enemy: "+p+" / "+t.name);
+
+                              return t.gameObject;
+                          }
+                      }
+
+                      if(Named(
+                          Path.GetFileNameWithoutExtension(p),words)
+                          && !Named(p,excludes)
+                          && go.GetComponentsInChildren<Renderer>(true)
+                          .Length > 0)
+                      {
+                          report.Add("Enemy: "+p);
+                          return go;
+                      }
+                  }
+
+                  return null;
+              }
+
+              static Texture2D TextureFallback(string folder)
+              {
+                  var paths = AssetDatabase.GetAllAssetPaths()
+                      .Where(p=>p.StartsWith(
+                          "Assets/Models/"+folder+"/",
+                          StringComparison.OrdinalIgnoreCase)
+                          && new[]{".png",".jpg",".jpeg",".tga"}
+                          .Contains(
+                              Path.GetExtension(p)
+                              .ToLowerInvariant()))
+                      .ToArray();
+
+                  foreach(var p in paths.OrderBy(
+                      p=>Named(p,new[]{
+                          "basecolor","base_color",
+                          "diffuse","albedo"})?0:1))
+                  {
+                      if(!Named(
+                          Path.GetFileNameWithoutExtension(p),
+                          new[]{
+                              "normal","roughness","metallic",
+                              "occlusion","specular","emission",
+                              "mask","height"}))
+                      {
+                          var t =
+                              AssetDatabase.LoadAssetAtPath<Texture2D>(p);
+
+                          if(t)
+                              return t;
+                      }
+                  }
+
+                  return null;
+              }
+
+              static void FixMaterials(
+                  GameObject go,
+                  string folder,
+                  Color tint,
+                  bool actor)
+              {
+                  var cache =
+                      new Dictionary<Material,Material>();
+
+                  var fallback = TextureFallback(folder);
+
+                  Material empty = null;
+
+                  foreach(var r in go.GetComponentsInChildren<Renderer>(true))
+                  {
+                      var arr = r.sharedMaterials;
+
+                      if(arr.Length == 0)
+                          arr = new Material[1];
+
+                      for(int i=0;i<arr.Length;i++)
+                      {
+                          var old = arr[i];
+
+                          if(old &&
+                             cache.TryGetValue(old,out var existing))
+                          {
+                              arr[i] = existing;
+                              continue;
+                          }
+
+                          Texture tex = null;
+                          Color color = Color.white;
+
+                          if(old)
+                          {
+                              foreach(var key in new[]{
+                                  "_BaseColorTexture",
+                                  "_BaseColorMap",
+                                  "_BaseMap",
+                                  "_MainTex",
+                                  "baseColorTexture"})
+                              {
+                                  if(old.HasProperty(key) &&
+                                     old.GetTexture(key))
+                                  {
+                                      tex = old.GetTexture(key);
+                                      break;
+                                  }
+                              }
+
+                              if(old.HasProperty("_BaseColor"))
+                                  color = old.GetColor("_BaseColor");
+                              else if(old.HasProperty("_Color"))
+                                  color = old.GetColor("_Color");
+                          }
+
+                          bool original = tex != null;
+
+                          if(!tex && fallback && folder=="tubby")
+                              tex = fallback;
+
+                          if(actor && folder=="tubby")
+                              color = tex ?
+                                  Color.Lerp(Color.white,tint,.45f) :
+                                  tint;
+                          else if(actor && !tex)
+                              color = tint;
+                          else if(!tex)
+                              color = tint;
+
+                          if(!old && empty)
+                          {
+                              arr[i] = empty;
+                              continue;
+                          }
+
+                          string mk =
+                              folder+"/"+
+                              (old?old.GetInstanceID():0)+"/"+
+                              (tex?tex.GetInstanceID():0)+"/"+
+                              color.ToString();
+
+                          if(!sharedFixes.TryGetValue(mk,out var m))
+                          {
+                              m = MakeMat(folder,color,tex);
+
+                              if(old && tex)
+                              {
+                                  foreach(var key in new[]{
+                                      "_BaseColorTexture",
+                                      "_BaseColorMap",
+                                      "_BaseMap",
+                                      "_MainTex",
+                                      "baseColorTexture"})
+                                  {
+                                      if(old.HasProperty(key) &&
+                                         old.GetTexture(key)==tex)
+                                      {
+                                          m.mainTextureScale =
+                                              old.GetTextureScale(key);
+
+                                          m.mainTextureOffset =
+                                              old.GetTextureOffset(key);
+
+                                          break;
+                                      }
+                                  }
+                              }
+
+                              EditorUtility.SetDirty(m);
+                              sharedFixes[mk] = m;
+                          }
+
+                          if(old)
+                              cache[old] = m;
+                          else
+                              empty = m;
+
+                          arr[i] = m;
+
+                          report.Add(
+                              folder+" material "+
+                              (original?"original texture":
+                               tex?"candidate texture":
+                               "solid fallback"));
+                      }
+
+                      r.sharedMaterials = arr;
+                  }
+              }
+
+              static Bounds BoundsOf(GameObject go)
+              {
+                  var rs =
+                      go.GetComponentsInChildren<Renderer>(true);
+
+                  if(rs.Length == 0)
+                      throw new Exception("No mesh: "+go.name);
+
+                  Bounds b = rs[0].bounds;
+
+                  foreach(var r in rs)
                       b.Encapsulate(r.bounds);
 
-                  float scale = size / Mathf.Max(
-                      0.001f,
-                      b.size.x,
-                      b.size.y,
-                      b.size.z);
+                  return b;
+              }
 
-                  model.transform.localScale *= scale;
+              static GameObject Fit(
+                  GameObject asset,
+                  string name,
+                  float heightOrSize,
+                  Vector3 pos,
+                  bool useHeight)
+              {
+                  var root = new GameObject(name);
+                  root.transform.position = pos;
 
-                  b = renderers[0].bounds;
+                  var pivot = new GameObject("Visual");
 
-                  foreach (var r in renderers)
-                      b.Encapsulate(r.bounds);
+                  pivot.transform.SetParent(
+                      root.transform,false);
 
-                  model.transform.position += position -
-                      new Vector3(
-                          b.center.x,
-                          b.min.y,
-                          b.center.z);
+                  var go = UnityEngine.Object.Instantiate(
+                      asset,pivot.transform);
 
-                  model.name = folder;
+                  go.SetActive(true);
+                  go.transform.localPosition = Vector3.zero;
 
-                  return model;
+                  var b = BoundsOf(go);
+
+                  float scale =
+                      heightOrSize/
+                      Mathf.Max(.001f,
+                          useHeight?
+                          b.size.y:
+                          Mathf.Max(
+                              b.size.x,b.size.y,b.size.z));
+
+                  go.transform.localScale *= scale;
+
+                  b = BoundsOf(go);
+
+                  go.transform.position +=
+                      pos-new Vector3(
+                          b.center.x,b.min.y,b.center.z);
+
+                  return root;
+              }
+
+              static GameObject Part(
+                  PrimitiveType type,
+                  string name,
+                  Transform parent,
+                  Vector3 pos,
+                  Vector3 scale,
+                  Material mat)
+              {
+                  var g = GameObject.CreatePrimitive(type);
+
+                  g.name = name;
+                  g.transform.SetParent(parent,false);
+                  g.transform.localPosition = pos;
+                  g.transform.localScale = scale;
+
+                  g.GetComponent<Renderer>().sharedMaterial =
+                      mat;
+
+                  var c = g.GetComponent<Collider>();
+
+                  if(c)
+                      UnityEngine.Object.DestroyImmediate(c);
+
+                  return g;
+              }
+
+              static Transform Actor(
+                  GameObject model,
+                  string name,
+                  Vector3 pos,
+                  Color color,
+                  Color helmet,
+                  bool isMilitary,
+                  float height=1.8f,
+                  string folder="tubby")
+              {
+                  var root = Fit(
+                      model,name,height,pos,true);
+
+                  var pivot = root.transform.GetChild(0);
+
+                  FixMaterials(root,folder,color,true);
+
+                  if(isMilitary)
+                  {
+                      var hmat = MakeMat("helmet",helmet);
+
+                      Part(
+                          PrimitiveType.Sphere,
+                          "Approximate helmet",
+                          pivot,
+                          new Vector3(0,height*.91f,0),
+                          new Vector3(
+                              height*.43f,
+                              height*.20f,
+                              height*.43f),
+                          hmat);
+                  }
+
+                  if(AddIdleAnimation(root,folder))
+                      report.Add(
+                          name+": compatible idle animation found");
+                  else
+                      report.Add(
+                          name+": procedural motion only");
+
+                  roots.Add(root.transform);
+                  visuals.Add(pivot);
+
+                  return root.transform;
+              }
+
+              static Texture2D GroundTexture()
+              {
+                  var t = new Texture2D(
+                      64,64,TextureFormat.RGB24,false);
+
+                  var cs = new Color[4096];
+
+                  for(int y=0;y<64;y++)
+                  {
+                      for(int x=0;x<64;x++)
+                      {
+                          float n =
+                              Mathf.PerlinNoise(x*.27f,y*.27f);
+
+                          cs[y*64+x] = Color.Lerp(
+                              new Color(.18f,.23f,.15f),
+                              new Color(.35f,.40f,.25f),n);
+                      }
+                  }
+
+                  t.SetPixels(cs);
+                  t.Apply();
+
+                  t.wrapMode = TextureWrapMode.Repeat;
+
+                  AssetDatabase.CreateAsset(
+                      t,"Assets/Generated/ground.asset");
+
+                  return t;
               }
 
               public static void Build()
@@ -338,35 +1504,206 @@ jobs:
                   var scene = EditorSceneManager.NewScene(
                       NewSceneSetup.EmptyScene);
 
+                  var baseModel = Pick("tubby");
+
+                  var castle = Fit(
+                      Pick("fortress"),
+                      "Fortress",45,Vector3.zero,false);
+
+                  FixMaterials(
+                      castle,"fortress",
+                      new Color(.48f,.44f,.38f),false);
+
+                  int colliders = 0;
+
+                  foreach(var mf in castle.GetComponentsInChildren<MeshFilter>(true))
+                  {
+                      if(!mf.sharedMesh)
+                          continue;
+
+                      var mc =
+                          mf.GetComponent<MeshCollider>();
+
+                      if(!mc)
+                          mc =
+                              mf.gameObject.AddComponent<MeshCollider>();
+
+                      mc.sharedMesh = mf.sharedMesh;
+                      mc.convex = false;
+                      colliders++;
+                  }
+
+                  if(colliders == 0)
+                      throw new Exception(
+                          "Fortress has no collision meshes");
+
+                  report.Add(
+                      "Fortress mesh colliders: "+colliders);
+
                   var ground = GameObject.CreatePrimitive(
                       PrimitiveType.Plane);
 
+                  ground.name = "Ground";
+
                   ground.transform.localScale =
-                      new Vector3(15, 1, 15);
+                      new Vector3(14,1,14);
 
                   ground.transform.position =
-                      new Vector3(0, -0.05f, 0);
+                      new Vector3(0,-.04f,0);
 
-                  ImportModel(
-                      "fortress",
-                      45f,
-                      Vector3.zero);
+                  var groundMat = MakeMat(
+                      "ground",Color.white,GroundTexture());
 
-                  ImportModel(
-                      "tubby",
-                      1.8f,
-                      new Vector3(2, 0, -27));
+                  groundMat.mainTextureScale =
+                      new Vector2(55,55);
 
-                  var sun = new GameObject("Light")
+                  ground.GetComponent<Renderer>()
+                      .sharedMaterial = groundMat;
+
+                  RenderSettings.fog = true;
+
+                  RenderSettings.fogColor =
+                      new Color(.075f,.09f,.115f);
+
+                  RenderSettings.fogMode =
+                      FogMode.Exponential;
+
+                  RenderSettings.fogDensity = .022f;
+
+                  RenderSettings.ambientMode =
+                      UnityEngine.Rendering.AmbientMode.Flat;
+
+                  RenderSettings.ambientLight =
+                      new Color(.31f,.34f,.38f);
+
+                  var sun = new GameObject("Moonlight")
                       .AddComponent<Light>();
 
                   sun.type = LightType.Directional;
-                  sun.intensity = 1f;
+                  sun.color = new Color(.72f,.81f,1);
+                  sun.intensity = .92f;
+                  sun.shadows = LightShadows.Soft;
+                  sun.shadowStrength = .72f;
 
                   sun.transform.rotation =
-                      Quaternion.Euler(50, -30, 0);
+                      Quaternion.Euler(45,-35,0);
 
-                  var camera = new GameObject("Player");
+                  var b = BoundsOf(castle);
+
+                  float front = b.min.z-4.5f;
+
+                  var spawn =
+                      new Vector3(0,0,front-8);
+
+                  var gathering =
+                      new Vector3(0,0,front-1);
+
+                  var richard = Actor(
+                      baseModel,"Richard",
+                      new Vector3(-2,0,front-3),
+                      new Color(.34f,.56f,.70f),
+                      new Color(.24f,.27f,.29f),true);
+
+                  var finn = Actor(
+                      baseModel,"Finn",
+                      new Vector3(2,0,front-3),
+                      new Color(.64f,.63f,.28f),
+                      new Color(.82f,.66f,.15f),true);
+
+                  var a = Actor(
+                      baseModel,"Soldier A",
+                      new Vector3(-4,0,front-5),
+                      new Color(.37f,.52f,.34f),
+                      new Color(.31f,.37f,.24f),true);
+
+                  var d = Actor(
+                      baseModel,"Soldier B",
+                      new Vector3(4,0,front-5),
+                      new Color(.37f,.52f,.34f),
+                      new Color(.31f,.37f,.24f),true);
+
+                  var newborn = FindEnemy(
+                      new[]{"newborn","new born"},
+                      new[]{"bull","berserk","general","ranged"});
+
+                  var bullAsset = FindEnemy(
+                      new[]{"bull"},Array.Empty<string>());
+
+                  var bersAsset = FindEnemy(
+                      new[]{"berserk"},new[]{"bull"});
+
+                  bool approx =
+                      !newborn || !bullAsset || !bersAsset;
+
+                  if(!newborn)
+                  {
+                      report.Add(
+                          "WARNING: newborn not identified, temporary base model");
+
+                      newborn = baseModel;
+                  }
+
+                  if(!bullAsset)
+                  {
+                      report.Add(
+                          "WARNING: bull not identified, temporary base model");
+
+                      bullAsset = baseModel;
+                  }
+
+                  if(!bersAsset)
+                  {
+                      report.Add(
+                          "WARNING: berserker not identified, temporary base model");
+
+                      bersAsset = baseModel;
+                  }
+
+                  var crowd = new Transform[20];
+
+                  for(int i=0;i<crowd.Length;i++)
+                  {
+                      crowd[i] = Actor(
+                          newborn,"Newborn "+i,
+                          gathering,
+                          new Color(.47f,.42f,.43f),
+                          Color.black,false,1.6f,
+                          newborn==baseModel?"tubby":"survival");
+                  }
+
+                  var bull = Actor(
+                      bullAsset,"Bull",gathering,
+                      new Color(.40f,.34f,.36f),
+                      Color.black,false,2.5f,
+                      bullAsset==baseModel?"tubby":"survival");
+
+                  var bers = Actor(
+                      bersAsset,"Berserker",gathering,
+                      new Color(.48f,.39f,.39f),
+                      Color.black,false,2.2f,
+                      bersAsset==baseModel?"tubby":"survival");
+
+                  var player = new GameObject("Player");
+
+                  player.layer = 2;
+                  player.transform.position = spawn;
+
+                  var cc =
+                      player.AddComponent<CharacterController>();
+
+                  cc.height = 1.8f;
+                  cc.radius = .32f;
+                  cc.center = new Vector3(0,.9f,0);
+                  cc.stepOffset = .25f;
+                  cc.skinWidth = .03f;
+
+                  var camera = new GameObject("Camera");
+
+                  camera.transform.SetParent(
+                      player.transform,false);
+
+                  camera.transform.localPosition =
+                      new Vector3(0,1.55f,0);
 
                   var cam = camera.AddComponent<Camera>();
 
@@ -374,21 +1711,89 @@ jobs:
                       CameraClearFlags.SolidColor;
 
                   cam.backgroundColor =
-                      new Color(0.15f, 0.19f, 0.25f);
+                      RenderSettings.fogColor;
+
+                  cam.nearClipPlane = .045f;
+                  cam.farClipPlane = 100;
+                  cam.fieldOfView = 65;
+                  cam.allowMSAA = true;
 
                   camera.AddComponent<AudioListener>();
-                  camera.AddComponent<WCAPlayer>();
 
-                  camera.transform.position =
-                      new Vector3(0, 1.7f, -32);
+                  var light = new GameObject("Flashlight");
+
+                  light.transform.SetParent(
+                      camera.transform,false);
+
+                  var torch = light.AddComponent<Light>();
+
+                  torch.type = LightType.Spot;
+                  torch.range = 22;
+                  torch.spotAngle = 52;
+                  torch.intensity = 3;
+                  torch.enabled = false;
+
+                  var avatar = Actor(
+                      baseModel,"Player avatar",spawn,
+                      new Color(.40f,.49f,.35f),
+                      new Color(.25f,.29f,.22f),true);
+
+                  avatar.SetParent(player.transform,true);
+                  avatar.localPosition = Vector3.zero;
+                  avatar.gameObject.SetActive(false);
+
+                  var chapter =
+                      player.AddComponent<WCAChapter>();
+
+                  chapter.body = cc;
+                  chapter.view = cam;
+                  chapter.torch = torch;
+                  chapter.richard = richard;
+                  chapter.finn = finn;
+                  chapter.soldierA = a;
+                  chapter.soldierB = d;
+                  chapter.crowd = crowd;
+                  chapter.bull = bull;
+                  chapter.berserker = bers;
+                  chapter.spawn = spawn;
+                  chapter.gathering = gathering;
+                  chapter.actorRoots = roots.ToArray();
+                  chapter.actorVisuals = visuals.ToArray();
+                  chapter.approximateEnemies = approx;
+                  chapter.avatar = avatar;
+
+                  var fxShader =
+                      Shader.Find("Sprites/Default");
+
+                  if(!fxShader)
+                      throw new Exception(
+                          "Scene effects shader not found");
+
+                  var fxMat = new Material(fxShader);
+
+                  AssetDatabase.CreateAsset(
+                      fxMat,
+                      "Assets/Generated/scene-flash.mat");
+
+                  chapter.sceneFxMaterial = fxMat;
+
+                  report.Add(
+                      "Staged cartoon scene effects: enabled; no player combat");
 
                   Directory.CreateDirectory("Assets/Scenes");
 
-                  string scenePath =
+                  string path =
                       "Assets/Scenes/Fortress.unity";
 
-                  EditorSceneManager.SaveScene(
-                      scene, scenePath);
+                  EditorSceneManager.SaveScene(scene,path);
+
+                  AssetDatabase.SaveAssets();
+
+                  File.WriteAllLines(
+                      "chapter-report.txt",report);
+
+                  foreach(var line in report)
+                      Debug.Log(line);
 
                   PlayerSettings.productName =
                       "What Comes After";
@@ -396,7 +1801,9 @@ jobs:
                   PlayerSettings.companyName =
                       "WCA Fan Project";
 
-                  PlayerSettings.bundleVersion = "0.3.3";
+                  PlayerSettings.bundleVersion = "1.0.2";
+
+                  PlayerSettings.iOS.buildNumber = "102";
 
                   PlayerSettings.defaultInterfaceOrientation =
                       UIOrientation.LandscapeLeft;
@@ -408,34 +1815,27 @@ jobs:
                   PlayerSettings.iOS.targetOSVersionString =
                       "16.0";
 
-                  Directory.CreateDirectory("build/iOS");
-
-                  var report = BuildPipeline.BuildPlayer(
-                      new[]{scenePath},
+                  var result = BuildPipeline.BuildPlayer(
+                      new[]{path},
                       "build/iOS/WCA",
                       BuildTarget.iOS,
                       BuildOptions.None);
 
-                  if (report.summary.result !=
-                      BuildResult.Succeeded)
-                  {
-                      throw new Exception("Unity build failed");
-                  }
-
-                  Debug.Log("UNITY IOS BUILD COMPLETE");
+                  if(result.summary.result !=
+                     BuildResult.Succeeded)
+                      throw new Exception(
+                          "Unity iOS build failed");
               }
           }
           EOF
 
-      - name: Setup Node
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: '24'
 
       - name: Install Unity CLI
         run: |
           npm install -g @rage-against-the-pixel/unity-cli
-          unity-cli --version
 
       - name: Install Unity
         run: |
@@ -472,12 +1872,15 @@ jobs:
             --license personal \
             --when auto
 
-      - name: Save Unity logs
+      - name: Save import and build reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: WCA-V0.3.3-UNITY-LOGS
-          path: Builds/Logs/
+          name: WCA-V1.0.2-REPORTS
+          path: |
+            Builds/Logs/
+            model-inventory.txt
+            chapter-report.txt
           if-no-files-found: warn
 
       - name: Build Xcode application
@@ -499,19 +1902,19 @@ jobs:
 
           APP=$(find \
             "$RUNNER_TEMP/WCA/Build/Products/Release-iphoneos" \
-            -maxdepth 1 -name "*.app" -print -quit)
+            -maxdepth 1 -name '*.app' -print -quit)
 
           test -n "$APP"
 
           cp -R "$APP" Payload/
 
-          zip -qry WCA-V0.3.3-DEMO.ipa Payload
+          zip -qry WCA-V1.0.2-CHAPTER-1.ipa Payload
 
-          ls -lh WCA-V0.3.3-DEMO.ipa
+          ls -lh WCA-V1.0.2-CHAPTER-1.ipa
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: WCA-V0.3.3-FIRST-IPA
-          path: WCA-V0.3.3-DEMO.ipa
+          name: WCA-V1.0.2-CHAPTER-1-TEST
+          path: WCA-V1.0.2-CHAPTER-1.ipa
           if-no-files-found: error
