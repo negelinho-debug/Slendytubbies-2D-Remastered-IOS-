@@ -1,4 +1,4 @@
-name: WCA V0.3.1 - RETURN LICENSE FIX
+name: WCA V0.3.2 - PACKAGE FIX
 
 on:
   workflow_dispatch:
@@ -19,10 +19,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p downloads
+
           gh release download models-v1 \
             --repo "$GITHUB_REPOSITORY" \
             --dir downloads \
             --pattern "*.zip"
+
+          ls -lh downloads
 
       - name: Create Unity project
         run: |
@@ -42,7 +45,6 @@ jobs:
               "com.unity.modules.animation": "1.0.0",
               "com.unity.modules.physics": "1.0.0",
               "com.unity.modules.imgui": "1.0.0",
-              "com.unity.modules.inputlegacy": "1.0.0",
               "com.unity.modules.imageconversion": "1.0.0",
               "com.unity.modules.unitywebrequest": "1.0.0",
               "com.unity.modules.unitywebrequesttexture": "1.0.0",
@@ -50,6 +52,8 @@ jobs:
             }
           }
           EOF
+
+          rm -f Packages/packages-lock.json
 
           python3 <<'PY'
           import zipfile
@@ -88,7 +92,9 @@ jobs:
               bool started;
               float yaw;
               float pitch;
+
               int moveFinger = -1;
+
               Vector2 origin;
               Vector2 movement;
 
@@ -148,15 +154,17 @@ jobs:
               void OnGUI()
               {
                   GUI.matrix = Matrix4x4.Scale(
-                      new Vector3(Screen.width / 844f,
-                                  Screen.height / 390f, 1));
+                      new Vector3(
+                          Screen.width / 844f,
+                          Screen.height / 390f, 1));
 
                   GUI.skin.label.fontSize = 22;
                   GUI.skin.button.fontSize = 18;
 
                   if (!started)
                   {
-                      GUI.Box(new Rect(0, 0, 844, 390), "");
+                      GUI.Box(
+                          new Rect(0, 0, 844, 390), "");
 
                       GUI.Label(
                           new Rect(30, 30, 780, 40),
@@ -171,7 +179,7 @@ jobs:
 
                       GUI.Label(
                           new Rect(35, 340, 600, 35),
-                          "V0.3.1 - Technical Demo");
+                          "V0.3.2 - Technical Demo");
                   }
                   else
                   {
@@ -224,6 +232,8 @@ jobs:
                       throw new Exception(
                           "Missing model: " + folder);
 
+                  Debug.Log("Loading model: " + path);
+
                   GameObject asset =
                       AssetDatabase.LoadAssetAtPath<GameObject>(path);
 
@@ -238,7 +248,8 @@ jobs:
                       model.GetComponentsInChildren<Renderer>();
 
                   if (renderers.Length == 0)
-                      throw new Exception("No meshes: " + path);
+                      throw new Exception(
+                          "No meshes: " + path);
 
                   Bounds b = renderers[0].bounds;
 
@@ -305,10 +316,14 @@ jobs:
                   var camera = new GameObject("Player");
 
                   var cam = camera.AddComponent<Camera>();
-                  cam.clearFlags = CameraClearFlags.SolidColor;
+
+                  cam.clearFlags =
+                      CameraClearFlags.SolidColor;
+
                   cam.backgroundColor =
                       new Color(0.15f, 0.19f, 0.25f);
 
+                  camera.AddComponent<AudioListener>();
                   camera.AddComponent<WCAPlayer>();
 
                   camera.transform.position =
@@ -328,7 +343,7 @@ jobs:
                   PlayerSettings.companyName =
                       "WCA Fan Project";
 
-                  PlayerSettings.bundleVersion = "0.3.1";
+                  PlayerSettings.bundleVersion = "0.3.2";
 
                   PlayerSettings.defaultInterfaceOrientation =
                       UIOrientation.LandscapeLeft;
@@ -402,6 +417,14 @@ jobs:
             --license personal \
             --when auto
 
+      - name: Save Unity logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: WCA-V0.3.2-UNITY-LOGS
+          path: Builds/Logs/
+          if-no-files-found: warn
+
       - name: Build Xcode application
         run: |
           xcodebuild \
@@ -427,11 +450,13 @@ jobs:
 
           cp -R "$APP" Payload/
 
-          zip -qry WCA-V0.3.1-DEMO.ipa Payload
+          zip -qry WCA-V0.3.2-DEMO.ipa Payload
+
+          ls -lh WCA-V0.3.2-DEMO.ipa
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: WCA-V0.3.1-FIRST-IPA
-          path: WCA-V0.3.1-DEMO.ipa
+          name: WCA-V0.3.2-FIRST-IPA
+          path: WCA-V0.3.2-DEMO.ipa
           if-no-files-found: error
