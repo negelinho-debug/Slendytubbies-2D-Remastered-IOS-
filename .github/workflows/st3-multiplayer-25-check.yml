@@ -1,375 +1,282 @@
-
-name: ST3 Multiplayer 2.5 - Preflight x86
+name: ST3 FishNet iOS V0.1
 
 on:
   workflow_dispatch:
-    inputs:
-      source_url:
-        description: "Alternative download URL (optional)"
-        required: false
-        type: string
-
-permissions:
-  contents: read
 
 jobs:
-  preflight:
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-
-    env:
-      SOURCE_URL: ${{ inputs.source_url }}
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v4
 
-      - name: Prepare folders
+      - name: Install tools
         run: |
-          mkdir -p original reports
+          brew install xcodegen
+          command -v pod || brew install cocoapods
+          git lfs install
 
-          python3 -m pip install gdown==5.2.0
-
-      - name: Download official ST3 2.5 x86
+      - name: Download WebGL
         run: |
-          set -euo pipefail
+          git clone --depth 1 \
+            https://github.com/nobrowebport/S3OnlinePort.git source
 
-          URL="$SOURCE_URL"
+          git -C source lfs pull
+          mkdir -p App/Web
 
-          if [ -z "$URL" ]; then
+          cp source/index.html App/Web/
+          cp source/S3WebGL.* App/Web/
 
-            URL="https://drive.google.com/file/d/13Gt_864N1tWFMSz-fSwF6t4FXeop-XdO/view"
-
-          fi
-
-          gdown --fuzzy "$URL" \
-            -O original/game.archive
-
-          test -s original/game.archive
-
-          ls -lh original/game.archive
-
-          echo "Download completed"
-
-      - name: Inspect original Unity game
+      - name: Check and patch WebGL
         run: |
-          python3 - <<'PY'
-          import re
-          import zipfile
-          import hashlib
+          python3 <<'PY'
           from pathlib import Path
 
-          archive = Path(
-              "original/game.archive"
+          root = Path("App/Web")
+
+          files = [
+              "index.html",
+              "S3WebGL.data",
+              "S3WebGL.wasm",
+              "S3WebGL.loader.js",
+              "S3WebGL.framework.js"
+          ]
+
+          for name in files:
+              p = root / name
+              assert p.exists(), f"Missing: {name}"
+              with p.open("rb") as f:
+                  header = f.read(128)
+              assert not header.startswith(
+                  b"version https://git-lfs"
+              ), f"LFS error: {name}"
+              print(name, p.stat().st_size)
+
+          p = root / "index.html"
+          text = p.read_text()
+
+          text = text.replace(
+              "https://nobrowebport.github.io/S3OnlinePort/",
+              "./"
           )
 
-          report = []
-
-          def log(message):
-              print(message, flush=True)
-              report.append(str(message))
-
-          if not zipfile.is_zipfile(archive):
-              raise RuntimeError(
-                  "Downloaded file is not ZIP"
-              )
-
-          log("ST3 MULTIPLAYER 2.5 x86")
-          log("Requested version: 2.5")
-
-          with zipfile.ZipFile(archive) as z:
-
-              files = [
-                  item for item in z.infolist()
-                  if not item.is_dir()
-              ]
-
-              names = [
-                  item.filename
-                  for item in files
-              ]
-
-              size = archive.stat().st_size
-
-              extracted = sum(
-                  item.file_size
-                  for item in files
-              )
-
-              log(
-                  f"Archive size: "
-                  f"{size / 1048576:.2f} MiB"
-              )
-
-              log(
-                  f"Extracted size: "
-                  f"{extracted / 1048576:.2f} MiB"
-              )
-
-              log(f"Files: {len(names)}")
-
-              Path(
-                  "reports/files.txt"
-              ).write_text(
-                  "\n".join(names)
-              )
-
-              log("")
-              log("=== SCRIPT BACKEND ===")
-
-              managed = [
-                  n for n in names
-                  if "/managed/" in n.lower()
-                  and n.lower().endswith(".dll")
-              ]
-
-              gameplay = [
-                  n for n in managed
-                  if n.lower().endswith(
-                      "/assembly-csharp.dll"
-                  )
-              ]
-
-              il2cpp = [
-                  n for n in names
-                  if n.lower().endswith((
-                      "gameassembly.dll",
-                      "global-metadata.dat",
-                      "libil2cpp.so"
-                  ))
-              ]
-
-              if il2cpp:
-                  backend = "IL2CPP"
-              elif gameplay:
-                  backend = "Mono"
-              else:
-                  backend = "Unknown"
-
-              log("Backend: " + backend)
-
-              Path(
-                  "reports/backend.txt"
-              ).write_text(backend)
-
-              for dll in gameplay:
-
-                  log(
-                      "Original gameplay DLL: "
-                      + dll
-                  )
-
-                  log(
-                      "DLL bytes: "
-                      + str(
-                          z.getinfo(dll).file_size
-                      )
-                  )
-
-              for item in il2cpp:
-                  log("IL2CPP: " + item)
-
-              log("")
-              log("=== UNITY VERSION ===")
-
-              pattern = re.compile(
-                  rb"\b(?:20\d{2}|6000|[3-6])"
-                  rb"\.\d+\.\d+[abfp]\d+\b"
-              )
-
-              versions = set()
-
-              for name in names:
-
-                  if not name.lower().endswith((
-                      "/globalgamemanagers",
-                      "/globalgamemanagers.assets",
-                      "/resources.assets",
-                      "/data.unity3d",
-                      "/maindata"
-                  )):
-                      continue
-
-                  with z.open(name) as f:
-                      data = f.read(4194304)
-
-                  for version in pattern.findall(
-                      data
-                  ):
-                      versions.add(
-                          version.decode()
-                      )
-
-              for version in sorted(versions):
-                  log("Unity candidate: " + version)
-
-              if not versions:
-                  log("Unity version: UNKNOWN")
-
-              log("")
-              log("=== SCENES ===")
-
-              scenes = [
-                  n for n in names
-                  if re.search(
-                      r"/level\d+$",
-                      n,
-                      re.I
-                  )
-              ]
-
-              for scene in scenes:
-                  log(scene)
-
-              log(
-                  f"Standalone scene files: "
-                  f"{len(scenes)}"
-              )
-
-              log("")
-              log("=== MANAGED DLLS ===")
-
-              for dll in managed:
-                  log(dll)
-
-              log("")
-              log("=== NATIVE PLUGINS ===")
-
-              native = [
-                  n for n in names
-                  if "/plugins/" in n.lower()
-                  and n.lower().endswith((
-                      ".dll",
-                      ".so",
-                      ".dylib",
-                      ".bundle"
-                  ))
-                  and n not in managed
-              ]
-
-              for dll in native:
-                  log(dll)
-
-              log("")
-              log("=== ARCHIVE INTEGRITY ===")
-
-              bad = z.testzip()
-
-              if bad:
-                  raise RuntimeError(
-                      "Corrupt archive: " + bad
-                  )
-
-              log("ZIP integrity: OK")
-
-          digest = hashlib.sha256()
-
-          with archive.open("rb") as f:
-
-              for chunk in iter(
-                  lambda: f.read(4194304),
-                  b""
-              ):
-                  digest.update(chunk)
-
-          sha = digest.hexdigest()
-
-          log("SHA256: " + sha)
-
-          old = (
-              "597848bacaddb1e9d0e682ca584ffde3"
-              "fb91a422af5b4e9216d3dee05263efbf"
+          text = text.replace(
+              "https://media.githubusercontent.com/media/nobrowebport/S3OnlinePort/main/",
+              "./"
           )
 
-          log("")
-          log("=== COMPARISON ===")
+          diagnostics = """
+          <script>
+          window.addEventListener('error', function(e) {
+              const box = document.getElementById('error-text');
+              if(box) box.textContent = e.message || 'Resource error';
+          });
 
-          if sha == old:
-              log("Same archive as previous ST3")
-          else:
-              log("Different archive")
+          window.addEventListener('unhandledrejection', function(e) {
+              const box = document.getElementById('error-text');
+              if(box) box.textContent = String(e.reason);
+          });
+          </script>
+          """
 
-          log("")
-          log("=== PORT RESULT ===")
-
-          if backend == "Mono" and versions:
-
-              log("MONO GAMEPLAY DLL FOUND")
-              log("READY FOR RECOVERY ANALYSIS")
-
-          elif backend == "IL2CPP":
-
-              log("IL2CPP DETECTED")
-              log("Original Mono DLL unavailable")
-              log("Do not start IPA yet")
-
-          else:
-
-              log("ADDITIONAL INSPECTION REQUIRED")
-
-          log("Exact game version: not verified")
-          log("Multiplayer compatibility: not tested")
-          log("iOS compatibility: not tested")
-
-          Path(
-              "reports/preflight.txt"
-          ).write_text(
-              "\n".join(report) + "\n"
+          text = text.replace(
+              "</head>", diagnostics + "</head>"
           )
 
-          print("PREFLIGHT COMPLETED")
+          p.write_text(text)
           PY
 
-      - name: Decide whether to preserve archive
-        id: result
+      - name: Create iOS application
         run: |
-          BACKEND=$(cat reports/backend.txt)
+          cat > App/main.m <<'EOF'
+          #import <UIKit/UIKit.h>
+          #import <WebKit/WebKit.h>
+          #import <GCDWebServer/GCDWebServer.h>
 
-          if [ "$BACKEND" = "Mono" ]; then
+          @interface AppDelegate : UIResponder
+          <UIApplicationDelegate, WKNavigationDelegate>
 
-            echo "mono=true" >> "$GITHUB_OUTPUT"
+          @property(nonatomic,strong) UIWindow *window;
+          @property(nonatomic,strong) WKWebView *web;
+          @property(nonatomic,strong) GCDWebServer *server;
 
-          else
+          @end
 
-            echo "mono=false" >> "$GITHUB_OUTPUT"
+          @implementation AppDelegate
 
-          fi
+          - (BOOL)application:(UIApplication *)application
+          didFinishLaunchingWithOptions:(NSDictionary *)options {
 
-      - name: Save original Mono game
-        if: steps.result.outputs.mono == 'true'
+              self.window = [[UIWindow alloc]
+                  initWithFrame:UIScreen.mainScreen.bounds];
+
+              UIViewController *vc = [UIViewController new];
+              vc.view.backgroundColor = UIColor.blackColor;
+              self.window.rootViewController = vc;
+              [self.window makeKeyAndVisible];
+
+              NSString *path = [
+                  NSBundle.mainBundle.resourcePath
+                  stringByAppendingPathComponent:@"Web"
+              ];
+
+              self.server = [GCDWebServer new];
+
+              [self.server addGETHandlerForBasePath:@"/"
+                  directoryPath:path
+                  indexFilename:@"index.html"
+                  cacheAge:0
+                  allowRangeRequests:YES];
+
+              NSError *error = nil;
+
+              BOOL started = [self.server startWithOptions:@{
+                  GCDWebServerOption_Port: @18765,
+                  GCDWebServerOption_BindToLocalhost: @YES
+              } error:&error];
+
+              if (!started) {
+                  UILabel *label = [[UILabel alloc]
+                      initWithFrame:vc.view.bounds];
+                  label.textColor = UIColor.whiteColor;
+                  label.numberOfLines = 0;
+                  label.text = error.localizedDescription;
+                  [vc.view addSubview:label];
+                  return YES;
+              }
+
+              WKWebViewConfiguration *config =
+                  [WKWebViewConfiguration new];
+
+              config.allowsInlineMediaPlayback = YES;
+              config.mediaTypesRequiringUserActionForPlayback =
+                  WKAudiovisualMediaTypeNone;
+
+              self.web = [[WKWebView alloc]
+                  initWithFrame:vc.view.bounds
+                  configuration:config];
+
+              self.web.navigationDelegate = self;
+              self.web.autoresizingMask =
+                  UIViewAutoresizingFlexibleWidth |
+                  UIViewAutoresizingFlexibleHeight;
+
+              self.web.scrollView.scrollEnabled = NO;
+              self.web.scrollView.bounces = NO;
+
+              [vc.view addSubview:self.web];
+
+              NSURL *url = [NSURL URLWithString:
+                  @"http://localhost:18765/index.html"];
+
+              [self.web loadRequest:
+                  [NSURLRequest requestWithURL:url]];
+
+              return YES;
+          }
+
+          - (void)webViewWebContentProcessDidTerminate:
+              (WKWebView *)webView {
+
+              [webView loadHTMLString:
+                  @"<body style='background:black;color:white'>"
+                  @"WebGL process terminated. Possible RAM limit."
+                  @"</body>"
+                  baseURL:nil];
+          }
+
+          @end
+
+          int main(int argc, char *argv[]) {
+              @autoreleasepool {
+                  return UIApplicationMain(
+                      argc, argv, nil,
+                      NSStringFromClass([AppDelegate class])
+                  );
+              }
+          }
+          EOF
+
+      - name: Generate Xcode project
+        run: |
+          cat > project.yml <<'EOF'
+          name: ST3
+          options:
+            deploymentTarget:
+              iOS: "16.0"
+
+          targets:
+            ST3:
+              type: application
+              platform: iOS
+
+              sources:
+                - path: App/main.m
+                - path: App/Web
+                  type: folder
+                  buildPhase: resources
+
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.st3.fishnet.ios
+                  CODE_SIGNING_ALLOWED: NO
+                  CLANG_ENABLE_OBJC_ARC: YES
+                  TARGETED_DEVICE_FAMILY: "1,2"
+
+              info:
+                path: Info.plist
+                properties:
+                  CFBundleDisplayName: ST3 FishNet
+                  CFBundleShortVersionString: "0.1"
+                  CFBundleVersion: "1"
+                  UIRequiresFullScreen: true
+                  UIStatusBarHidden: true
+                  UILaunchScreen: {}
+                  UISupportedInterfaceOrientations:
+                    - UIInterfaceOrientationLandscapeLeft
+                    - UIInterfaceOrientationLandscapeRight
+                  NSAppTransportSecurity:
+                    NSAllowsLocalNetworking: true
+
+              dependencies:
+                - sdk: WebKit.framework
+          EOF
+
+          xcodegen generate
+
+          cat > Podfile <<'EOF'
+          platform :ios, '16.0'
+          target 'ST3' do
+            pod 'GCDWebServer', '3.5.4'
+          end
+          EOF
+
+          pod install
+
+      - name: Build IPA
+        run: |
+          xcodebuild \
+            -workspace ST3.xcworkspace \
+            -scheme ST3 \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath out \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+
+          mkdir -p Payload
+
+          cp -R \
+            out/Build/Products/Release-iphoneos/ST3.app \
+            Payload/
+
+          zip -qry ST3-FishNet-V0.1.ipa Payload
+
+      - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: ST3-25-x86-Original
-          path: original/game.archive
+          name: ST3-FishNet-iOS-V0.1
+          path: ST3-FishNet-V0.1.ipa
           compression-level: 0
-          retention-days: 14
-          if-no-files-found: error
-
-      - name: Upload preflight report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ST3-25-x86-Preflight
-          path: reports/
-          retention-days: 14
-
-      - name: Show final result
-        if: always()
-        run: |
-          echo "# ST3 Multiplayer 2.5 x86" \
-            >> "$GITHUB_STEP_SUMMARY"
-
-          if [ -f reports/preflight.txt ]; then
-
-            echo '```' >> "$GITHUB_STEP_SUMMARY"
-
-            cat reports/preflight.txt \
-              >> "$GITHUB_STEP_SUMMARY"
-
-            echo '```' >> "$GITHUB_STEP_SUMMARY"
-
-          else
-
-            echo "Download or inspection failed" \
-              >> "$GITHUB_STEP_SUMMARY"
-
-          fi
