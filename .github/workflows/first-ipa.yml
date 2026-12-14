@@ -1,4 +1,4 @@
-name: WCA V0.3.2 - PACKAGE FIX
+name: WCA V0.3.3 - MODEL NAME FIX
 
 on:
   workflow_dispatch:
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download models
+      - name: Download and rename models
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -25,7 +25,13 @@ jobs:
             --dir downloads \
             --pattern "*.zip"
 
-          ls -lh downloads
+          cd downloads
+
+          mv slendytubbies-iii-action-tubby-mixamo-rig.zip tubby.zip
+          mv slendytubbies-3-survival-pack-model-port.zip survival.zip
+          mv slendytubbies-iii-more-anims.zip animations.zip
+
+          ls -lh
 
       - name: Create Unity project
         run: |
@@ -59,10 +65,12 @@ jobs:
           import zipfile
           from pathlib import Path
 
-          allowed = {
-              ".fbx", ".gltf", ".glb", ".obj",
+          formats = {".fbx", ".gltf", ".glb", ".obj"}
+
+          allowed = formats | {
               ".mtl", ".bin", ".png", ".jpg",
-              ".jpeg", ".tga", ".bmp", ".txt"
+              ".jpeg", ".tga", ".bmp", ".txt",
+              ".psd", ".tif", ".tiff", ".exr"
           }
 
           for archive in Path("downloads").glob("*.zip"):
@@ -76,10 +84,29 @@ jobs:
                       if not dest.is_relative_to(target.resolve()):
                           raise RuntimeError("Unsafe archive path")
 
-                      if dest.suffix.lower() in allowed:
+                      if not item.is_dir() and dest.suffix.lower() in allowed:
                           z.extract(item, target)
 
-              print("Imported:", archive.name)
+              print("Extracted:", archive.name)
+
+              models = [
+                  p for p in target.rglob("*")
+                  if p.suffix.lower() in formats
+              ]
+
+              for model in models:
+                  print("MODEL FOUND:", model)
+
+              if archive.stem in ("fortress", "tubby") and not models:
+                  raise RuntimeError(
+                      "No supported 3D files in " + archive.name
+                  )
+
+          for required in ("fortress", "tubby"):
+              if not (Path("Assets/Models") / required).is_dir():
+                  raise RuntimeError("Missing folder: " + required)
+
+          print("MODEL CHECK COMPLETE")
           PY
 
       - name: Create mobile controls
@@ -138,6 +165,12 @@ jobs:
                       }
                   }
 
+                  if (Input.touchCount == 0)
+                  {
+                      moveFinger = -1;
+                      movement = Vector2.zero;
+                  }
+
                   pitch = Mathf.Clamp(pitch, -80f, 80f);
 
                   transform.rotation =
@@ -179,7 +212,7 @@ jobs:
 
                       GUI.Label(
                           new Rect(35, 340, 600, 35),
-                          "V0.3.2 - Technical Demo");
+                          "V0.3.3 - Technical Demo");
                   }
                   else
                   {
@@ -218,38 +251,56 @@ jobs:
                   float size,
                   Vector3 position)
               {
-                  string path = AssetDatabase.GetAllAssetPaths()
-                      .FirstOrDefault(p =>
+                  string[] formats = {
+                      ".fbx", ".gltf", ".glb", ".obj"
+                  };
+
+                  var paths = AssetDatabase.GetAllAssetPaths()
+                      .Where(p =>
                           p.StartsWith(
                               "Assets/Models/" + folder + "/",
                               StringComparison.OrdinalIgnoreCase)
-                          && new[]{
-                              ".fbx", ".gltf", ".glb", ".obj"
-                          }.Contains(
-                              Path.GetExtension(p).ToLower()));
+                          && formats.Contains(
+                              Path.GetExtension(p).ToLower()))
+                      .ToArray();
 
-                  if (path == null)
+                  if (paths.Length == 0)
                       throw new Exception(
                           "Missing model: " + folder);
 
-                  Debug.Log("Loading model: " + path);
+                  GameObject asset = null;
+                  string selectedPath = null;
 
-                  GameObject asset =
-                      AssetDatabase.LoadAssetAtPath<GameObject>(path);
+                  foreach (string path in paths)
+                  {
+                      Debug.Log("Trying model: " + path);
+
+                      var candidate =
+                          AssetDatabase.LoadAssetAtPath<GameObject>(path);
+
+                      if (candidate == null)
+                          continue;
+
+                      if (candidate.GetComponentsInChildren<Renderer>(true)
+                          .Length == 0)
+                          continue;
+
+                      asset = candidate;
+                      selectedPath = path;
+                      break;
+                  }
 
                   if (asset == null)
                       throw new Exception(
-                          "Import failed: " + path);
+                          "No importable model in: " + folder);
+
+                  Debug.Log("Selected model: " + selectedPath);
 
                   GameObject model =
                       UnityEngine.Object.Instantiate(asset);
 
                   var renderers =
-                      model.GetComponentsInChildren<Renderer>();
-
-                  if (renderers.Length == 0)
-                      throw new Exception(
-                          "No meshes: " + path);
+                      model.GetComponentsInChildren<Renderer>(true);
 
                   Bounds b = renderers[0].bounds;
 
@@ -274,6 +325,8 @@ jobs:
                           b.center.x,
                           b.min.y,
                           b.center.z);
+
+                  model.name = folder;
 
                   return model;
               }
@@ -343,7 +396,7 @@ jobs:
                   PlayerSettings.companyName =
                       "WCA Fan Project";
 
-                  PlayerSettings.bundleVersion = "0.3.2";
+                  PlayerSettings.bundleVersion = "0.3.3";
 
                   PlayerSettings.defaultInterfaceOrientation =
                       UIOrientation.LandscapeLeft;
@@ -368,6 +421,8 @@ jobs:
                   {
                       throw new Exception("Unity build failed");
                   }
+
+                  Debug.Log("UNITY IOS BUILD COMPLETE");
               }
           }
           EOF
@@ -421,7 +476,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: WCA-V0.3.2-UNITY-LOGS
+          name: WCA-V0.3.3-UNITY-LOGS
           path: Builds/Logs/
           if-no-files-found: warn
 
@@ -450,13 +505,13 @@ jobs:
 
           cp -R "$APP" Payload/
 
-          zip -qry WCA-V0.3.2-DEMO.ipa Payload
+          zip -qry WCA-V0.3.3-DEMO.ipa Payload
 
-          ls -lh WCA-V0.3.2-DEMO.ipa
+          ls -lh WCA-V0.3.3-DEMO.ipa
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: WCA-V0.3.2-FIRST-IPA
-          path: WCA-V0.3.2-DEMO.ipa
+          name: WCA-V0.3.3-FIRST-IPA
+          path: WCA-V0.3.3-DEMO.ipa
           if-no-files-found: error
