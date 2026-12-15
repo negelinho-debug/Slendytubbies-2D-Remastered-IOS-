@@ -1,444 +1,133 @@
 
-name: ST3 FishNet iOS V0.2 LOW RAM FIX
+name: GAME STORE V1.0
 
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: game-store-build
+  cancel-in-progress: false
+
 jobs:
   build:
-    runs-on: macos-15
-    timeout-minutes: 60
+    runs-on: macos-15-intel
+    timeout-minutes: 180
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          lfs: true
 
-      - name: Install tools
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install Unity CLI
         run: |
-          brew install xcodegen
-          command -v pod || brew install cocoapods
-          git lfs install
+          npm install -g @rage-against-the-pixel/unity-cli@4.2.2
+          unity-cli --version
 
-      - name: Download WebGL
+      - name: Check Unity Project
         run: |
-          git clone --depth 1 \
-            https://github.com/nobrowebport/S3OnlinePort.git source
+          test -f ProjectSettings/ProjectVersion.txt
+          test -f Packages/manifest.json
+          test -d Assets
+          mkdir -p Builds Logs
 
-          git -C source lfs pull
-
-          mkdir -p App/Web
-          cp source/S3WebGL.* App/Web/
-
-          python3 <<'PY'
-          from pathlib import Path
-
-          for ext in ["data", "wasm", "loader.js", "framework.js"]:
-              p = Path("App/Web/S3WebGL." + ext)
-              assert p.exists(), f"Missing: {p}"
-              with p.open("rb") as f:
-                  assert not f.read(128).startswith(
-                      b"version https://git-lfs"
-                  ), f"LFS error: {p}"
-              print(p.name, round(p.stat().st_size / 1048576, 2), "MB")
-          PY
-
-      - name: Create LOW RAM loader
+      - name: Install Unity Editor
         run: |
-          cat > App/Web/index.html <<'EOF'
-          <!DOCTYPE html>
-          <html>
-          <head>
-          <meta charset="utf-8">
-          <meta name="viewport"
-            content="width=device-width,initial-scale=1">
-          <style>
-          html,body {
-            margin:0;
-            background:black;
-            width:100%;
-            height:100%;
-            overflow:hidden;
-            color:white;
-            font-family:Arial;
-          }
-          canvas {
-            width:100vw;
-            height:100vh;
-            display:block;
-          }
-          #status {
-            position:fixed;
-            top:45%;
-            width:100%;
-            text-align:center;
-            font-size:24px;
-          }
-          </style>
-          </head>
-          <body>
+          unity-cli setup-unity \
+            --unity-project "$PWD" \
+            --build-targets iOS,StandaloneWindows64
 
-          <canvas id="game"
-            width="640" height="360"></canvas>
-
-          <div id="status">ST3 V0.2 - Starting...</div>
-
-          <script>
-
-          const canvas = document.getElementById("game");
-          const status = document.getElementById("status");
-
-          function report(message) {
-            console.log(message);
-            if (window.webkit?.messageHandlers?.diagnostic) {
-              window.webkit.messageHandlers.diagnostic
-                .postMessage(String(message));
-            }
-          }
-
-          function fail(message) {
-            status.style.display = "block";
-            status.textContent = String(message);
-            report(message);
-          }
-
-          window.addEventListener("error", e => {
-            fail(e.message || "Resource error");
-          });
-
-          window.addEventListener("unhandledrejection", e => {
-            fail(String(e.reason));
-          });
-
-          canvas.addEventListener("webglcontextlost", () => {
-            fail("WebGL context lost");
-          });
-
-          const originalContext =
-            HTMLCanvasElement.prototype.getContext;
-
-          HTMLCanvasElement.prototype.getContext =
-            function(type, options) {
-
-              if (type.startsWith("webgl") ||
-                  type === "experimental-webgl") {
-
-                report("Creating " + type + " context");
-
-                options = Object.assign({}, options || {}, {
-                  antialias:false,
-                  preserveDrawingBuffer:false
-                });
-              }
-
-              return originalContext.call(this, type, options);
-            };
-
-          const config = {
-            dataUrl:"./S3WebGL.data",
-            frameworkUrl:"./S3WebGL.framework.js",
-            codeUrl:"./S3WebGL.wasm",
-            streamingAssetsUrl:"./StreamingAssets",
-
-            companyName:"DefaultCompany",
-            productName:"Slendytubbies 3",
-            productVersion:"1.0",
-
-            devicePixelRatio:1,
-            matchWebGLToCanvasSize:false
-          };
-
-          report("Resolution: 640x360");
-          report("Loading local Unity files");
-
-          const loader = document.createElement("script");
-          loader.src = "./S3WebGL.loader.js";
-
-          loader.onload = function() {
-
-            report("Unity loader ready");
-
-            let lastProgress = -1;
-
-            createUnityInstance(canvas, config, progress => {
-
-              const percent = Math.round(progress * 100);
-
-              status.textContent = "LOADING... " + percent + "%";
-
-              if (percent !== lastProgress) {
-                report("Loading: " + percent + "%");
-                lastProgress = percent;
-              }
-
-            }).then(instance => {
-
-              window.unityInstance = instance;
-              report("UNITY INITIALIZED");
-              status.style.display = "none";
-
-            }).catch(error => {
-
-              fail("Unity error: " + error);
-
-            });
-          };
-
-          loader.onerror = () => fail("Loader missing");
-
-          document.body.appendChild(loader);
-
-          </script>
-          </body>
-          </html>
-          EOF
-
-      - name: Create native iOS app
+      - name: Activate Unity Personal
+        env:
+          UNITY_USERNAME: ${{ secrets.UNITY_USERNAME || secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
         run: |
-          cat > App/main.m <<'EOF'
-          #import <UIKit/UIKit.h>
-          #import <WebKit/WebKit.h>
-          #import <GCDWebServer/GCDWebServer.h>
+          unity-cli activate-license --license personal
 
-          @interface AppDelegate : UIResponder
-          <UIApplicationDelegate,
-           WKNavigationDelegate,
-           WKScriptMessageHandler>
-
-          @property(nonatomic,strong) UIWindow *window;
-          @property(nonatomic,strong) WKWebView *web;
-          @property(nonatomic,strong) GCDWebServer *server;
-          @property(nonatomic,strong) NSMutableArray *logs;
-
-          @end
-
-          @implementation AppDelegate
-
-          - (BOOL)application:(UIApplication *)app
-          didFinishLaunchingWithOptions:(NSDictionary *)options {
-
-              self.logs = [NSMutableArray new];
-
-              self.window = [[UIWindow alloc]
-                  initWithFrame:UIScreen.mainScreen.bounds];
-
-              UIViewController *vc = [UIViewController new];
-
-              vc.view.backgroundColor = UIColor.blackColor;
-
-              self.window.rootViewController = vc;
-
-              [self.window makeKeyAndVisible];
-
-              NSString *path = [
-                  NSBundle.mainBundle.resourcePath
-                  stringByAppendingPathComponent:@"Web"
-              ];
-
-              self.server = [GCDWebServer new];
-
-              [self.server addGETHandlerForBasePath:@"/"
-                  directoryPath:path
-                  indexFilename:@"index.html"
-                  cacheAge:0
-                  allowRangeRequests:YES];
-
-              NSError *error = nil;
-
-              BOOL started = [self.server startWithOptions:@{
-                  GCDWebServerOption_Port:@18765,
-                  GCDWebServerOption_BindToLocalhost:@YES
-              } error:&error];
-
-              if (!started) {
-                  [self showError:
-                      error.localizedDescription ?: @"Server failed"];
-                  return YES;
-              }
-
-              WKWebViewConfiguration *config =
-                  [WKWebViewConfiguration new];
-
-              config.allowsInlineMediaPlayback = YES;
-
-              config.mediaTypesRequiringUserActionForPlayback =
-                  WKAudiovisualMediaTypeNone;
-
-              [config.userContentController
-                  addScriptMessageHandler:self
-                  name:@"diagnostic"];
-
-              self.web = [[WKWebView alloc]
-                  initWithFrame:vc.view.bounds
-                  configuration:config];
-
-              self.web.navigationDelegate = self;
-
-              self.web.autoresizingMask =
-                  UIViewAutoresizingFlexibleWidth |
-                  UIViewAutoresizingFlexibleHeight;
-
-              self.web.scrollView.scrollEnabled = NO;
-              self.web.scrollView.bounces = NO;
-
-              [vc.view addSubview:self.web];
-
-              [self.web loadRequest:
-                  [NSURLRequest requestWithURL:
-                      [NSURL URLWithString:
-                      @"http://localhost:18765/index.html"]]];
-
-              return YES;
-          }
-
-          - (void)userContentController:
-              (WKUserContentController *)controller
-              didReceiveScriptMessage:(WKScriptMessage *)message {
-
-              [self.logs addObject:
-                  [message.body description]];
-
-              if (self.logs.count > 20) {
-                  [self.logs removeObjectAtIndex:0];
-              }
-          }
-
-          - (void)applicationDidReceiveMemoryWarning:
-              (UIApplication *)application {
-
-              [self.logs addObject:@"iOS MEMORY WARNING"];
-          }
-
-          - (void)showError:(NSString *)message {
-
-              UIView *view =
-                  self.window.rootViewController.view;
-
-              [self.web removeFromSuperview];
-
-              UITextView *log = [[UITextView alloc]
-                  initWithFrame:view.bounds];
-
-              log.autoresizingMask =
-                  UIViewAutoresizingFlexibleWidth |
-                  UIViewAutoresizingFlexibleHeight;
-
-              log.backgroundColor = UIColor.blackColor;
-              log.textColor = UIColor.whiteColor;
-
-              log.font = [UIFont monospacedSystemFontOfSize:14
-                  weight:UIFontWeightRegular];
-
-              log.editable = NO;
-
-              log.text = [NSString stringWithFormat:
-                  @"ST3 V0.2 DIAGNOSTICS\n\n%@\n\n%@",
-                  message,
-                  [self.logs componentsJoinedByString:@"\n"]];
-
-              [view addSubview:log];
-          }
-
-          - (void)webViewWebContentProcessDidTerminate:
-              (WKWebView *)webView {
-
-              [self showError:
-                  @"WebKit terminated. RAM or engine error."];
-          }
-
-          @end
-
-          int main(int argc, char *argv[]) {
-
-              @autoreleasepool {
-
-                  return UIApplicationMain(
-                      argc, argv, nil,
-                      NSStringFromClass([AppDelegate class])
-                  );
-              }
-          }
-          EOF
-
-      - name: Generate Xcode project
+      - name: Download 3D Models and Assets
         run: |
-          cat > project.yml <<'EOF'
-          name: ST3
+          python3 scripts/download_assets.py
 
-          options:
-            deploymentTarget:
-              iOS: "16.0"
+      - name: Build iOS Project
+        run: |
+          unity-cli run --unity-project "$PWD" \
+            -batchmode \
+            -nographics \
+            -quit \
+            -buildTarget iOS \
+            -executeMethod GameStoreBuild.BuildIOS \
+            -logFile "$PWD/Logs/ios.log"
 
-          targets:
-            ST3:
-              type: application
-              platform: iOS
+          test -d Builds/iOS/Unity-iPhone.xcodeproj
 
-              sources:
-                - path: App/main.m
-                - path: App/Web
-                  type: folder
-                  buildPhase: resources
-
-              settings:
-                base:
-                  PRODUCT_BUNDLE_IDENTIFIER: com.st3.fishnet.ios
-                  CODE_SIGNING_ALLOWED: NO
-                  CLANG_ENABLE_OBJC_ARC: YES
-                  TARGETED_DEVICE_FAMILY: "1,2"
-
-              info:
-                path: Info.plist
-                properties:
-                  CFBundleDisplayName: ST3 FishNet
-                  CFBundleShortVersionString: "0.2"
-                  CFBundleVersion: "2"
-                  UIRequiresFullScreen: true
-                  UIStatusBarHidden: true
-                  UILaunchScreen: {}
-                  UISupportedInterfaceOrientations:
-                    - UIInterfaceOrientationLandscapeLeft
-                    - UIInterfaceOrientationLandscapeRight
-                  NSAppTransportSecurity:
-                    NSAllowsLocalNetworking: true
-
-              dependencies:
-                - sdk: WebKit.framework
-          EOF
-
-          xcodegen generate
-
-          cat > Podfile <<'EOF'
-          platform :ios, '16.0'
-
-          target 'ST3' do
-            pod 'GCDWebServer', '3.5.4'
-          end
-          EOF
-
-          pod install
-
-      - name: Build IPA
+      - name: Compile iOS ARM64
         run: |
           xcodebuild \
-            -workspace ST3.xcworkspace \
-            -scheme ST3 \
+            -project Builds/iOS/Unity-iPhone.xcodeproj \
+            -scheme Unity-iPhone \
             -configuration Release \
             -sdk iphoneos \
-            -derivedDataPath out \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath "$PWD/DerivedData" \
+            ARCHS=arm64 \
+            IPHONEOS_DEPLOYMENT_TARGET=16.0 \
             CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
             build
 
+      - name: Package IPA
+        run: |
           mkdir -p Payload
 
-          cp -R \
-            out/Build/Products/Release-iphoneos/ST3.app \
-            Payload/
+          APP=$(find DerivedData/Build/Products/Release-iphoneos \
+            -maxdepth 1 -name "*.app" -print -quit)
 
-          zip -qry ST3-FishNet-V0.2.ipa Payload
+          test -n "$APP"
+          cp -R "$APP" Payload/
+
+          zip -qry GAME-STORE-V1.0-iOS.ipa Payload
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: ST3-FishNet-V0.2-LOW-RAM
-          path: ST3-FishNet-V0.2.ipa
-          compression-level: 0
+          name: GAME-STORE-V1.0-iOS
+          path: GAME-STORE-V1.0-iOS.ipa
+          if-no-files-found: error
+
+      - name: Build Windows
+        run: |
+          unity-cli run --unity-project "$PWD" \
+            -batchmode \
+            -nographics \
+            -quit \
+            -buildTarget StandaloneWindows64 \
+            -executeMethod GameStoreBuild.BuildWindows \
+            -logFile "$PWD/Logs/windows.log"
+
+          test -f Builds/Windows/GAME-STORE.exe
+
+      - name: Upload Windows
+        uses: actions/upload-artifact@v4
+        with:
+          name: GAME-STORE-V1.0-Windows
+          path: Builds/Windows
+          if-no-files-found: error
+
+      - name: Return Unity License
+        if: always()
+        run: |
+          unity-cli return-license --license personal --when auto
+
+      - name: Upload Build Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: GAME-STORE-V1.0-REPORT
+          path: Logs/
