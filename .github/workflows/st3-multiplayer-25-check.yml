@@ -1,5 +1,5 @@
 
-name: GAME STORE V1.0 FIX
+name: GAME STORE GODOT V1.0
 
 on:
   workflow_dispatch:
@@ -9,8 +9,8 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15-intel
-    timeout-minutes: 180
+    runs-on: macos-15
+    timeout-minutes: 120
 
     steps:
       - name: Checkout
@@ -18,90 +18,92 @@ jobs:
         with:
           lfs: true
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-
-      - name: Install Unity CLI
+      - name: Install Godot
         run: |
-          npm install -g @rage-against-the-pixel/unity-cli@4.2.2
+          BASE="https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable"
 
-      - name: Prepare Unity Project
+          curl -fL "$BASE/Godot_v4.5.1-stable_macos.universal.zip" -o godot.zip
+          unzip -q godot.zip
+
+          GODOT="$PWD/Godot.app/Contents/MacOS/Godot"
+          chmod +x "$GODOT"
+          echo "GODOT=$GODOT" >> "$GITHUB_ENV"
+          "$GODOT" --version
+
+      - name: Install Export Templates
         run: |
-          mkdir -p "$GITHUB_WORKSPACE/Logs"
-          mkdir -p "$GITHUB_WORKSPACE/Builds"
+          BASE="https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable"
 
-          if [ -f scripts/prepare_project.py ]; then
-            python3 scripts/prepare_project.py
-          fi
+          curl -fL "$BASE/Godot_v4.5.1-stable_export_templates.tpz" -o templates.tpz
 
-          FILE=$(find "$GITHUB_WORKSPACE" \
-            -path "*/ProjectSettings/ProjectVersion.txt" \
-            -print -quit)
+          unzip -q templates.tpz -d templates_temp
 
-          if [ -z "$FILE" ]; then
-            echo "::error::Unity project source files are missing"
-            exit 1
-          fi
+          DEST="$HOME/Library/Application Support/Godot/export_templates/4.5.1.stable"
 
-          PROJECT=$(dirname "$(dirname "$FILE")")
+          mkdir -p "$DEST"
+          cp -R templates_temp/templates/. "$DEST/"
 
-          echo "PROJECT_PATH=$PROJECT" >> "$GITHUB_ENV"
-          echo "Unity project: $PROJECT"
-
-      - name: Install Unity Editor
+      - name: Prepare Project
         run: |
-          unity-cli setup-unity \
-            --unity-project "$PROJECT_PATH" \
-            --build-targets iOS,StandaloneWindows64
+          mkdir -p "$RUNNER_TEMP/GameStore/iOS"
+          mkdir -p "$RUNNER_TEMP/GameStore/Windows"
 
-      - name: Activate Unity Personal
-        id: activate
-        env:
-          UNITY_USERNAME: ${{ secrets.UNITY_USERNAME || secrets.UNITY_EMAIL }}
-          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
-        run: |
-          unity-cli activate-license --license personal
+          test -f project.godot
+          test -f export_presets.cfg
 
       - name: Download Game Assets
         run: |
-          cd "$PROJECT_PATH"
+          python3 scripts/download_assets.py
 
-          if [ -f scripts/download_assets.py ]; then
-            python3 scripts/download_assets.py
-          elif [ -f "$GITHUB_WORKSPACE/scripts/download_assets.py" ]; then
-            python3 "$GITHUB_WORKSPACE/scripts/download_assets.py"
-          else
-            echo "Using existing game assets"
+      - name: Import Models and Scenes
+        run: |
+          "$GODOT" --headless \
+            --path "$GITHUB_WORKSPACE" \
+            --editor --import
+
+      - name: Export iOS
+        env:
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          test -n "$TEAM_ID"
+
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          p = Path("export_presets.cfg")
+          s = p.read_text()
+          s, n = re.subn(
+              r'(?m)^application/app_store_team_id=.*$',
+              'application/app_store_team_id="' + os.environ["TEAM_ID"] + '"',
+              s
+          )
+          assert n > 0, "Missing iOS Team ID setting"
+          p.write_text(s)
+          PY
+
+          "$GODOT" --headless \
+            --path "$GITHUB_WORKSPACE" \
+            --export-release "iOS" \
+            "$RUNNER_TEMP/GameStore/iOS/GameStore.zip"
+
+      - name: Compile iOS ARM64
+        run: |
+          cd "$RUNNER_TEMP/GameStore/iOS"
+
+          if [ -f GameStore.zip ]; then
+            unzip -o GameStore.zip
           fi
 
-      - name: Build iOS Project
-        run: |
-          unity-cli run \
-            --unity-project "$PROJECT_PATH" \
-            -batchmode \
-            -nographics \
-            -quit \
-            -buildTarget iOS \
-            -executeMethod GameStoreBuild.BuildIOS \
-            -logFile "$GITHUB_WORKSPACE/Logs/ios.log"
-
-      - name: Compile iOS
-        run: |
-          PROJECT=$(find "$GITHUB_WORKSPACE" \
-            -name Unity-iPhone.xcodeproj \
-            -print -quit)
-
+          PROJECT=$(find . -name "*.xcodeproj" -print -quit)
           test -n "$PROJECT"
 
           xcodebuild \
             -project "$PROJECT" \
-            -scheme Unity-iPhone \
+            -scheme GameStore \
             -configuration Release \
             -sdk iphoneos \
             -destination "generic/platform=iOS" \
-            -derivedDataPath "$GITHUB_WORKSPACE/DerivedData" \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
             ARCHS=arm64 \
             IPHONEOS_DEPLOYMENT_TARGET=16.0 \
             CODE_SIGNING_ALLOWED=NO \
@@ -111,49 +113,31 @@ jobs:
         run: |
           mkdir -p Payload
 
-          APP=$(find DerivedData/Build/Products/Release-iphoneos \
+          APP=$(find "$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos" \
             -maxdepth 1 -name "*.app" -print -quit)
 
           test -n "$APP"
           cp -R "$APP" Payload/
-          zip -qry GAME-STORE-V1.0-iOS.ipa Payload
+
+          zip -qry GAME-STORE-V1.0.ipa Payload
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
           name: GAME-STORE-V1.0-iOS
-          path: GAME-STORE-V1.0-iOS.ipa
+          path: GAME-STORE-V1.0.ipa
           if-no-files-found: error
 
-      - name: Build Windows
+      - name: Export Windows
         run: |
-          unity-cli run \
-            --unity-project "$PROJECT_PATH" \
-            -batchmode \
-            -nographics \
-            -quit \
-            -buildTarget StandaloneWindows64 \
-            -executeMethod GameStoreBuild.BuildWindows \
-            -logFile "$GITHUB_WORKSPACE/Logs/windows.log"
+          "$GODOT" --headless \
+            --path "$GITHUB_WORKSPACE" \
+            --export-release "Windows Desktop" \
+            "$RUNNER_TEMP/GameStore/Windows/GameStore.exe"
 
       - name: Upload Windows
         uses: actions/upload-artifact@v4
         with:
           name: GAME-STORE-V1.0-Windows
-          path: |
-            **/Builds/Windows/**
+          path: ${{ runner.temp }}/GameStore/Windows/
           if-no-files-found: error
-
-      - name: Return Unity License
-        if: always() && steps.activate.outcome == 'success'
-        run: |
-          unity-cli return-license \
-            --license personal \
-            --when auto
-
-      - name: Upload Build Report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: GAME-STORE-V1.0-REPORT
-          path: Logs/
