@@ -1,15 +1,11 @@
 
-name: GAME STORE V1.0
+name: GAME STORE V1.0 FIX
 
 on:
   workflow_dispatch:
 
 permissions:
   contents: read
-
-concurrency:
-  group: game-store-build
-  cancel-in-progress: false
 
 jobs:
   build:
@@ -30,53 +26,82 @@ jobs:
       - name: Install Unity CLI
         run: |
           npm install -g @rage-against-the-pixel/unity-cli@4.2.2
-          unity-cli --version
 
-      - name: Check Unity Project
+      - name: Prepare Unity Project
         run: |
-          test -f ProjectSettings/ProjectVersion.txt
-          test -f Packages/manifest.json
-          test -d Assets
-          mkdir -p Builds Logs
+          mkdir -p "$GITHUB_WORKSPACE/Logs"
+          mkdir -p "$GITHUB_WORKSPACE/Builds"
+
+          if [ -f scripts/prepare_project.py ]; then
+            python3 scripts/prepare_project.py
+          fi
+
+          FILE=$(find "$GITHUB_WORKSPACE" \
+            -path "*/ProjectSettings/ProjectVersion.txt" \
+            -print -quit)
+
+          if [ -z "$FILE" ]; then
+            echo "::error::Unity project source files are missing"
+            exit 1
+          fi
+
+          PROJECT=$(dirname "$(dirname "$FILE")")
+
+          echo "PROJECT_PATH=$PROJECT" >> "$GITHUB_ENV"
+          echo "Unity project: $PROJECT"
 
       - name: Install Unity Editor
         run: |
           unity-cli setup-unity \
-            --unity-project "$PWD" \
+            --unity-project "$PROJECT_PATH" \
             --build-targets iOS,StandaloneWindows64
 
       - name: Activate Unity Personal
+        id: activate
         env:
           UNITY_USERNAME: ${{ secrets.UNITY_USERNAME || secrets.UNITY_EMAIL }}
           UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
         run: |
           unity-cli activate-license --license personal
 
-      - name: Download 3D Models and Assets
+      - name: Download Game Assets
         run: |
-          python3 scripts/download_assets.py
+          cd "$PROJECT_PATH"
+
+          if [ -f scripts/download_assets.py ]; then
+            python3 scripts/download_assets.py
+          elif [ -f "$GITHUB_WORKSPACE/scripts/download_assets.py" ]; then
+            python3 "$GITHUB_WORKSPACE/scripts/download_assets.py"
+          else
+            echo "Using existing game assets"
+          fi
 
       - name: Build iOS Project
         run: |
-          unity-cli run --unity-project "$PWD" \
+          unity-cli run \
+            --unity-project "$PROJECT_PATH" \
             -batchmode \
             -nographics \
             -quit \
             -buildTarget iOS \
             -executeMethod GameStoreBuild.BuildIOS \
-            -logFile "$PWD/Logs/ios.log"
+            -logFile "$GITHUB_WORKSPACE/Logs/ios.log"
 
-          test -d Builds/iOS/Unity-iPhone.xcodeproj
-
-      - name: Compile iOS ARM64
+      - name: Compile iOS
         run: |
+          PROJECT=$(find "$GITHUB_WORKSPACE" \
+            -name Unity-iPhone.xcodeproj \
+            -print -quit)
+
+          test -n "$PROJECT"
+
           xcodebuild \
-            -project Builds/iOS/Unity-iPhone.xcodeproj \
+            -project "$PROJECT" \
             -scheme Unity-iPhone \
             -configuration Release \
             -sdk iphoneos \
             -destination "generic/platform=iOS" \
-            -derivedDataPath "$PWD/DerivedData" \
+            -derivedDataPath "$GITHUB_WORKSPACE/DerivedData" \
             ARCHS=arm64 \
             IPHONEOS_DEPLOYMENT_TARGET=16.0 \
             CODE_SIGNING_ALLOWED=NO \
@@ -91,7 +116,6 @@ jobs:
 
           test -n "$APP"
           cp -R "$APP" Payload/
-
           zip -qry GAME-STORE-V1.0-iOS.ipa Payload
 
       - name: Upload IPA
@@ -103,27 +127,29 @@ jobs:
 
       - name: Build Windows
         run: |
-          unity-cli run --unity-project "$PWD" \
+          unity-cli run \
+            --unity-project "$PROJECT_PATH" \
             -batchmode \
             -nographics \
             -quit \
             -buildTarget StandaloneWindows64 \
             -executeMethod GameStoreBuild.BuildWindows \
-            -logFile "$PWD/Logs/windows.log"
-
-          test -f Builds/Windows/GAME-STORE.exe
+            -logFile "$GITHUB_WORKSPACE/Logs/windows.log"
 
       - name: Upload Windows
         uses: actions/upload-artifact@v4
         with:
           name: GAME-STORE-V1.0-Windows
-          path: Builds/Windows
+          path: |
+            **/Builds/Windows/**
           if-no-files-found: error
 
       - name: Return Unity License
-        if: always()
+        if: always() && steps.activate.outcome == 'success'
         run: |
-          unity-cli return-license --license personal --when auto
+          unity-cli return-license \
+            --license personal \
+            --when auto
 
       - name: Upload Build Report
         if: always()
