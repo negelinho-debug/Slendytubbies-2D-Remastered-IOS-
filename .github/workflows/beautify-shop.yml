@@ -1,0 +1,224 @@
+
+name: GAME STORE - Studio Graphics
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  graphics:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blender
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y blender
+          blender --version
+
+      - name: Check Store Model
+        run: |
+          test -s GAME-STORE-SHOP.glb
+          mkdir -p output
+
+      - name: Create Graphics Script
+        run: |
+          cat > improve.py <<'PY'
+          import bpy
+          import math
+          from pathlib import Path
+          from mathutils import Vector
+
+          root = Path.cwd()
+          out = root / "output"
+
+          bpy.ops.wm.read_factory_settings(
+              use_empty=True
+          )
+
+          bpy.ops.import_scene.gltf(
+              filepath=str(root / "GAME-STORE-SHOP.glb")
+          )
+
+          scene = bpy.context.scene
+          scene.render.engine = 'CYCLES'
+          scene.cycles.device = 'CPU'
+          scene.cycles.samples = 32
+          scene.cycles.use_denoising = True
+
+          scene.render.resolution_x = 1280
+          scene.render.resolution_y = 720
+          scene.render.resolution_percentage = 100
+
+          scene.world = bpy.data.worlds.new(
+              "Winter Evening"
+          )
+          scene.world.use_nodes = True
+
+          bg = scene.world.node_tree.nodes.get(
+              "Background"
+          )
+          bg.inputs[0].default_value = (
+              0.16, 0.24, 0.42, 1
+          )
+          bg.inputs[1].default_value = 0.3
+
+          def light(name, pos, power, color):
+              data = bpy.data.lights.new(
+                  name, type='POINT'
+              )
+              data.energy = power
+              data.color = color
+              data.shadow_soft_size = 0.45
+
+              obj = bpy.data.objects.new(
+                  name, data
+              )
+              scene.collection.objects.link(obj)
+              obj.location = pos
+
+          for x in [-2.8, 0, 2.8]:
+              for y in [-4, 0, 4]:
+                  light(
+                      "Warm Store Light",
+                      (x, y, 3.5),
+                      280,
+                      (1.0, 0.85, 0.65)
+                  )
+
+          light(
+              "Cold Winter Entrance",
+              (0, -6.5, 2.8),
+              550,
+              (0.45, 0.65, 1.0)
+          )
+
+          # Preserve original textured models
+          for mat in bpy.data.materials:
+              if not mat.use_nodes:
+                  continue
+              for node in mat.node_tree.nodes:
+                  if node.type == 'BSDF_PRINCIPLED':
+                      node.inputs[
+                          "Roughness"
+                      ].default_value = 0.75
+
+          # Store sign
+          mat = bpy.data.materials.new(
+              "Warm Sign"
+          )
+          mat.use_nodes = True
+          shader = mat.node_tree.nodes.get(
+              "Principled BSDF"
+          )
+          shader.inputs[
+              "Base Color"
+          ].default_value = (1, 0.8, 0.4, 1)
+
+          shader.inputs[
+              "Emission Color"
+          ].default_value = (1, 0.65, 0.25, 1)
+
+          shader.inputs[
+              "Emission Strength"
+          ].default_value = 1.5
+
+          bpy.ops.object.text_add(
+              location=(0, 5.80, 3.0),
+              rotation=(math.pi / 2, 0, 0)
+          )
+
+          sign = bpy.context.object
+          sign.name = "GAME STORE Sign"
+          sign.data.body = "GAME STORE"
+          sign.data.align_x = 'CENTER'
+          sign.data.size = 0.55
+          sign.data.extrude = 0.005
+          sign.data.materials.append(mat)
+
+          bpy.ops.object.convert(target='MESH')
+
+          def camera(pos, target):
+              bpy.ops.object.camera_add(
+                  location=pos
+              )
+              cam = bpy.context.object
+              direction = Vector(target) - cam.location
+              cam.rotation_euler = direction.to_track_quat(
+                  '-Z', 'Y'
+              ).to_euler()
+              cam.data.lens = 24
+              scene.camera = cam
+              return cam
+
+          cam = camera(
+              (0, -4.8, 1.7),
+              (0, 4.5, 1.5)
+          )
+
+          bpy.ops.file.pack_all()
+
+          bpy.ops.wm.save_as_mainfile(
+              filepath=str(out / "GAME-STORE.blend")
+          )
+
+          bpy.ops.export_scene.gltf(
+              filepath=str(out / "GAME-STORE.glb"),
+              export_format='GLB',
+              export_lights=True,
+              export_cameras=False
+          )
+
+          scene.render.image_settings.file_format = 'PNG'
+
+          scene.render.filepath = str(
+              out / "PREVIEW-INTERIOR.png"
+          )
+          bpy.ops.render.render(write_still=True)
+
+          cam.location = (10, -13, 15)
+          cam.rotation_euler = (
+              Vector((0, 0, 0)) - cam.location
+          ).to_track_quat('-Z', 'Y').to_euler()
+
+          scene.render.filepath = str(
+              out / "PREVIEW-OVERVIEW.png"
+          )
+          bpy.ops.render.render(write_still=True)
+
+          print("GAME STORE graphics complete")
+          PY
+
+      - name: Improve Store and Render
+        run: |
+          set -o pipefail
+          blender -b \
+            --python-exit-code 1 \
+            --python improve.py \
+            2>&1 | tee blender.log
+
+      - name: Validate Results
+        run: |
+          test -s output/GAME-STORE.glb
+          test -s output/GAME-STORE.blend
+          test -s output/PREVIEW-INTERIOR.png
+          test -s output/PREVIEW-OVERVIEW.png
+
+      - name: Upload Store
+        uses: actions/upload-artifact@v4
+        with:
+          name: GAME-STORE-GRAPHICS
+          path: output/
+          if-no-files-found: error
+
+      - name: Upload Log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: BLENDER-REPORT
+          path: blender.log
