@@ -1,0 +1,154 @@
+
+name: GAME STORE - Prepare Assets
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract Source
+        run: |
+          mkdir -p project
+
+          if [ -f GAME-STORE-SOURCE-FIX.zip ]; then
+            unzip -q GAME-STORE-SOURCE-FIX.zip -d project
+          else
+            unzip -q GAME-STORE-SOURCE.zip -d project
+          fi
+
+          test -f project/tools/download_assets.py
+
+      - name: Download Characters and Textures
+        run: |
+          cd project
+          python3 tools/download_assets.py
+
+      - name: Download Winter City Models
+        run: |
+          cd project
+
+          python3 - <<'PY'
+          import json
+          import hashlib
+          import struct
+          from pathlib import Path
+          from urllib.request import urlopen, Request
+
+          models = {
+              "shop_room": "fbe3469fbc23adf886db3676a07ef4fd504fc701d21a855d59b6c9cdfdbd98e9",
+              "shop_front": "2b28172ac403cd6c13037aaec48542c3bdfae82b74405806fd66bc53c8f46eb1",
+              "kiosk": "577bba60668d0f730cfa98c208c4d0ffb55c20e4ec0cfbd08afedc610b10058f",
+              "apartment": "7192c96255d7a95feab2973f259a05be3d76d726f2df40e2fa0286d9210ebfa6",
+              "bedroom": "3f3a903ba6ca8b0eec6548c5bc5a8af24095f9377476cf7b8cac56b41d86d85a",
+              "console": "23efbc7ed5becf1001f3d9613f9c56ff3824020c5092987f9e0055aeaed32415",
+              "controller": "fc4b4a68414be0ad8043010a1773fbcaa042e2bb271ae650c9c58ac8496d4228"
+          }
+
+          folder = Path("assets/winter")
+          folder.mkdir(parents=True, exist_ok=True)
+
+          report_path = Path("asset_report.json")
+          report = json.loads(report_path.read_text())
+
+          for name, ident in models.items():
+              url = "https://cdn.mint.gg/owned-artifacts/" + ident
+
+              request = Request(
+                  url,
+                  headers={"User-Agent": "GameStoreBuild/1.0"}
+              )
+
+              with urlopen(request, timeout=120) as response:
+                  data = response.read(30000001)
+
+              assert 20 <= len(data) <= 30000000, name
+              assert data[:4] == b"glTF", name
+              version, total, size, kind = struct.unpack_from("<IIII", data, 4)
+              assert version == 2 and total == len(data), name
+              assert kind == 0x4E4F534A, name
+
+              info = json.loads(data[20:20+size])
+
+              assert info.get("meshes"), name
+              assert info.get("textures"), name
+              assert info.get("images"), name
+
+              target = folder / (name + ".glb")
+              target.write_bytes(data)
+
+              report["assets"].append({
+                  "path": str(target),
+                  "url": url,
+                  "sha256": hashlib.sha256(data).hexdigest(),
+                  "license": "Verify before release"
+              })
+
+              report_path.write_text(
+                  json.dumps(report, indent=2)
+              )
+
+              print("Downloaded:", name)
+
+          PY
+
+      - name: Validate Resources
+        run: |
+          cd project
+
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          assert len(list(
+              Path("assets/winter").glob("*.glb")
+          )) == 7
+
+          assert len(list(
+              Path("assets/people").glob("*.glb")
+          )) >= 2
+
+          catalog = json.loads(
+              Path("data/catalog.json").read_text()
+          )
+
+          games = [
+              item for item in catalog
+              if item.get("type") != "console"
+          ]
+
+          assert len(games) >= 3000
+
+          print("Resource checks passed")
+          PY
+
+      - name: Package Assets
+        run: |
+          cd project
+
+          zip -qr \
+            "$GITHUB_WORKSPACE/GAME-STORE-ASSETS.zip" \
+            assets data asset_report.json
+
+      - name: Upload Assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: GAME-STORE-ASSETS
+          path: GAME-STORE-ASSETS.zip
+          if-no-files-found: error
+
+      - name: Upload Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ASSET-REPORT
+          path: project/asset_report.json
+          if-no-files-found: ignore
