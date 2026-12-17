@@ -1,4 +1,4 @@
-name: Henge V3 - Data Symbols and GameData Folder
+name: Henge V4 - Signing Folder and OpenSL Diagnostic
 
 on:
   workflow_dispatch:
@@ -10,6 +10,7 @@ jobs:
   build:
     runs-on: macos-15
     timeout-minutes: 45
+
     steps:
       - name: Checkout your project
         uses: actions/checkout@v4
@@ -22,7 +23,7 @@ jobs:
           path: henge
           persist-credentials: false
 
-      - name: Fix APK import and visible folder
+      - name: Apply Henge V4 patches
         working-directory: henge
         run: |
           python3 - <<'PY'
@@ -116,9 +117,7 @@ jobs:
                                   await library.importFiles(from: urls)
                               }''')
 
-          print("Applied APK importer fixes")
-
-          # Native compatibility fixes
+          # Native runtime
 
           cxx = "runtime/shim_cxx.c"
           core = "runtime/shim.c"
@@ -153,8 +152,10 @@ jobs:
               uint64_t shift;
               const struct henge_island_hdr *island;''')
 
+          # Android MediaFormat keys
+
           edit(android, '#define E HR_SHIM\nconst struct hr_shim_entry hr_shim_android[] = {',
-          '''/* Android NDK media format keys. */
+          '''/* Android NDK MediaFormat data symbols. */
           static const char *hr_media_mime = "mime";
           static const char *hr_media_rate = "sample-rate";
           static const char *hr_media_channels = "channel-count";
@@ -169,7 +170,7 @@ jobs:
               E("AMEDIAFORMAT_KEY_DURATION", &hr_media_duration),
               E("AMEDIAFORMAT_KEY_BIT_RATE", &hr_media_bitrate),''')
 
-          # GameData folder
+          # Game data folder
 
           edit(storage, '    func files() throws -> [APKFile] {',
           '''    static var gameDataDirectory: URL {
@@ -241,7 +242,186 @@ jobs:
               @MainActor
               private func prepareNative() async {''')
 
-          print("Henge V3 patches applied")
+          # Signing folder and P12 importer
+
+          signing_store = prefix + "Core/SigningStore.swift"
+          signing_view = prefix + "Features/Signing/SigningView.swift"
+
+          edit(storage,
+          '''            try fm.createDirectory(at: Self.gameDataDirectory, withIntermediateDirectories: true)''',
+          '''            try fm.createDirectory(at: Self.gameDataDirectory, withIntermediateDirectories: true)
+                      let signingFolder = directory.deletingLastPathComponent()
+                          .appendingPathComponent("Signing", isDirectory: true)
+                      try fm.createDirectory(at: signingFolder, withIntermediateDirectories: true)''')
+
+          edit(signing_store, '    private static let service = "henge.signing"',
+          '''    private static let service = "henge.signing"
+
+              static var importDirectory: URL {
+                  FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                      .appendingPathComponent("Signing", isDirectory: true)
+              }
+
+              static func localCertificates() throws -> [URL] {
+                  let fm = FileManager.default
+                  try fm.createDirectory(at: importDirectory, withIntermediateDirectories: true)
+                  return try fm.contentsOfDirectory(at: importDirectory,
+                      includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+                      options: [.skipsHiddenFiles])
+                      .filter { url in
+                          guard url.pathExtension.lowercased() == "p12",
+                                let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                          else { return false }
+                          return info.isRegularFile == true && info.isSymbolicLink != true
+                      }
+                      .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+              }''')
+
+          edit(signing_view, '    @State private var error: String?',
+          '''    @State private var error: String?
+              @Environment(\\.scenePhase) private var scenePhase
+              @State private var localCertificates: [URL] = []
+              @State private var folderError: String?''')
+
+          edit(signing_view,
+          '''                Section {
+                              Button { importing = true } label: { Label("Import .p12", systemImage: "square.and.arrow.down") }''',
+          '''                Section("Signing Folder") {
+                              Text("Files > On My iPhone > henge > Signing")
+                                  .textSelection(.enabled)
+                              Button("Refresh certificates") { reloadLocalCertificates() }
+                              ForEach(localCertificates, id: \\.self) { url in
+                                  Button {
+                                      readCertificate(url)
+                                  } label: {
+                                      Label(url.lastPathComponent, systemImage: "doc.badge.ellipsis")
+                                  }
+                              }
+                              if localCertificates.isEmpty {
+                                  Text("No .p12 in this folder yet.")
+                                      .foregroundStyle(.secondary)
+                              }
+                              if let folderError {
+                                  Text(folderError).foregroundStyle(.red)
+                              }
+                              Text("Use only your own certificate from the team that signed this app. After importing, remove the .p12 from Files yourself if you have a safe backup. Never upload it to a repository.")
+                                  .font(.footnote)
+                                  .foregroundStyle(.secondary)
+                          }
+                          Section {
+                              Button { importing = true } label: { Label("Import .p12", systemImage: "square.and.arrow.down") }''')
+
+          edit(signing_view,
+          '            .onAppear { if summary != nil { SigningStore.removeImportedCopies() } }',
+          '''            .onAppear { reloadLocalCertificates() }
+                      .onChange(of: scenePhase) { phase in
+                          if phase == .active { reloadLocalCertificates() }
+                      }''')
+
+          edit(signing_view,
+          '''                    let scoped = url.startAccessingSecurityScopedResource()
+                              defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                              do { pending = try Data(contentsOf: url) } catch { self.error = error.localizedDescription }''',
+          '''                    readCertificate(url)''')
+
+          edit(signing_view, '    private func save() {',
+          '''    private func reloadLocalCertificates() {
+                  do {
+                      localCertificates = try SigningStore.localCertificates()
+                      folderError = nil
+                  } catch {
+                      folderError = error.localizedDescription
+                  }
+              }
+
+              private func readCertificate(_ url: URL) {
+                  let scoped = url.startAccessingSecurityScopedResource()
+                  defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                  var result: Result<Data, Error>?
+                  var coordinationError: NSError?
+                  NSFileCoordinator(filePresenter: nil).coordinate(
+                      readingItemAt: url, options: .withoutChanges,
+                      error: &coordinationError
+                  ) { readableURL in
+                      result = Result { try Data(contentsOf: readableURL) }
+                  }
+                  if let coordinationError {
+                      error = coordinationError.localizedDescription
+                  } else {
+                      do {
+                          guard let result else { throw CocoaError(.fileReadUnknown) }
+                          pending = try result.get()
+                      } catch {
+                          self.error = error.localizedDescription
+                      }
+                  }
+              }
+
+              private func save() {''')
+
+          # OpenSL ES interface identifiers.
+          # No audio playback engine yet.
+
+          edit(android, '#define E HR_SHIM\nconst struct hr_shim_entry hr_shim_android[] = {',
+          '''/* Public Android OpenSL ES ABI. */
+          struct hr_sl_iid {
+              uint32_t low;
+              uint16_t mid, version, sequence;
+              uint8_t node[6];
+          };
+          _Static_assert(sizeof(struct hr_sl_iid) == 16, "OpenSL IID ABI");
+          #define HR_SL_IID(name, a, b, c, d) \\
+              static const struct hr_sl_iid hr_sl_##name = {a, b, c, d, {0, 2, 0xa5, 0xd5, 0xc5, 0x1b}}; \\
+              static const struct hr_sl_iid *hr_sl_ptr_##name = &hr_sl_##name
+          HR_SL_IID(PLAY, 0xef0bd9c0, 0xddd7, 0x11db, 0xbf49);
+          HR_SL_IID(RECORD, 0xc5657aa0, 0xdddb, 0x11db, 0x82f7);
+          HR_SL_IID(VOLUME, 0x09e8ede0, 0xddde, 0x11db, 0xb4f6);
+          HR_SL_IID(ENGINE, 0x8d97c260, 0xddd4, 0x11db, 0x958f);
+          HR_SL_IID(ANDROIDSIMPLEBUFFERQUEUE, 0x198e4940, 0xc5d7, 0x11df, 0xa2a6);
+          #undef HR_SL_IID
+
+          static uint32_t shim_sl_create_engine(void **out, uint32_t nopt, const void *opt,
+              uint32_t niid, const void *ids, const uint32_t *required)
+          {
+              (void)nopt; (void)opt; (void)niid; (void)ids; (void)required;
+              if (!out) return 2;
+              *out = NULL;
+              fprintf(stderr, "henge: OpenSL ES audio unavailable; returning FEATURE_UNSUPPORTED\\n");
+              return 12;
+          }
+
+          #define E HR_SHIM
+          const struct hr_shim_entry hr_shim_android[] = {
+              E("SL_IID_PLAY", &hr_sl_ptr_PLAY),
+              E("SL_IID_RECORD", &hr_sl_ptr_RECORD),
+              E("SL_IID_VOLUME", &hr_sl_ptr_VOLUME),
+              E("SL_IID_ENGINE", &hr_sl_ptr_ENGINE),
+              E("SL_IID_ANDROIDSIMPLEBUFFERQUEUE", &hr_sl_ptr_ANDROIDSIMPLEBUFFERQUEUE),
+              E("slCreateEngine", shim_sl_create_engine),''')
+
+          # CPU clock adapter
+
+          edit(core, '#include <string.h>',
+          '#include <string.h>\n#include <time.h>')
+
+          edit(core, '#define E HR_SHIM\nconst struct hr_shim_entry hr_shim_core[] = {',
+          '''static int64_t shim_clock(void)
+          {
+              clock_t ticks = clock();
+              if (ticks == (clock_t)-1) return -1;
+              return (int64_t)(((__int128)ticks * 1000000) / CLOCKS_PER_SEC);
+          }
+          #define E HR_SHIM
+          const struct hr_shim_entry hr_shim_core[] = {
+              E("clock", shim_clock),''')
+
+          edit(detail, '                    Text("Static checks cannot establish runtime compatibility. Unsupported functions stop the app if called.")',
+          '''                    Text("OpenSL ES audio is not implemented: engine creation returns FEATURE_UNSUPPORTED. Apps may choose another driver or fail to start.")
+                                  .font(.footnote)
+                                  .foregroundStyle(.orange)
+                              Text("Static checks cannot establish runtime compatibility. Unsupported functions stop the app if called.")''')
+
+          print("Henge V4 patches applied successfully")
           PY
 
       - name: Install Android NDK
@@ -260,16 +440,19 @@ jobs:
         run: |
           set -euo pipefail
           test "$(uname -m)" = arm64
+
           make app-dylib PLATFORM=ios NDK_ROOT="$NDK_ROOT"
+
           cd app
           xcodegen
 
-      - name: Build iOS test host
+      - name: Build Henge V4
         working-directory: henge
         env:
           NDK_ROOT: ${{ steps.ndk.outputs.ndk-path }}
         run: |
           set -euo pipefail
+
           xcodebuild \
             -project app/henge.xcodeproj \
             -scheme henge \
@@ -281,13 +464,13 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             DEVELOPMENT_TEAM= \
-            CURRENT_PROJECT_VERSION=3 \
-            MARKETING_VERSION=0.3 \
+            CURRENT_PROJECT_VERSION=4 \
+            MARKETING_VERSION=0.4 \
             INFOPLIST_KEY_UIFileSharingEnabled=YES \
             INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace=YES \
             build
 
-      - name: Package unsigned test IPA
+      - name: Package IPA
         run: |
           set -euo pipefail
 
@@ -304,19 +487,21 @@ jobs:
           ditto "$APP" out/Payload/henge.app
 
           cd out
-          /usr/bin/zip -qry Henge-iOS-V3-TEST.ipa Payload
-          unzip -tq Henge-iOS-V3-TEST.ipa
 
-      - name: Upload unsigned Henge IPA
+          /usr/bin/zip -qry Henge-iOS-V4-TEST.ipa Payload
+          unzip -tq Henge-iOS-V4-TEST.ipa
+
+      - name: Upload Henge V4 IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Henge-iOS-V3-TEST
-          path: out/Henge-iOS-V3-TEST.ipa
+          name: Henge-iOS-V4-TEST
+          path: out/Henge-iOS-V4-TEST.ipa
           if-no-files-found: error
 
       - name: Audit optional APK
         run: |
           set -euo pipefail
+
           mkdir -p out/reports
 
           APK="$GITHUB_WORKSPACE/GDroid-0.1.31.apk"
@@ -329,6 +514,7 @@ jobs:
           shasum -a 256 "$APK" > out/reports/apk-sha256.txt
 
           mkdir -p "$RUNNER_TEMP/gdroid-audit"
+
           unzip -q "$APK" 'lib/arm64-v8a/*.so' -d "$RUNNER_TEMP/gdroid-audit"
 
           set +e
