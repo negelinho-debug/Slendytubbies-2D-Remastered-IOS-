@@ -1,4 +1,4 @@
-name: GDroid iOS - Henge Compatibility Test
+name: Henge V2 - APK Import and Files Fix
 
 on:
   workflow_dispatch:
@@ -22,6 +22,103 @@ jobs:
           ref: 49460e13628e7ab0c71689bef800a9e50fa6bdc4
           path: henge
           persist-credentials: false
+
+      - name: Fix APK import and visible folder
+        working-directory: henge
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          def edit(path, old, new):
+              p = Path(path)
+              s = p.read_text()
+              if s.count(old) != 1:
+                  raise SystemExit(f"Patch mismatch in {path}: {old[:60]}")
+              p.write_text(s.replace(old, new, 1))
+
+          prefix = "app/HengeHost/"
+          storage = prefix + "Features/Library/APKStorage.swift"
+          library = prefix + "Features/Library/APKLibrary.swift"
+          view = prefix + "Features/Library/LibraryView.swift"
+          detail = prefix + "Features/Library/APKDetailView.swift"
+
+          edit(storage, '''FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                      .appendingPathComponent("henge/apks", isDirectory: true)''',
+          '''FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                      .appendingPathComponent("APKs", isDirectory: true)''')
+
+          edit(storage, "        try fm.copyItem(at: source, to: staging)",
+          '''        var coordinationError: NSError?
+                  var copyError: Error?
+                  NSFileCoordinator(filePresenter: nil).coordinate(
+                      readingItemAt: source, options: .withoutChanges,
+                      error: &coordinationError
+                  ) { readableURL in
+                      do { try fm.copyItem(at: readableURL, to: staging) }
+                      catch { copyError = error }
+                  }
+                  if let coordinationError { throw coordinationError }
+                  if let copyError { throw copyError }''')
+
+          edit(library, '''                    let imported = try storage.importFile(from: source)
+                              // Keep unsupported APKs inspectable; conversion diagnostics belong to their detail.
+                              _ = try? APKPreparation.prepare(imported)''',
+          '''                    _ = try storage.importFile(from: source)''')
+
+          edit(view, "    @EnvironmentObject private var library: APKLibrary",
+          '''    @EnvironmentObject private var library: APKLibrary
+              @Environment(\\.scenePhase) private var scenePhase''')
+
+          edit(view, "                ToolbarItemGroup(placement: .navigationBarTrailing) {",
+          '''                ToolbarItemGroup(placement: .navigationBarTrailing) {
+                              Button { library.reload() } label: {
+                                  Label("Refresh", systemImage: "arrow.clockwise")
+                              }.disabled(library.importing)''')
+
+          edit(view, "            .onAppear { library.reload() }",
+          '''            .onAppear { library.reload() }
+                      .onChange(of: scenePhase) { phase in
+                          if phase == .active && !library.importing { library.reload() }
+                      }''')
+
+          edit(detail, "    @State private var preparationError: String?",
+          '''    @State private var preparationError: String?
+              @State private var preparing = false''')
+
+          edit(detail, '''                Section("Native Compatibility") { ProgressView("Checking native libraries…") }''',
+          '''                Section("Native Compatibility") {
+                              if preparing {
+                                  ProgressView("Checking native libraries…")
+                              } else {
+                                  Button("Check Native Compatibility") {
+                                      Task { await prepareNative() }
+                                  }
+                              }
+                          }''')
+
+          edit(detail, '''        guard metadata != nil else { return }
+                  let prepared = await Task.detached(priority: .userInitiated) {''',
+          '''    }
+
+              @MainActor
+              private func prepareNative() async {
+                  guard metadata != nil, !preparing else { return }
+                  preparing = true
+                  defer { preparing = false }
+                  preparationError = nil
+                  let url = apk.url
+                  let prepared = await Task.detached(priority: .userInitiated) {''')
+
+          edit(view, "                case .success(let urls): Task { await library.importFiles(from: urls) }",
+          '''                case .success(let urls):
+                              let scoped = urls.filter { $0.startAccessingSecurityScopedResource() }
+                              Task {
+                                  defer { scoped.forEach { $0.stopAccessingSecurityScopedResource() } }
+                                  await library.importFiles(from: urls)
+                              }''')
+
+          print("Applied importer, Documents/APKs and deferred native compatibility fixes.")
+          PY
 
       - name: Install Android NDK
         uses: nttld/setup-ndk@v1
@@ -60,6 +157,10 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             DEVELOPMENT_TEAM= \
+            CURRENT_PROJECT_VERSION=2 \
+            MARKETING_VERSION=0.2 \
+            INFOPLIST_KEY_UIFileSharingEnabled=YES \
+            INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace=YES \
             build
 
       - name: Package unsigned test IPA
@@ -68,17 +169,22 @@ jobs:
           APP="henge/build/device/Build/Products/Release-iphoneos/henge.app"
           test -f "$APP/henge"
           file "$APP/henge"
+
+          /usr/libexec/PlistBuddy -c 'Print :UIFileSharingEnabled' "$APP/Info.plist" | grep -q true
+
+          /usr/libexec/PlistBuddy -c 'Print :LSSupportsOpeningDocumentsInPlace' "$APP/Info.plist" | grep -q true
+
           mkdir -p out/Payload
           ditto "$APP" out/Payload/henge.app
           cd out
-          /usr/bin/zip -qry Henge-iOS-Test.ipa Payload
-          unzip -tq Henge-iOS-Test.ipa
+          /usr/bin/zip -qry Henge-iOS-V2-FIX.ipa Payload
+          unzip -tq Henge-iOS-V2-FIX.ipa
 
       - name: Upload unsigned Henge IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Henge-iOS-Test
-          path: out/Henge-iOS-Test.ipa
+          name: Henge-iOS-V2-FIX
+          path: out/Henge-iOS-V2-FIX.ipa
           if-no-files-found: error
 
       - name: Audit optional APK
@@ -88,7 +194,7 @@ jobs:
           APK="$GITHUB_WORKSPACE/GDroid-0.1.31.apk"
 
           if [ ! -f "$APK" ]; then
-            echo 'APK not present; audit skipped.' > out/reports/status.txt
+            echo 'APK not present; compatibility audit skipped.' > out/reports/status.txt
             exit 0
           fi
 
