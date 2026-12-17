@@ -1,22 +1,12 @@
-name: Husk 3.4 - Java Fix
+name: Husk 3.4 V2 Diagnostic
 
 on:
   workflow_dispatch:
-    inputs:
-      release_tag:
-        required: true
-        default: husk-3.4
-      ipa_name:
-        required: true
-        default: Husk.ipa
-
-permissions:
-  contents: read
 
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 300
 
     steps:
       - name: Download Husk source
@@ -24,105 +14,53 @@ jobs:
         with:
           repository: Leviidev/Husk
           ref: acfd7bcb6d1d2f6655a24e43d1d6f87cf142667a
-          persist-credentials: false
 
-      - name: Download IPA
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-          IPA_NAME: ${{ inputs.ipa_name }}
-        shell: bash
+      - name: Install dependencies
         run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/husk-release"
-          mkdir -p "$RUNNER_TEMP/husk-stage"
+          brew install meson ninja pkg-config xcodegen qemu
+          rustup target add aarch64-apple-ios
 
-          gh release download "$RELEASE_TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --pattern "$IPA_NAME" \
-            --dir "$RUNNER_TEMP/husk-release"
-
-          shopt -s nullglob
-          ipas=("$RUNNER_TEMP/husk-release/"*.ipa)
-          test "${#ipas[@]}" -eq 1
-          ditto -x -k "${ipas[0]}" "$RUNNER_TEMP/husk-stage"
-
-          APP="$RUNNER_TEMP/husk-stage/Payload/Husk.app"
-          test -f "$APP/Info.plist"
-          test -d "$APP/java-runtime"
-          test -d "$APP/Frameworks"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")" = 3.4
-
-      - name: Build AOT converter
-        shell: bash
+      - name: Add signing diagnostics
         run: |
-          set -euo pipefail
-          test "$(uname -m)" = arm64
-          bash tools/regress/build.sh \
-            tools/elf2macho-test.c \
-            "$RUNNER_TEMP/elf2macho-test"
+          python3 <<'PY'
+          from pathlib import Path
 
-      - name: Prepare Java libraries
-        shell: bash
+          p = Path("src/app/Husk/JITLess.swift")
+          s = p.read_text()
+          marker = "guard enabled, let cred = SigningCertificate.credentials() else { return }"
+
+          if s.count(marker) != 1:
+              raise SystemExit("Signing preparation not found")
+
+          addition = '''
+                  let importedTeam = await MainActor.run {
+                      SigningCertificate.shared.info?.teamID
+                  }
+                  let installedTeam = SigningCertificate.installedTeamID
+
+                  if let imported = importedTeam,
+                     let installed = installedTeam {
+                      HuskLog.log("sign", imported == installed
+                          ? "V2: signing teams match"
+                          : "V2: signing teams DO NOT MATCH")
+                      guard imported == installed else {
+                          throw PrepareError.failed("Signing team mismatch")
+                      }
+                  } else {
+                      HuskLog.log("sign", "V2: unable to confirm signing team")
+                  }
+          '''
+
+          p.write_text(s.replace(marker, marker + addition))
+          PY
+
+      - name: Build Husk IPA
         run: |
-          set -euo pipefail
-          APP="$RUNNER_TEMP/husk-stage/Payload/Husk.app"
-          PREBUILT="$RUNNER_TEMP/java-aot"
-          mkdir -p "$PREBUILT"
-
-          while IFS= read -r -d '' so; do
-            if ! "$RUNNER_TEMP/elf2macho-test" \
-              "$so" "$PREBUILT/" --ios; then
-              case "$(basename "$so")" in
-                libjavacore.so|libopenjdk.so|libicu_jni.so)
-                  exit 1 ;;
-                *)
-                  echo "::warning::Optional library conversion failed"
-                  ;;
-              esac
-            fi
-          done < <(find "$APP/java-runtime" -type f -name '*.so' -print0)
-
-          shopt -s nullglob
-          for core in libjavacore.so libopenjdk.so libicu_jni.so; do
-            matches=("$PREBUILT/"aot-*-"$core".dylib)
-            test "${#matches[@]}" -gt 0
-          done
-
-          for dylib in "$PREBUILT/"*.dylib; do
-            target="$APP/Frameworks/$(basename "$dylib")"
-            cp "$dylib" "$target"
-            codesign --force --sign - --timestamp=none "$target"
-            codesign --verify --strict "$target"
-          done
-
-      - name: Build fixed IPA
-        shell: bash
-        run: |
-          set -euo pipefail
-          STAGE="$RUNNER_TEMP/husk-stage"
-          APP="$STAGE/Payload/Husk.app"
-
-          /usr/libexec/PlistBuddy \
-            -c 'Set :HuskBuildCommit 3.4-java-fix' \
-            "$APP/Info.plist" || \
-          /usr/libexec/PlistBuddy \
-            -c 'Add :HuskBuildCommit string 3.4-java-fix' \
-            "$APP/Info.plist"
-
-          codesign --force --sign - --timestamp=none \
-            --preserve-metadata=identifier,entitlements "$APP"
-          codesign --verify --strict "$APP"
-
-          mkdir -p "$GITHUB_WORKSPACE/output"
-          ditto -c -k --keepParent "$STAGE/Payload" \
-            "$GITHUB_WORKSPACE/output/Husk-3.4-FIX.ipa"
-
-          unzip -tq "$GITHUB_WORKSPACE/output/Husk-3.4-FIX.ipa"
+          bash scripts/ci_build.sh "$PWD/build/Husk-V2.ipa"
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Husk-3.4-FIX
-          path: output/Husk-3.4-FIX.ipa
+          name: Husk-V2-Diagnostic
+          path: build/Husk-V2.ipa
           if-no-files-found: error
