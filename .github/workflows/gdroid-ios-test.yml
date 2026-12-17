@@ -1,4 +1,4 @@
-name: Henge V2 - APK Import and Files Fix
+name: Henge V3 - Data Symbols and GameData Folder
 
 on:
   workflow_dispatch:
@@ -10,7 +10,6 @@ jobs:
   build:
     runs-on: macos-15
     timeout-minutes: 45
-
     steps:
       - name: Checkout your project
         uses: actions/checkout@v4
@@ -117,7 +116,132 @@ jobs:
                                   await library.importFiles(from: urls)
                               }''')
 
-          print("Applied importer, Documents/APKs and deferred native compatibility fixes.")
+          print("Applied APK importer fixes")
+
+          # Native compatibility fixes
+
+          cxx = "runtime/shim_cxx.c"
+          core = "runtime/shim.c"
+          linker = "runtime/linker.c"
+          android = "runtime/shim_android.c"
+
+          edit(cxx, "static unsigned char hr_sF[1024]; /* only the addresses matter */",
+          '''static unsigned char hr_sF[1024]; /* only the addresses matter */
+          static void *hr_guest_stdin = &hr_sF[0];
+          static void *hr_guest_stdout = &hr_sF[152];
+          static void *hr_guest_stderr = &hr_sF[304];''')
+
+          edit(cxx, '    E("__sF", hr_sF),',
+          '''    E("__sF", hr_sF),
+              E("stdin", &hr_guest_stdin),
+              E("stdout", &hr_guest_stdout),
+              E("stderr", &hr_guest_stderr),''')
+
+          edit(core, '#include "shim.h"',
+          '#include "shim.h"\n#include "internal.h"')
+
+          edit(core, '    E("__stack_chk_fail", shim_stack_chk_fail),',
+          '''    E("__stack_chk_fail", shim_stack_chk_fail),
+              E("__stack_chk_guard", &hr_stack_guard),''')
+
+          edit(linker,
+          "{\n\n    uint64_t shift;\n    const struct henge_island_hdr *island;",
+          '''{
+              if (hr_thread_init(err, errlen) != 0)
+                  return NULL;
+
+              uint64_t shift;
+              const struct henge_island_hdr *island;''')
+
+          edit(android, '#define E HR_SHIM\nconst struct hr_shim_entry hr_shim_android[] = {',
+          '''/* Android NDK media format keys. */
+          static const char *hr_media_mime = "mime";
+          static const char *hr_media_rate = "sample-rate";
+          static const char *hr_media_channels = "channel-count";
+          static const char *hr_media_duration = "durationUs";
+          static const char *hr_media_bitrate = "bitrate";
+
+          #define E HR_SHIM
+          const struct hr_shim_entry hr_shim_android[] = {
+              E("AMEDIAFORMAT_KEY_MIME", &hr_media_mime),
+              E("AMEDIAFORMAT_KEY_SAMPLE_RATE", &hr_media_rate),
+              E("AMEDIAFORMAT_KEY_CHANNEL_COUNT", &hr_media_channels),
+              E("AMEDIAFORMAT_KEY_DURATION", &hr_media_duration),
+              E("AMEDIAFORMAT_KEY_BIT_RATE", &hr_media_bitrate),''')
+
+          # GameData folder
+
+          edit(storage, '    func files() throws -> [APKFile] {',
+          '''    static var gameDataDirectory: URL {
+                  FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                      .appendingPathComponent("GameData", isDirectory: true)
+              }
+
+              static func createGameDataFolder(package: String) throws -> URL {
+                  guard package.range(of: "^[A-Za-z0-9_]+([.][A-Za-z0-9_]+)+$",
+                                      options: .regularExpression) != nil else {
+                      throw CocoaError(.fileWriteInvalidFileName)
+                  }
+                  let folder = gameDataDirectory.appendingPathComponent(package, isDirectory: true)
+                  try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                  return folder
+              }
+
+              func files() throws -> [APKFile] {''')
+
+          edit(storage, '        let keys: Set<URLResourceKey> = [.fileSizeKey, .creationDateKey, .isRegularFileKey]',
+          '''        if directory == Self.applicationDirectory {
+                      try fm.createDirectory(at: Self.gameDataDirectory, withIntermediateDirectories: true)
+                  }
+                  let keys: Set<URLResourceKey> = [.fileSizeKey, .creationDateKey, .isRegularFileKey]''')
+
+          edit(detail, '    @State private var preparing = false',
+          '''    @State private var preparing = false
+              @State private var resourceFolderError: String?
+              @State private var resourceFolder: URL?''')
+
+          edit(detail, '            Section("APK Information") {',
+          '''            if let metadata {
+                          Section("Game Data") {
+                              if let resourceFolder {
+                                  Text("Files > On My iPhone > henge > GameData > " + resourceFolder.lastPathComponent)
+                                      .textSelection(.enabled)
+                                  Text("Manual storage only. Android path mapping is not implemented for this launcher.")
+                                      .font(.footnote)
+                                      .foregroundStyle(.secondary)
+                              } else {
+                                  Button("Create GameData Folder") {
+                                      createResourceFolder(package: metadata.package)
+                                  }
+                              }
+                              if let resourceFolderError {
+                                  Text(resourceFolderError).foregroundStyle(.red)
+                              }
+                          }
+                      }
+
+                      Section("APK Information") {''')
+
+          edit(detail, '        case .success(let value): metadata = value',
+          '''        case .success(let value):
+                      metadata = value
+                      createResourceFolder(package: value.package)''')
+
+          edit(detail, '    @MainActor\n    private func prepareNative() async {',
+          '''    @MainActor
+              private func createResourceFolder(package: String) {
+                  do {
+                      resourceFolder = try APKStorage.createGameDataFolder(package: package)
+                      resourceFolderError = nil
+                  } catch {
+                      resourceFolderError = error.localizedDescription
+                  }
+              }
+
+              @MainActor
+              private func prepareNative() async {''')
+
+          print("Henge V3 patches applied")
           PY
 
       - name: Install Android NDK
@@ -157,8 +281,8 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             DEVELOPMENT_TEAM= \
-            CURRENT_PROJECT_VERSION=2 \
-            MARKETING_VERSION=0.2 \
+            CURRENT_PROJECT_VERSION=3 \
+            MARKETING_VERSION=0.3 \
             INFOPLIST_KEY_UIFileSharingEnabled=YES \
             INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace=YES \
             build
@@ -166,7 +290,9 @@ jobs:
       - name: Package unsigned test IPA
         run: |
           set -euo pipefail
+
           APP="henge/build/device/Build/Products/Release-iphoneos/henge.app"
+
           test -f "$APP/henge"
           file "$APP/henge"
 
@@ -176,21 +302,23 @@ jobs:
 
           mkdir -p out/Payload
           ditto "$APP" out/Payload/henge.app
+
           cd out
-          /usr/bin/zip -qry Henge-iOS-V2-FIX.ipa Payload
-          unzip -tq Henge-iOS-V2-FIX.ipa
+          /usr/bin/zip -qry Henge-iOS-V3-TEST.ipa Payload
+          unzip -tq Henge-iOS-V3-TEST.ipa
 
       - name: Upload unsigned Henge IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Henge-iOS-V2-FIX
-          path: out/Henge-iOS-V2-FIX.ipa
+          name: Henge-iOS-V3-TEST
+          path: out/Henge-iOS-V3-TEST.ipa
           if-no-files-found: error
 
       - name: Audit optional APK
         run: |
           set -euo pipefail
           mkdir -p out/reports
+
           APK="$GITHUB_WORKSPACE/GDroid-0.1.31.apk"
 
           if [ ! -f "$APK" ]; then
@@ -201,21 +329,15 @@ jobs:
           shasum -a 256 "$APK" > out/reports/apk-sha256.txt
 
           mkdir -p "$RUNNER_TEMP/gdroid-audit"
-
-          unzip -q "$APK" 'lib/arm64-v8a/*.so' \
-            -d "$RUNNER_TEMP/gdroid-audit"
+          unzip -q "$APK" 'lib/arm64-v8a/*.so' -d "$RUNNER_TEMP/gdroid-audit"
 
           set +e
 
-          python3 henge/scripts/check-dex.py --json "$APK" \
-            > out/reports/java-compatibility.json \
-            2> out/reports/java-errors.txt
+          python3 henge/scripts/check-dex.py --json "$APK" > out/reports/java-compatibility.json 2> out/reports/java-errors.txt
 
           echo "DEX scan status: $?" > out/reports/status.txt
 
-          henge/build/henge-convert --check \
-            "$RUNNER_TEMP/gdroid-audit"/lib/arm64-v8a/*.so \
-            > out/reports/native-compatibility.txt 2>&1
+          henge/build/henge-convert --check "$RUNNER_TEMP/gdroid-audit"/lib/arm64-v8a/*.so > out/reports/native-compatibility.txt 2>&1
 
           echo "Native scan status: $?" >> out/reports/status.txt
 
