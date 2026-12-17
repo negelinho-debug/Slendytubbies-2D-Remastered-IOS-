@@ -1,0 +1,124 @@
+name: GDroid iOS - Henge Compatibility Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout your project
+        uses: actions/checkout@v4
+
+      - name: Checkout Henge
+        uses: actions/checkout@v4
+        with:
+          repository: qusamulab/henge
+          ref: 49460e13628e7ab0c71689bef800a9e50fa6bdc4
+          path: henge
+          persist-credentials: false
+
+      - name: Install Android NDK
+        uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r29
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Prepare Henge for iPhone
+        working-directory: henge
+        env:
+          NDK_ROOT: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          make app-dylib PLATFORM=ios NDK_ROOT="$NDK_ROOT"
+          cd app
+          xcodegen
+
+      - name: Build iOS test host
+        working-directory: henge
+        env:
+          NDK_ROOT: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project app/henge.xcodeproj \
+            -scheme henge \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/device \
+            ARCHS=arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            DEVELOPMENT_TEAM= \
+            build
+
+      - name: Package unsigned test IPA
+        run: |
+          set -euo pipefail
+          APP="henge/build/device/Build/Products/Release-iphoneos/henge.app"
+          test -f "$APP/henge"
+          file "$APP/henge"
+          mkdir -p out/Payload
+          ditto "$APP" out/Payload/henge.app
+          cd out
+          /usr/bin/zip -qry Henge-iOS-Test.ipa Payload
+          unzip -tq Henge-iOS-Test.ipa
+
+      - name: Upload unsigned Henge IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Henge-iOS-Test
+          path: out/Henge-iOS-Test.ipa
+          if-no-files-found: error
+
+      - name: Audit optional APK
+        run: |
+          set -euo pipefail
+          mkdir -p out/reports
+          APK="$GITHUB_WORKSPACE/GDroid-0.1.31.apk"
+
+          if [ ! -f "$APK" ]; then
+            echo 'APK not present; audit skipped.' > out/reports/status.txt
+            exit 0
+          fi
+
+          shasum -a 256 "$APK" > out/reports/apk-sha256.txt
+
+          mkdir -p "$RUNNER_TEMP/gdroid-audit"
+
+          unzip -q "$APK" 'lib/arm64-v8a/*.so' \
+            -d "$RUNNER_TEMP/gdroid-audit"
+
+          set +e
+
+          python3 henge/scripts/check-dex.py --json "$APK" \
+            > out/reports/java-compatibility.json \
+            2> out/reports/java-errors.txt
+
+          echo "DEX scan status: $?" > out/reports/status.txt
+
+          henge/build/henge-convert --check \
+            "$RUNNER_TEMP/gdroid-audit"/lib/arm64-v8a/*.so \
+            > out/reports/native-compatibility.txt 2>&1
+
+          echo "Native scan status: $?" >> out/reports/status.txt
+
+          set -e
+
+      - name: Upload compatibility reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: GDroid-Compatibility-Reports
+          path: out/reports/
+          if-no-files-found: ignore
